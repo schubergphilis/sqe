@@ -17,7 +17,7 @@
 #   - Spark 4.1 + iceberg-spark-runtime-4.1 1.12.0 reads format-version 3
 #     tables, the SQE default (#849), variant columns included. Iceberg has
 #     no Spark 4.2 runtime yet; move both together when it ships.
-#   - Reads S3 via rustfs using path-style access and the same s3admin
+#   - Reads S3 via rustfs using path-style access and the same RustFS
 #     credentials docker-compose.test.yml bootstraps into Polaris.
 
 services:
@@ -36,7 +36,7 @@ services:
       # S3 creds used by the Iceberg REST catalog's vended S3 client.
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: s3admin
-      AWS_SECRET_ACCESS_KEY: s3admin
+      AWS_SECRET_ACCESS_KEY: s3adminpw
       # Keep Spark's JVM small. The interop test touches at most a few KB.
       SPARK_DRIVER_MEMORY: 1g
       SPARK_EXECUTOR_MEMORY: 1g
@@ -73,7 +73,7 @@ services:
         spark.hadoop.fs.s3a.endpoint                        http://rustfs:9000
         spark.hadoop.fs.s3a.path.style.access               true
         spark.hadoop.fs.s3a.access.key                      s3admin
-        spark.hadoop.fs.s3a.secret.key                      s3admin
+        spark.hadoop.fs.s3a.secret.key                      s3adminpw
         spark.hadoop.fs.s3a.aws.credentials.provider        org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider
         CONF
         # The catalog's storage endpoint is the host-side http://localhost:19000

@@ -35,7 +35,7 @@ services:
       NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_REGION: us-east-1
       NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ACCESS_KEY: urn:nessie-secret:quarkus:nessie.catalog.secrets.s3
       NESSIE_CATALOG_SECRETS_S3_NAME: s3admin
-      NESSIE_CATALOG_SECRETS_S3_SECRET: s3admin
+      NESSIE_CATALOG_SECRETS_S3_SECRET: s3adminpw
     ports:
       # Offset from the production default (19120) so dev boxes can
       # run a local Nessie alongside the test stack without colliding.

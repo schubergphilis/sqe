@@ -94,7 +94,7 @@ use sqe_policy::PassthroughEnforcer;
 
 const S3_ENDPOINT: &str = "http://localhost:19000";
 const S3_ACCESS_KEY: &str = "s3admin";
-const S3_SECRET_KEY: &str = "s3admin";
+const S3_SECRET_KEY: &str = "s3adminpw";
 const S3_REGION: &str = "us-east-1";
 const BUCKET: &str = "warehouse";
 

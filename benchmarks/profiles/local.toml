@@ -2,7 +2,7 @@
 # manage_stack=true => scripts/benchmark.sh brings the stack up and down.
 #
 # No secrets here. S3 credentials resolve at runtime from AWS_ACCESS_KEY_ID /
-# AWS_SECRET_ACCESS_KEY (the local RustFS quickstart default is s3admin/s3admin;
+# AWS_SECRET_ACCESS_KEY (the local RustFS quickstart default is s3admin/s3adminpw;
 # export them before running, or set aws_profile below to a named profile).
 name = "local"
 manage_stack = true

@@ -7,7 +7,7 @@ set -euo pipefail
 export POLARIS_URL="${POLARIS_URL:-http://localhost:18181}"
 export S3_URL="${S3_URL:-http://localhost:19000}"
 export S3_ACCESS_KEY="${S3_ACCESS_KEY:-s3admin}"
-export S3_SECRET_KEY="${S3_SECRET_KEY:-s3admin}"
+export S3_SECRET_KEY="${S3_SECRET_KEY:-s3adminpw}"
 export CLIENT_ID="${CLIENT_ID:-root}"
 export CLIENT_SECRET="${CLIENT_SECRET:-s3cr3t}"
 export WAREHOUSE="${WAREHOUSE:-test_warehouse}"

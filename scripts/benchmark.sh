@@ -126,7 +126,7 @@ done
 # Credentials the `run` verb resolves at runtime (never from the profile TOML).
 # Local RustFS quickstart defaults; override by exporting before the run.
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-s3admin}"
-export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-s3admin}"
+export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-s3adminpw}"
 
 # Bearer for the golden Polaris (forwarded by the coordinator's
 # bearer_passthrough provider; also the ATTACH TOKEN). Fetch a fresh Polaris

@@ -307,7 +307,7 @@ warehouse = "discovery_test_wh"
 [storage]
 s3_endpoint = "http://localhost:19000"
 s3_access_key = "s3admin"
-s3_secret_key = "s3admin"
+s3_secret_key = "s3adminpw"
 s3_region = "us-east-1"
 s3_path_style = true
 "#;
