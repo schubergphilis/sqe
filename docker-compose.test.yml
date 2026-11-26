@@ -75,7 +75,9 @@ services:
       start_period: 15s
 
   rustfs:
-    image: rustfs/rustfs:latest
+    # Pinned: 1.0.7 refuses a secret key under 8 bytes, and the test
+    # credentials are `s3admin` throughout the suites.
+    image: rustfs/rustfs:1.0.4
     environment:
       RUSTFS_ACCESS_KEY: s3admin
       RUSTFS_SECRET_KEY: s3admin
