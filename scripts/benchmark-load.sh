@@ -47,7 +47,7 @@ esac
 
 # Credentials (match test stack — same as integration-test.sh)
 S3_ACCESS_KEY="${S3_ACCESS_KEY:-s3admin}"
-S3_SECRET_KEY="${S3_SECRET_KEY:-s3admin}"
+S3_SECRET_KEY="${S3_SECRET_KEY:-s3adminpw}"
 S3_ENDPOINT="${S3_ENDPOINT:-http://localhost:19000}"
 S3_REGION="${S3_REGION:-us-east-1}"
 # Auth: Flight SQL handshake (username + password). In client_credentials mode

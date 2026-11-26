@@ -157,7 +157,7 @@ TRINO_MEMORY="${TRINO_MEMORY:-}"
 
 # S3 credentials (match test stack)
 S3_ACCESS_KEY="${S3_ACCESS_KEY:-s3admin}"
-S3_SECRET_KEY="${S3_SECRET_KEY:-s3admin}"
+S3_SECRET_KEY="${S3_SECRET_KEY:-s3adminpw}"
 S3_ENDPOINT="${S3_ENDPOINT:-http://localhost:19000}"
 S3_REGION="${S3_REGION:-us-east-1}"
 
@@ -852,7 +852,7 @@ HIVE_TEST_ARGS=()
 if [ "$BENCH_TABLE_FORMAT" = "hive" ]; then
     echo ""
     echo "  Hive: clearing $BENCH_HIVE_LOCATION/ on the test stack"
-    AWS_ACCESS_KEY_ID="s3admin" AWS_SECRET_ACCESS_KEY="s3admin" \
+    AWS_ACCESS_KEY_ID="s3admin" AWS_SECRET_ACCESS_KEY="s3adminpw" \
         aws --endpoint-url "http://localhost:19000" --region us-east-1 \
         s3 rm "$BENCH_HIVE_LOCATION/" --recursive --only-show-errors
     HIVE_LOAD_ARGS=(--catalog "$HIVE_ROOT" --hive-location "$BENCH_HIVE_LOCATION")

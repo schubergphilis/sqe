@@ -42,7 +42,7 @@ done
 [ -f .env ] && . ./.env
 S3_PORT="${S3_PORT:-19100}"
 S3_ACCESS_KEY="${S3_ACCESS_KEY:-s3admin}"
-S3_SECRET_KEY="${S3_SECRET_KEY:-s3admin}"
+S3_SECRET_KEY="${S3_SECRET_KEY:-s3adminpw}"
 S3_REGION="${S3_REGION:-us-east-1}"
 S3_URL="http://localhost:${S3_PORT}"
 FLIGHT_PORT="${FLIGHT_PORT:-50151}"

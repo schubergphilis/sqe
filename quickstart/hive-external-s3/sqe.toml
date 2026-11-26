@@ -53,7 +53,7 @@ warehouse = "unused"
 s3_endpoint = "http://localhost:19100"
 s3_region = "us-east-1"
 s3_access_key = "s3admin"
-s3_secret_key = "s3admin"
+s3_secret_key = "s3adminpw"
 # A self-hosted store is reached as host:port, where `bucket.host:port` does
 # not resolve, so addressing has to be path-style.
 s3_path_style = true

@@ -10,7 +10,7 @@ set -euo pipefail
 POLARIS_URL="${POLARIS_URL:-http://localhost:18181}"
 S3_URL="${S3_URL:-http://localhost:19000}"
 S3_ACCESS_KEY="${S3_ACCESS_KEY:-s3admin}"
-S3_SECRET_KEY="${S3_SECRET_KEY:-s3admin}"
+S3_SECRET_KEY="${S3_SECRET_KEY:-s3adminpw}"
 CLIENT_ID="${CLIENT_ID:-root}"
 CLIENT_SECRET="${CLIENT_SECRET:-s3cr3t}"
 WAREHOUSE="${WAREHOUSE:-test_warehouse}"

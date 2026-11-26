@@ -23,7 +23,7 @@
 //! SQE_TEST_ICEBERG_CATALOG_URI=http://localhost:18181/api/catalog \
 //! SQE_TEST_ICEBERG_WAREHOUSE=test_warehouse \
 //! SQE_TEST_ICEBERG_CLIENT_ID=root SQE_TEST_ICEBERG_CLIENT_SECRET=s3cr3t \
-//! SQE_TEST_ICEBERG_SCOPE=PRINCIPAL_ROLE:ALL SQE_TEST_ICEBERG_S3_SECRET_KEY=s3admin \
+//! SQE_TEST_ICEBERG_SCOPE=PRINCIPAL_ROLE:ALL SQE_TEST_ICEBERG_S3_SECRET_KEY=s3adminpw \
 //! cargo test -p sqe-bench --test it direct_iceberg_sink -- --ignored
 //! ```
 

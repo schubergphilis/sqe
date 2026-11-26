@@ -204,7 +204,7 @@ pub(crate) async fn objects_under(location: &str) -> Vec<String> {
         .with_endpoint("http://localhost:19000")
         .with_region("us-east-1")
         .with_access_key_id("s3admin")
-        .with_secret_access_key("s3admin")
+        .with_secret_access_key("s3adminpw")
         .with_virtual_hosted_style_request(false)
         .with_allow_http(true)
         .build()

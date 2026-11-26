@@ -46,7 +46,7 @@ services:
       # a plain `docker compose up -d` restores the RustFS defaults.
       AWS_REGION: ${POLARIS_S3_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: ${POLARIS_S3_ACCESS_KEY:-s3admin}
-      AWS_SECRET_ACCESS_KEY: ${POLARIS_S3_SECRET_KEY:-s3admin}
+      AWS_SECRET_ACCESS_KEY: ${POLARIS_S3_SECRET_KEY:-s3adminpw}
       QUARKUS_S3_ENDPOINT_OVERRIDE: ${POLARIS_S3_ENDPOINT:-http://rustfs:9000}
       QUARKUS_S3_PATH_STYLE_ACCESS: "true"
       # SDK-level default endpoint. With credential subscoping skipped
@@ -75,12 +75,12 @@ services:
       start_period: 15s
 
   rustfs:
-    # Pinned: 1.0.7 refuses a secret key under 8 bytes, and the test
-    # credentials are `s3admin` throughout the suites.
-    image: rustfs/rustfs:1.0.4
+    # Pinned, never `latest`: a moving tag broke the suites when 1.0.7 began
+    # refusing secret keys under 8 bytes. Move the version on purpose.
+    image: rustfs/rustfs:1.0.7
     environment:
       RUSTFS_ACCESS_KEY: s3admin
-      RUSTFS_SECRET_KEY: s3admin
+      RUSTFS_SECRET_KEY: s3adminpw
       RUSTFS_ADDRESS: ":9000"
       RUSTFS_VOLUMES: /data
     volumes:
