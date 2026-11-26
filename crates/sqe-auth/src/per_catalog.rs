@@ -346,10 +346,16 @@ scope = "PRINCIPAL_ROLE:READ"
             }))
         }
 
+        /// Each call gets its own client id. The rotation tracker is
+        /// process-wide and keyed by (endpoint, client id, scope), and
+        /// wiremock recycles servers between tests, so a shared id let one
+        /// test's secret look like a rotation in the next.
         fn auth(server: &MockServer, secret: &str, file: Option<&str>) -> CatalogAuthConfig {
+            static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             CatalogAuthConfig::ClientCredentials {
                 token_endpoint: format!("{}/token", server.uri()),
-                client_id: "sqe-engine".into(),
+                client_id: format!("sqe-engine-{n}"),
                 client_secret: secret.into(),
                 client_secret_file: file.map(str::to_string),
                 scope: None,
