@@ -1,0 +1,123 @@
+{
+  "benchmark": "bank",
+  "scale": 1.0,
+  "timestamp": "2026-11-27T17:11:50.072015+00:00",
+  "sqe_endpoint": "http://localhost:60051",
+  "trino_endpoint": "http://localhost:38080",
+  "queries": [
+    {
+      "query_name": "q01",
+      "sqe_time_ms": 379,
+      "trino_time_ms": 788,
+      "speedup": 2.079155672823219,
+      "sqe_rows": 28,
+      "trino_rows": 28,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    },
+    {
+      "query_name": "q02",
+      "sqe_time_ms": 444,
+      "trino_time_ms": 646,
+      "speedup": 1.454954954954955,
+      "sqe_rows": 35,
+      "trino_rows": 35,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    },
+    {
+      "query_name": "q03",
+      "sqe_time_ms": 5299,
+      "trino_time_ms": 2414,
+      "speedup": 0.4555576523872429,
+      "sqe_rows": 10,
+      "trino_rows": 10,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    },
+    {
+      "query_name": "q04",
+      "sqe_time_ms": 843,
+      "trino_time_ms": 1258,
+      "speedup": 1.4922894424673785,
+      "sqe_rows": 500,
+      "trino_rows": 500,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    },
+    {
+      "query_name": "q05",
+      "sqe_time_ms": 531,
+      "trino_time_ms": 1122,
+      "speedup": 2.1129943502824857,
+      "sqe_rows": 846,
+      "trino_rows": 846,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "ValueDiff",
+      "value_diff": "sorted row 1, column 2 `t_ts`: SQE 2026-06-10T01:20:56.371200 vs Trino 2026-06-10T01:20:56.371 (680 of 846 rows differ)"
+    },
+    {
+      "query_name": "q06",
+      "sqe_time_ms": 1259,
+      "trino_time_ms": 2539,
+      "speedup": 2.016679904686259,
+      "sqe_rows": 90,
+      "trino_rows": 90,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    },
+    {
+      "query_name": "q07",
+      "sqe_time_ms": 141,
+      "trino_time_ms": 1068,
+      "speedup": 7.574468085106383,
+      "sqe_rows": 84,
+      "trino_rows": 84,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    },
+    {
+      "query_name": "q08",
+      "sqe_time_ms": 226,
+      "trino_time_ms": 270,
+      "speedup": 1.1946902654867257,
+      "sqe_rows": 150,
+      "trino_rows": 150,
+      "rows_match": true,
+      "sqe_error": null,
+      "trino_error": null,
+      "status": "Match"
+    }
+  ],
+  "summary": {
+    "total": 8,
+    "matched": 7,
+    "vacuous": 0,
+    "expected_empty": 0,
+    "vacuous_bug": 0,
+    "dialect_diff": 0,
+    "row_diff": 0,
+    "value_diff": 1,
+    "sqe_failed": 0,
+    "trino_failed": 0,
+    "both_failed": 0,
+    "avg_speedup": 2.297598791024331,
+    "median_speedup": 2.016679904686259,
+    "sqe_total_ms": 9122,
+    "trino_total_ms": 10105
+  }
+}
