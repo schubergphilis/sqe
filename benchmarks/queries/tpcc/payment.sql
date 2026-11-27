@@ -44,6 +44,11 @@ FROM
 WHERE
     h.h_w_id = 1
     AND h.h_d_id = 1
+-- h_date is a day, so many payments share it; the customer key breaks
+-- the tie. Rows still tied after it are identical in every column.
 ORDER BY
-    h.h_date DESC
+    h.h_date DESC,
+    h.h_c_w_id,
+    h.h_c_d_id,
+    h.h_c_id
 LIMIT 50;

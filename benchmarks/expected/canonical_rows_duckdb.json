@@ -488,7 +488,12 @@
   }
  },
  "clickbench": {
+  "q27": {
+   "sf1_official_rows": 0,
+   "sf10_official_rows": 0
+  },
   "q28": {
+   "sf1_official_rows": 0,
    "sf10_official_rows": 6
   }
  }

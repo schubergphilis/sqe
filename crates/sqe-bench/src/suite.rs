@@ -199,6 +199,7 @@ async fn run_suite_with_queries(
                 status,
                 run.result.as_deref().ok(),
                 trino_run.result.as_deref().ok(),
+                crate::comparison::values::values_are_comparable(&query.sql),
             );
             crate::comparison::dump::dump_if_differs(
                 benchmark,

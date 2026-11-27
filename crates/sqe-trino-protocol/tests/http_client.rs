@@ -235,6 +235,7 @@ async fn headers_carry_auth_user_catalog_and_schema() {
         .and(header("X-Trino-Schema", "tpch_sf1"))
         .and(header("X-Trino-User", "admin"))
         .and(header("Authorization", "Bearer tok"))
+        .and(header("X-Trino-Client-Capabilities", "PARAMETRIC_DATETIME"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "q-4", "infoUri": null, "stats": {"state": "FINISHED"}, "warnings": []
         })))
@@ -245,6 +246,7 @@ async fn headers_carry_auth_user_catalog_and_schema() {
         .user("admin")
         .catalog("iceberg")
         .schema("tpch_sf1")
+        .client_capabilities("PARAMETRIC_DATETIME")
         .build()
         .unwrap();
     let out = client.collect("SELECT 1").await.expect("headers matched");

@@ -273,14 +273,32 @@ pub fn value_diff(sqe: &[RecordBatch], trino: &[RecordBatch]) -> Option<String> 
     first.map(|f| format!("{f} ({differing} of {} rows differ)", a.len()))
 }
 
+/// Whether a query file's rows can be compared value by value. A header line
+/// `-- compare: row-count` says they cannot: a `LIMIT` without an
+/// `ORDER BY` may return any rows, so two correct engines differ and only
+/// the count is checked.
+pub fn values_are_comparable(query_file: &str) -> bool {
+    !query_file.lines().any(|line| {
+        line.trim()
+            .strip_prefix("--")
+            .and_then(|rest| rest.trim().strip_prefix("compare:"))
+            .is_some_and(|mode| mode.trim() == "row-count")
+    })
+}
+
 /// Refine a row-count verdict with the values: a `Match` whose rows differ
-/// becomes `ValueDiff`, with the difference. Every other status stands.
+/// becomes `ValueDiff`, with the difference. Every other status stands, and
+/// so does a `Match` when `compare_values` is false (see
+/// [`values_are_comparable`]).
 pub fn refine_status(
     status: CompareStatusReport,
     sqe: Option<&[RecordBatch]>,
     trino: Option<&[RecordBatch]>,
+    compare_values: bool,
 ) -> (CompareStatusReport, Option<String>) {
-    let (CompareStatusReport::Match, Some(sqe), Some(trino)) = (&status, sqe, trino) else {
+    let (CompareStatusReport::Match, Some(sqe), Some(trino), true) =
+        (&status, sqe, trino, compare_values)
+    else {
         return (status, None);
     };
     match value_diff(sqe, trino) {
@@ -423,6 +441,24 @@ mod tests {
         let sqe = batch(vec![("k", strs(vec![None]))]);
         let trino = batch(vec![("k", strs(vec![Some("NULL")]))]);
         assert!(value_diff(&[sqe], &[trino]).is_some());
+    }
+
+    #[test]
+    fn row_count_header_skips_the_value_check() {
+        let a = batch(vec![("x", int(1))]);
+        let b = batch(vec![("x", int(2))]);
+        let q17 = "-- name: unordered\n-- compare: row-count\nSELECT x FROM t LIMIT 1";
+        assert!(!values_are_comparable(q17));
+        assert!(values_are_comparable("-- name: ordered\nSELECT x FROM t"));
+        let (status, diff) = refine_status(
+            CompareStatusReport::Match,
+            Some(std::slice::from_ref(&a)),
+            Some(std::slice::from_ref(&b)),
+            values_are_comparable(q17),
+        );
+        assert!(matches!(status, CompareStatusReport::Match) && diff.is_none());
+        let (status, _) = refine_status(CompareStatusReport::Match, Some(&[a]), Some(&[b]), true);
+        assert!(matches!(status, CompareStatusReport::ValueDiff));
     }
 
     #[test]

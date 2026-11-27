@@ -20,7 +20,12 @@ impl TrinoBenchClient {
     /// protocol's `X-Trino-User` header (what an unauthenticated Trino
     /// requires). Neither -> unauthenticated.
     pub fn new(host: &str, username: Option<&str>, password: Option<&str>) -> anyhow::Result<Self> {
-        let mut builder = TrinoHttpClient::builder(host).source("sqe-bench");
+        // PARAMETRIC_DATETIME: without it Trino rounds timestamp(6) to
+        // milliseconds, and every microsecond timestamp reads as a value
+        // diff against SQE.
+        let mut builder = TrinoHttpClient::builder(host)
+            .source("sqe-bench")
+            .client_capabilities("PARAMETRIC_DATETIME");
         match (username, password) {
             (Some(user), Some(pass)) => builder = builder.basic_auth(user, pass).user(user),
             (Some(user), None) => builder = builder.user(user),

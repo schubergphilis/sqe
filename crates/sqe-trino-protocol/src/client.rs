@@ -97,6 +97,7 @@ pub struct TrinoHttpClientBuilder {
     catalog: Option<String>,
     schema: Option<String>,
     source: Option<String>,
+    client_capabilities: Option<String>,
     accept_invalid_certs: bool,
     timeout: Option<Duration>,
     max_pages: Option<usize>,
@@ -147,6 +148,16 @@ impl TrinoHttpClientBuilder {
     #[must_use]
     pub fn source(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self
+    }
+
+    /// `X-Trino-Client-Capabilities`, e.g. `PARAMETRIC_DATETIME`. Without
+    /// it Trino rounds `timestamp(p)` and `time(p)` values to milliseconds
+    /// before it renders them; with it every value keeps its declared
+    /// precision.
+    #[must_use]
+    pub fn client_capabilities(mut self, capabilities: impl Into<String>) -> Self {
+        self.client_capabilities = Some(capabilities.into());
         self
     }
 
@@ -214,6 +225,7 @@ impl TrinoHttpClientBuilder {
             catalog: self.catalog,
             schema: self.schema,
             source: self.source,
+            client_capabilities: self.client_capabilities,
             max_pages: self.max_pages,
             unavailable_retries: self.unavailable_retries,
         })
@@ -231,6 +243,7 @@ pub struct TrinoHttpClient {
     catalog: Option<String>,
     schema: Option<String>,
     source: Option<String>,
+    client_capabilities: Option<String>,
     max_pages: Option<usize>,
     unavailable_retries: usize,
 }
@@ -272,6 +285,7 @@ impl TrinoHttpClient {
             catalog: None,
             schema: None,
             source: None,
+            client_capabilities: None,
             accept_invalid_certs: false,
             timeout: None,
             max_pages: None,
@@ -426,6 +440,9 @@ impl TrinoHttpClient {
             }
             if let Some(source) = &self.source {
                 req = req.header("X-Trino-Source", source);
+            }
+            if let Some(capabilities) = &self.client_capabilities {
+                req = req.header("X-Trino-Client-Capabilities", capabilities);
             }
             req
         };
