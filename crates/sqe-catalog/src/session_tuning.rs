@@ -314,7 +314,7 @@ mod grouping_sets_empty_input {
     }
 }
 
-/// apache/datafusion#24421, backported in `vendor/datafusion-physical-plan`:
+/// apache/datafusion#24421, fixed in DataFusion 56 (the vendored backport is gone):
 /// a filter that pins a grouped column (`k2 = 'TN'`) must not make that
 /// column constant above a ROLLUP, which emits it as NULL in its subtotal
 /// rows. TPC-DS q27 at SF10 returned duplicate `(i_item_id, s_state)` groups
