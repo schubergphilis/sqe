@@ -23,7 +23,9 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+use arrow_schema::{
+    DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
 
@@ -32,7 +34,10 @@ use crate::arrow::arrow_schema_to_schema;
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
 use crate::expr::visitors::bound_predicate_visitor::visit;
-use crate::spec::{MappedField, NameMapping, NestedField, PrimitiveType, Schema, Type};
+use crate::spec::{
+    LIST_FIELD_NAME, MAP_KEY_FIELD_NAME, MAP_VALUE_FIELD_NAME, MappedField, NameMapping,
+    NestedField, PrimitiveType, Schema, Type,
+};
 use crate::{Error, ErrorKind};
 
 impl ArrowReader {
@@ -90,7 +95,7 @@ impl ArrowReader {
     }
 
     fn collect_variant_leaf_indices(
-        fields: &arrow_schema::Fields,
+        fields: &Fields,
         iceberg_schema_of_task: &Schema,
         selected_leaf_field_ids: &HashSet<i32>,
     ) -> Result<HashMap<usize, i32>> {
@@ -112,7 +117,7 @@ impl ArrowReader {
     }
 
     fn collect_variant_leaf_indices_for_field(
-        field: &arrow_schema::FieldRef,
+        field: &FieldRef,
         iceberg_schema_of_task: &Schema,
         selected_leaf_field_ids: &HashSet<i32>,
         current_variant_field_id: Option<i32>,
@@ -379,7 +384,7 @@ impl ArrowReader {
         // We only project existing columns; RecordBatchTransformer adds default/NULL values.
         // If other leaves are selected, a struct whose requested leaves are all missing gets no
         // column and reads as NULL (#3378).
-        let mut indices = vec![];
+        let mut indices = Vec::with_capacity(leaf_field_ids.len());
         for field_id in leaf_field_ids {
             if let Some(col_indices) = column_map.get(field_id) {
                 indices.extend_from_slice(col_indices);
@@ -520,11 +525,7 @@ pub(super) fn build_fallback_field_id_map(
 fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMap<i32, usize> {
     let mut column_map = HashMap::new();
     arrow_schema.fields().filter_leaves(|idx, field| {
-        if let Some(field_id) = field
-            .metadata()
-            .get(PARQUET_FIELD_ID_META_KEY)
-            .and_then(|value| i32::from_str(value).ok())
-        {
+        if let Some(field_id) = parquet_field_id(field) {
             column_map.insert(field_id, idx);
         }
         false
@@ -532,9 +533,17 @@ fn build_field_id_map_from_arrow_schema(arrow_schema: &ArrowSchemaRef) -> HashMa
     column_map
 }
 
+/// Returns the field ID in `field`'s `PARQUET:field_id` metadata, if it has a valid one.
+fn parquet_field_id(field: &Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|field_id| i32::from_str(field_id).ok())
+}
+
 /// Apply name mapping to Arrow schema for Parquet files lacking field IDs.
 ///
-/// Assigns Iceberg field IDs based on column names using the name mapping,
+/// Assigns Iceberg field IDs based on names at every depth using the name mapping,
 /// enabling correct projection on migrated files (e.g., from Hive/Spark via add_files).
 ///
 /// Per Iceberg spec Column Projection rule #2:
@@ -563,12 +572,20 @@ pub(super) fn apply_name_mapping_to_arrow_schema(
         "Schema already has field IDs - name mapping should not be applied"
     );
 
-    let top_level: Vec<&MappedField> = name_mapping.fields().iter().collect();
-    let fields_with_mapped_ids: Vec<_> = arrow_schema
-        .fields()
-        .iter()
-        .map(|field| apply_name_mapping_to_field(field, &top_level))
-        .collect();
+    let mut mapped_fields_by_name = HashMap::with_capacity(name_mapping.fields().len());
+    for mapped_field in name_mapping.fields() {
+        for name in mapped_field.names() {
+            // Preserve the existing first-match behavior for duplicate aliases.
+            mapped_fields_by_name
+                .entry(name.as_str())
+                .or_insert(mapped_field);
+        }
+    }
+
+    let fields_with_mapped_ids = try_map_fields(arrow_schema.fields(), |field| {
+        let mapped_field = mapped_fields_by_name.get(field.name().as_str()).copied();
+        apply_name_mapping_to_field(field, mapped_field)
+    })?;
 
     Ok(Arc::new(ArrowSchema::new_with_metadata(
         fields_with_mapped_ids,
@@ -576,115 +593,90 @@ pub(super) fn apply_name_mapping_to_arrow_schema(
     )))
 }
 
-/// Assign the Iceberg field ID for `field` from `siblings`, recursing into nested types.
-///
-/// Corresponds to Java's `ApplyNameMapping` visitor, which calls `nameMapping.find(currentPath())`
-/// at every level of the schema — not just the top level. Recursion is required because
-/// projection resolves *leaf* Parquet columns (see
-/// [`build_field_id_map_from_arrow_schema`]): a `list<string>` whose `element` carries no
-/// field ID has no resolvable leaf, so the column is absent from the field-id map and the
-/// reader null-fills it — silently returning no data for a column the file does contain.
-///
-/// If a field is absent from the mapping it is left WITHOUT an ID (matching Java, which
-/// returns the field unchanged); such fields are filtered out during projection.
+/// Assigns IDs from `mapped_field` to `field` and its nested fields, as Java's ApplyNameMapping
+/// does. List elements match `element`, and map entries match `key` and `value`. A field
+/// without an entry, or whose entry has no field ID, keeps no ID, and so do its nested fields.
 fn apply_name_mapping_to_field(
-    field: &arrow_schema::FieldRef,
-    siblings: &[&MappedField],
-) -> arrow_schema::FieldRef {
-    apply_mapped_field(field, find_mapped_field(siblings, field.name()))
-}
+    field: &FieldRef,
+    mapped_field: Option<&MappedField>,
+) -> Result<FieldRef> {
+    let Some((mapped_field, field_id)) =
+        mapped_field.zip(mapped_field.and_then(MappedField::field_id))
+    else {
+        return Ok(Arc::clone(field));
+    };
+    let map_nested = |nested: &FieldRef, name: &str| {
+        let mapped_nested = find_mapped_field(mapped_field.fields().iter().map(Arc::as_ref), name);
+        apply_name_mapping_to_field(nested, mapped_nested)
+    };
 
-/// Find the entry for `name` within one level of a name mapping.
-fn find_mapped_field<'a>(candidates: &[&'a MappedField], name: &str) -> Option<&'a MappedField> {
-    candidates
-        .iter()
-        .copied()
-        .find(|f| f.names().iter().any(|n| n == name))
-}
-
-/// Apply an already-resolved mapping entry to `field`, then recurse into its children.
-///
-/// A list's element and a map's key/value are resolved by the spec's canonical names
-/// (`element`, `key`, `value`) rather than by the child's physical Parquet/Arrow name,
-/// because that is the only name a mapping ever carries for them: "List types should
-/// contain a mapping in `fields` for `element`. Map types should contain mappings in
-/// `fields` for `key` and `value`". Java normalizes the same way —
-/// `ApplyNameMapping::beforeElementField`/`beforeKeyField`/`beforeValueField` push those
-/// constants onto the lookup path instead of the actual field names — and pyiceberg
-/// follows suit.
-///
-/// This matters for exactly the files that need a name mapping in the first place:
-/// arrow-rs and DataFusion write the list child as `item` and maps as
-/// `entries{keys, values}`, and legacy Spark/Hive write `array`/`array_element`. Matching
-/// on the physical name would leave those children ID-less, so projection could not
-/// resolve the leaf and the column would be silently null-filled.
-///
-/// Struct children keep ordinary name matching, since a struct's mapping entries are
-/// keyed by the real field names.
-fn apply_mapped_field(
-    field: &arrow_schema::FieldRef,
-    mapped: Option<&MappedField>,
-) -> arrow_schema::FieldRef {
-    let mut metadata = field.metadata().clone();
-    if let Some(field_id) = mapped.and_then(|m| m.field_id()) {
-        metadata.insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
-    }
-
-    // Children are matched against the mapped field's own `fields`. When the parent is absent
-    // from the mapping there is nothing to match children against, so they stay ID-less.
-    let children: Vec<&MappedField> = mapped
-        .map(|m| m.fields().iter().map(|f| f.as_ref()).collect())
-        .unwrap_or_default();
-    let children = children.as_slice();
-
-    let element = || find_mapped_field(children, "element");
     let data_type = match field.data_type() {
-        DataType::List(child) => DataType::List(apply_mapped_field(child, element())),
-        DataType::LargeList(child) => DataType::LargeList(apply_mapped_field(child, element())),
-        DataType::FixedSizeList(child, len) => {
-            DataType::FixedSizeList(apply_mapped_field(child, element()), *len)
+        DataType::Struct(fields) => DataType::Struct(try_map_fields(fields, |nested| {
+            map_nested(nested, nested.name())
+        })?),
+        DataType::List(element) => DataType::List(map_nested(element, LIST_FIELD_NAME)?),
+        DataType::LargeList(element) => DataType::LargeList(map_nested(element, LIST_FIELD_NAME)?),
+        DataType::FixedSizeList(element, size) => {
+            DataType::FixedSizeList(map_nested(element, LIST_FIELD_NAME)?, *size)
         }
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| apply_name_mapping_to_field(f, children))
-                .collect(),
-        ),
-        // A Map's entries are a struct of {key, value} and the mapping describes key/value
-        // directly (there is no entry for the intermediate struct, and Java's
-        // `beforeRepeatedKeyValue` likewise contributes nothing to the path), so resolve
-        // the entry struct's two children positionally as key then value — which is what
-        // Java's visitor does: `beforeKeyField(fields[0])`, `beforeValueField(fields[1])`.
+        // The mapping has no entry for Arrow's entries struct. The shape checks are defensive,
+        // because parquet-rs builds every map as a struct of key and value.
         DataType::Map(entries, sorted) => {
-            let mapped_entries = match entries.data_type() {
-                DataType::Struct(kv) if kv.len() == 2 => {
-                    let kv = arrow_schema::Fields::from(vec![
-                        apply_mapped_field(&kv[0], find_mapped_field(children, "key")),
-                        apply_mapped_field(&kv[1], find_mapped_field(children, "value")),
-                    ]);
-                    Arc::new(
-                        entries
-                            .as_ref()
-                            .clone()
-                            .with_data_type(DataType::Struct(kv)),
-                    )
-                }
-                _ => entries.clone(),
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                return Err(invalid_data!(
+                    "Map field `{}` must have struct type",
+                    field.name()
+                ));
             };
-            DataType::Map(mapped_entries, *sorted)
+            let [key, value] = &entry_fields[..] else {
+                return Err(invalid_data!(
+                    "Map field `{}` must have exactly 2 fields, found {}",
+                    field.name(),
+                    entry_fields.len()
+                ));
+            };
+            let entry_fields = Fields::from([
+                map_nested(key, MAP_KEY_FIELD_NAME)?,
+                map_nested(value, MAP_VALUE_FIELD_NAME)?,
+            ]);
+            let entries = entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(entry_fields));
+            DataType::Map(Arc::new(entries), *sorted)
         }
+        // `Fields::filter_leaves` treats `ListView` and `LargeListView` as leaves, so projection
+        // cannot select their elements even with IDs.
         other => other.clone(),
     };
 
-    // Rebuild from the original field rather than `Field::new`, so attributes beyond
-    // name/type/nullability survive.
-    Arc::new(
-        field
-            .as_ref()
-            .clone()
-            .with_data_type(data_type)
-            .with_metadata(metadata),
-    )
+    let mut field = field.as_ref().clone().with_data_type(data_type);
+    field
+        .metadata_mut()
+        .insert(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string());
+    Ok(Arc::new(field))
+}
+
+/// Returns the first entry in `mapped_fields` that lists `name`.
+fn find_mapped_field<'a>(
+    mapped_fields: impl IntoIterator<Item = &'a MappedField>,
+    name: &str,
+) -> Option<&'a MappedField> {
+    mapped_fields
+        .into_iter()
+        .find(|mapped_field| mapped_field.names().iter().any(|n| n == name))
+}
+
+/// Maps `fields` into a `Fields` sized up front, which `collect::<Result<_>>()` does not do.
+fn try_map_fields(
+    fields: &Fields,
+    mut map_field: impl FnMut(&FieldRef) -> Result<FieldRef>,
+) -> Result<Fields> {
+    let mut mapped = Vec::with_capacity(fields.len());
+    for field in fields {
+        mapped.push(map_field(field)?);
+    }
+    Ok(Fields::from(mapped))
 }
 
 /// Add position-based fallback field IDs to Arrow schema for Parquet files lacking them.
@@ -773,6 +765,34 @@ mod tests {
                 "arrow.parquet.variant".to_string(),
             ),
         ]))
+    }
+
+    #[test]
+    fn test_name_mapping_duplicate_alias_preserves_first_match() {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "name",
+            DataType::Utf8,
+            true,
+        )]));
+        for (first_id, expected) in [(Some(2), Some("2")), (None, None)] {
+            let name_mapping = NameMapping::new(vec![
+                MappedField::new(first_id, vec!["name".to_string()], vec![]),
+                MappedField::new(Some(4), vec!["name".to_string()], vec![]),
+            ]);
+
+            let mapped =
+                apply_name_mapping_to_arrow_schema(arrow_schema.clone(), &name_mapping)
+                    .unwrap();
+
+            assert_eq!(
+                mapped.fields()[0]
+                    .metadata()
+                    .get(PARQUET_FIELD_ID_META_KEY)
+                    .map(String::as_str),
+                expected,
+                "first matching field ID: {first_id:?}"
+            );
+        }
     }
 
     #[test]
@@ -1565,6 +1585,225 @@ message schema {
         assert_eq!(name_array.value(0), "Alice");
         let subdept_array = batch.column(1).as_string::<i32>();
         assert_eq!(subdept_array.value(0), "Bob");
+    }
+
+    /// Regression test for #3374: a struct in a name-mapped file reads correctly next to a
+    /// top-level column, and predicates resolve its fields.
+    #[tokio::test]
+    async fn test_read_parquet_with_name_mapping_maps_nested_fields() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{Int32Array, StructArray};
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(3, "a", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let name_mapping = Arc::new(NameMapping::new(vec![
+            MappedField::new(Some(1), vec!["id".to_string()], vec![]),
+            MappedField::new(Some(2), vec!["s".to_string()], vec![MappedField::new(
+                Some(3),
+                vec!["a".to_string()],
+                vec![],
+            )]),
+        ]));
+
+        // No field IDs at any level.
+        let s_col = StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+        )]);
+        let to_write = RecordBatch::try_from_iter_with_nullable(vec![
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+                true,
+            ),
+            ("s", Arc::new(s_col) as ArrayRef, true),
+        ])
+        .unwrap();
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/1.parquet", tmp_dir.path().to_str().unwrap());
+        let file = File::create(&file_path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, to_write.schema(), None).unwrap();
+        writer.write(&to_write).unwrap();
+        writer.close().unwrap();
+
+        let file_size = std::fs::metadata(&file_path).unwrap().len();
+        let tasks = |predicate| {
+            Box::pin(futures::stream::iter([Ok(FileScanTask::builder()
+                .with_file_size_in_bytes(file_size)
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(file_path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1, 2])
+                .with_case_sensitive(false)
+                .with_name_mapping(Some(name_mapping.clone()))
+                .with_predicate(predicate)
+                .build()
+                .unwrap())])) as FileScanTaskStream
+        };
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
+
+        let result = reader
+            .clone()
+            .read(tasks(None))
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap();
+        let s = result[0].column(1).as_struct();
+        assert_eq!(s.null_count(), 0);
+        assert_eq!(
+            s.column(0).as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![10, 20, 30])
+        );
+
+        // `s.a` resolves, so the row filter rejects the nested predicate as it does for files
+        // with embedded IDs, rather than matching no rows.
+        let predicate = Reference::new("s.a")
+            .greater_than(Datum::int(15))
+            .bind(schema.clone(), true)
+            .unwrap();
+        let err = reader
+            .read(tasks(Some(predicate)))
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    }
+
+    /// Every nested Arrow type gets IDs, with list and map entries matched by their spec names.
+    #[test]
+    fn test_apply_name_mapping_to_nested_arrow_types() {
+        use arrow_schema::Fields;
+
+        use super::apply_name_mapping_to_arrow_schema;
+        use crate::arrow::arrow_schema_to_schema;
+
+        let field = |name: &str, data_type| Field::new(name, data_type, true);
+        let item = |data_type| Arc::new(field("item", data_type));
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                field("values", DataType::Int32),
+            ])),
+            false,
+        );
+        let x = Fields::from(vec![field("x", DataType::Int32)]);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            field("id", DataType::Int32),
+            // `s.id` must take its ID from the entry for `s`, not from the top-level `id`.
+            field(
+                "s",
+                DataType::Struct(Fields::from(vec![field("id", DataType::Int32)])),
+            ),
+            field("list", DataType::List(item(DataType::Int32))),
+            field("fixed", DataType::FixedSizeList(item(DataType::Int32), 2)),
+            field("large", DataType::LargeList(item(DataType::Struct(x)))),
+            field("map", DataType::Map(Arc::new(entries), true)),
+        ]));
+        let entry =
+            |id, name: &str, fields| MappedField::new(Some(id), vec![name.to_string()], fields);
+        let name_mapping = NameMapping::new(vec![
+            entry(1, "id", vec![]),
+            entry(2, "s", vec![entry(3, "id", vec![])]),
+            entry(4, "list", vec![entry(5, "element", vec![])]),
+            entry(6, "fixed", vec![entry(7, "element", vec![])]),
+            entry(8, "large", vec![entry(9, "element", vec![entry(
+                10,
+                "x",
+                vec![],
+            )])]),
+            entry(11, "map", vec![
+                entry(12, "key", vec![]),
+                entry(13, "value", vec![]),
+            ]),
+        ]);
+
+        let mapped = apply_name_mapping_to_arrow_schema(arrow_schema, &name_mapping).unwrap();
+
+        // The list size and the map ordering carry over.
+        assert!(matches!(
+            mapped.field(3).data_type(),
+            DataType::FixedSizeList(_, 2)
+        ));
+        assert!(matches!(
+            mapped.field(5).data_type(),
+            DataType::Map(_, true)
+        ));
+        // The conversion fails on any field without an ID.
+        let schema = arrow_schema_to_schema(&mapped).unwrap();
+        let names: Vec<_> = (1..=13)
+            .map(|id| schema.name_by_field_id(id).unwrap_or_default())
+            .collect();
+        assert_eq!(names, [
+            "id",
+            "s",
+            "s.id",
+            "list",
+            "list.element",
+            "fixed",
+            "fixed.element",
+            "large",
+            "large.element",
+            "large.element.x",
+            "map",
+            "map.key",
+            "map.value",
+        ]);
+    }
+
+    /// A field without an entry, or whose entry has no field ID, keeps no ID, and so do its
+    /// nested fields.
+    #[test]
+    fn test_apply_name_mapping_skips_unmapped_fields() {
+        use arrow_schema::Fields;
+
+        use super::{apply_name_mapping_to_arrow_schema, build_field_id_map_from_arrow_schema};
+
+        let int = |name: &str| Field::new(name, DataType::Int32, true);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![int("a"), int("b")])),
+                true,
+            ),
+            Field::new("t", DataType::Struct(Fields::from(vec![int("c")])), true),
+        ]));
+        let entry = |id, name: &str, fields| MappedField::new(id, vec![name.to_string()], fields);
+        let name_mapping = NameMapping::new(vec![
+            // No entry for `s.b`.
+            entry(Some(1), "s", vec![entry(Some(2), "a", vec![])]),
+            entry(None, "t", vec![entry(Some(3), "c", vec![])]),
+        ]);
+
+        let mapped = apply_name_mapping_to_arrow_schema(arrow_schema, &name_mapping).unwrap();
+
+        // Only `s.a`, leaf 0, resolves to an ID.
+        assert_eq!(
+            build_field_id_map_from_arrow_schema(&mapped),
+            HashMap::from([(2, 0)])
+        );
     }
 
     /// Test reading Parquet files without field IDs with partial projection.

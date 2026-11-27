@@ -32,7 +32,8 @@ use crate::write_handler::{
     arrow_column_to_iceberg_type, configured_write_target,
     default_to_iceberg_literal as alter_default_to_iceberg_literal, default_write_catalog,
     geospatial_iceberg_type, parse_partition_transform_sql, requested_format_version,
-    resolve_target_catalog, sql_type_to_arrow, sql_type_to_arrow_for, CatalogDiscovery,
+    resolve_target_catalog, sql_type_to_arrow, sql_type_to_arrow_for, unbound_partition_field,
+    CatalogDiscovery,
 };
 use sqe_core::column_tags::{self, ColumnTagMap};
 use sqe_policy::tag_conflict_guard::TagConflictGuard;
@@ -2483,12 +2484,8 @@ impl CatalogOps {
                             "ALTER TABLE PARTITION FIELD: column '{source_name}' not found in table schema"
                         ))
                     })?;
-            Ok(UnboundPartitionField {
-                source_id,
-                field_id: None, // assigned below
-                name: target_name,
-                transform,
-            })
+            // The field id is assigned below.
+            unbound_partition_field(source_id, None, target_name, transform)
         };
 
         // Locate an existing field by transform-SQL fragment, matching on the
@@ -2499,7 +2496,7 @@ impl CatalogOps {
             let (_src, target_name, _transform) = parse_partition_transform_sql(transform_sql)?;
             fields
                 .iter()
-                .position(|f| f.name == target_name)
+                .position(|f| f.name() == target_name)
                 .ok_or_else(|| {
                     SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
                         "ALTER TABLE PARTITION FIELD: no existing partition field matches '{transform_sql}'"
@@ -2509,15 +2506,14 @@ impl CatalogOps {
 
         let action_label = match evolution {
             PartitionEvolution::AddField { transform_sql, .. } => {
-                let mut new_field = resolve_transform(transform_sql)?;
-                if fields.iter().any(|f| f.name == new_field.name) {
+                let new_field = resolve_transform(transform_sql)?;
+                if fields.iter().any(|f| f.name() == new_field.name()) {
                     return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
                         "ALTER TABLE ADD PARTITION FIELD: a partition field named '{}' already exists",
-                        new_field.name
+                        new_field.name()
                     )));
                 }
-                new_field.field_id = Some(next_field_id);
-                fields.push(new_field);
+                fields.push(new_field.with_field_id(next_field_id));
                 "add_partition_field"
             }
             PartitionEvolution::DropField { transform_sql, .. } => {
@@ -2531,27 +2527,26 @@ impl CatalogOps {
                 ..
             } => {
                 let pos = find_field_pos(&fields, old_transform_sql)?;
-                let mut new_field = resolve_transform(new_transform_sql)?;
+                let new_field = resolve_transform(new_transform_sql)?;
                 // Reject a no-op REPLACE so the user gets a clear error rather
                 // than a silently identical spec.
-                if fields[pos].name == new_field.name {
+                if fields[pos].name() == new_field.name() {
                     return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
                         "ALTER TABLE REPLACE PARTITION FIELD: old and new fields are identical ('{}')",
-                        new_field.name
+                        new_field.name()
                     )));
                 }
                 fields.remove(pos);
-                if fields.iter().any(|f| f.name == new_field.name) {
+                if fields.iter().any(|f| f.name() == new_field.name()) {
                     return Err(SqeError::with_code(
                         SqeErrorCode::ExecutionFailed,
                         format!(
                             "ALTER TABLE REPLACE PARTITION FIELD: target field '{}' already exists",
-                            new_field.name
+                            new_field.name()
                         ),
                     ));
                 }
-                new_field.field_id = Some(next_field_id);
-                fields.push(new_field);
+                fields.push(new_field.with_field_id(next_field_id));
                 "replace_partition_field"
             }
         };
@@ -2562,10 +2557,10 @@ impl CatalogOps {
         // single-source `unknown` field. Dropping it is fine.
         if let Some(f) = fields
             .iter()
-            .find(|f| f.transform == iceberg::spec::Transform::Unknown)
+            .find(|f| f.transform() == iceberg::spec::Transform::Unknown)
         {
             let transform = f
-                .field_id
+                .field_id()
                 .and_then(|id| current_spec.unknown_transform(id))
                 .map_or("unknown", |u| u.transform.as_str());
             return Err(SqeError::with_code(
@@ -2573,7 +2568,7 @@ impl CatalogOps {
                 format!(
                     "ALTER TABLE PARTITION FIELD: partition field '{}' uses transform '{transform}', \
                      which SQE cannot carry into a new spec; drop that field first",
-                    f.name
+                    f.name()
                 ),
             ));
         }

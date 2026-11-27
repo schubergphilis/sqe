@@ -112,14 +112,15 @@ fn rebuild_with_props(table: &Table, props: HashMap<String, String>) -> sqe_core
 pub(super) async fn cached_rest_catalog(
     cache_key: String,
     token_fingerprint: &str,
-    props: HashMap<String, String>,
+    mut props: HashMap<String, String>,
 ) -> sqe_core::Result<Arc<RestCatalog>> {
     use iceberg::CatalogBuilder;
     if let Some(cached) = REST_CATALOG_CACHE.get(&cache_key).await {
         return Ok(cached);
     }
+    super::disable_vendor_table_cache(&mut props);
     let catalog = iceberg_catalog_rest::RestCatalogBuilder::default()
-        .with_client(super::shared_vendored_http_client())
+        .with_client(super::shared_http_client())
         .with_storage_factory(crate::storage_factory())
         .load(format!("sqe-session-{token_fingerprint}"), props)
         .await
@@ -555,6 +556,52 @@ mod tests {
             .into_iter()
             .filter(|r| r.url.path() == p)
             .collect()
+    }
+
+    /// The vendored client's table cache stays off: a second load of an
+    /// unchanged table is a full `loadTable`, never a conditional one
+    /// answered from that cache.
+    #[tokio::test]
+    async fn rest_client_reloads_tables_without_vendor_cache() {
+        use iceberg::Catalog;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {}, "overrides": {"prefix": "wh"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ORDERS_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_raw(LOAD_TABLE_RESPONSE, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let props = HashMap::from([
+            ("uri".to_string(), server.uri()),
+            ("warehouse".to_string(), "wh".to_string()),
+        ]);
+        let catalog = cached_rest_catalog(
+            format!("vendor-cache-off-{}", Uuid::new_v4()),
+            "vendor-cache-off",
+            props,
+        )
+        .await
+        .expect("catalog");
+        catalog.load_table(&orders()).await.expect("first load");
+        catalog.load_table(&orders()).await.expect("second load");
+        let loads = hits(&server, ORDERS_PATH).await;
+        assert_eq!(loads.len(), 2);
+        for r in loads {
+            assert!(
+                r.headers.get("if-none-match").is_none(),
+                "conditional loadTable: the vendor table cache is on"
+            );
+        }
     }
 
     #[tokio::test]

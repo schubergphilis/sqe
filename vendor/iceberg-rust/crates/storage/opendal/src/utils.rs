@@ -20,6 +20,10 @@ pub(crate) fn is_truthy(value: &str) -> bool {
 }
 
 /// Convert an opendal error into an iceberg error.
+///
+/// SQE PATCH(range-not-satisfied): a read past the end of an object (a truncated
+/// file, or a manifest-recorded size that is too large) is a data problem, so it
+/// maps to `DataInvalid`; the Parquet reader then names the file in its error.
 pub(crate) fn from_opendal_error(e: opendal::Error) -> iceberg::Error {
     let kind = if e.kind() == opendal::ErrorKind::RangeNotSatisfied {
         iceberg::ErrorKind::DataInvalid
@@ -27,4 +31,23 @@ pub(crate) fn from_opendal_error(e: opendal::Error) -> iceberg::Error {
         iceberg::ErrorKind::Unexpected
     };
     iceberg::Error::new(kind, "Failure in doing io operation").with_source(e)
+}
+
+#[cfg(test)]
+mod range_error_tests {
+    use super::from_opendal_error;
+
+    #[test]
+    fn range_not_satisfied_is_data_invalid() {
+        let err = opendal::Error::new(opendal::ErrorKind::RangeNotSatisfied, "past end");
+        assert_eq!(
+            from_opendal_error(err).kind(),
+            iceberg::ErrorKind::DataInvalid
+        );
+        let err = opendal::Error::new(opendal::ErrorKind::Unexpected, "boom");
+        assert_eq!(
+            from_opendal_error(err).kind(),
+            iceberg::ErrorKind::Unexpected
+        );
+    }
 }

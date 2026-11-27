@@ -27,7 +27,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_file_io_memory_serialization_roundtrip() {
-        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::memory())).build();
+        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Memory)).build();
         let serialized = file_io.serialize_all().unwrap();
         let file_io = FileIO::deserialize_all(&serialized).unwrap();
         let path = "memory://serialization-roundtrip";

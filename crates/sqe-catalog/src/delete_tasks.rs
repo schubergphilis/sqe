@@ -26,7 +26,7 @@ pub fn decode(bytes: &[u8]) -> serde_json::Result<Vec<FileScanTask>> {
 pub fn has_equality_deletes(task: &FileScanTask) -> bool {
     task.deletes()
         .iter()
-        .any(|d| d.file_type == DataContentType::EqualityDeletes)
+        .any(|d| d.file_type() == DataContentType::EqualityDeletes)
 }
 
 #[cfg(test)]
@@ -74,6 +74,7 @@ mod tests {
             .with_record_count(Some(2))
             .with_sequence_number(3)
             .build()
+            .unwrap()
     }
 
     #[test]
@@ -82,12 +83,9 @@ mod tests {
         let back = decode(&encode(&tasks).unwrap()).unwrap();
         assert_eq!(back, tasks);
         let dv = &back[0].deletes()[0];
-        assert_eq!(dv.content_offset, Some(4));
-        assert_eq!(dv.content_size_in_bytes, Some(40));
-        assert_eq!(
-            dv.referenced_data_file.as_deref(),
-            Some("s3://b/t/data/f.parquet")
-        );
+        assert_eq!(dv.content_offset(), Some(4));
+        assert_eq!(dv.content_size_in_bytes(), Some(40));
+        assert_eq!(dv.referenced_data_file(), Some("s3://b/t/data/f.parquet"));
         assert!(!has_equality_deletes(&back[0]));
     }
 
@@ -100,7 +98,8 @@ mod tests {
             .with_file_format(DataFileFormat::Parquet)
             .with_partition_spec_id(0)
             .with_equality_ids(Some(vec![1]))
-            .build();
+            .build()
+            .unwrap();
         assert!(has_equality_deletes(&task(vec![deletion_vector(), eq])));
     }
 }

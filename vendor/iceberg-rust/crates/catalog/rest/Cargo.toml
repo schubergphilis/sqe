@@ -30,16 +30,20 @@ license = "Apache-2.0"
 repository = { workspace = true }
 
 [features]
+default = []
 # SQE: SigV4 auth for AWS Iceberg REST endpoints (S3 Tables, Glue Iceberg
 # REST, Lake Formation) and S3-compatible servers that sign the catalog
 # (RustFS S3 Tables). Off by default so a pure-OSS REST stack (Polaris,
-# Nessie, Lakekeeper) doesn't pull in the AWS SDK.
+# Nessie, Lakekeeper) doesn't pull in the AWS SDK. Apache's own `sigv4`
+# feature (auth/sigv4.rs) sits next to it until the two are compared.
 aws-sigv4 = [
   "dep:aws-sigv4",
   "dep:aws-credential-types",
   "dep:aws-config",
   "dep:aws-smithy-http-client",
 ]
+# SigV4 request signing. Off by default to keep the AWS crates out.
+sigv4 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:sha2"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -47,14 +51,15 @@ async-trait = { workspace = true }
 # `default-https-client` off (it hardcodes the aws-lc provider); sigv4.rs
 # supplies an explicit ring HTTPS client for the credential chain.
 aws-config = { workspace = true, optional = true }
-aws-credential-types = { version = "1", optional = true }
-aws-sigv4 = { version = "1", optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-sigv4 = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 http = { workspace = true }
 iceberg = { workspace = true }
 itertools = { workspace = true }
+moka = { workspace = true, features = ["sync"] }
 # SQE: MUST match SQE's workspace opentelemetry version. This vendor tree is
 # its own workspace, so the pin cannot be inherited and drifts silently. A
 # mismatch puts two opentelemetry versions in the graph, each with its OWN
@@ -63,10 +68,11 @@ itertools = { workspace = true }
 # Everything still compiles; distributed tracing just stops. See sqe-catalog
 # tests/mount_rest_test.rs::polaris_requests_preserve_the_incoming_trace_id.
 opentelemetry = "0.33"
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["form", "query"] }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = "0.34"

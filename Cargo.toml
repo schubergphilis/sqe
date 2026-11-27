@@ -159,12 +159,6 @@ axum = "0.8"
 # binary was paying for. With ring the only provider feature in the graph,
 # rustls selects it automatically for every client reqwest builds.
 reqwest = { version = "0.13", features = ["json", "rustls-no-provider", "form", "query"], default-features = false }
-# The vendored iceberg-catalog-rest still builds on reqwest 0.12, so its
-# `RestCatalogBuilder::with_client` needs a 0.12 `Client`. sqe-catalog builds
-# one with the same `[catalog]` deadlines (review 300). No features: the
-# vendored crate already selects TLS; this only names the type.
-reqwest_legacy = { package = "reqwest", version = "0.12", default-features = false }
-
 # gRPC (Arrow Flight) — arrow-flight 57 requires tonic 0.14
 # `tls-native-roots` is what lets `sqe_core::tls::tonic_client` reach an
 # `https://` peer that has no explicit `[coordinator.tls] ca_file`. Finding

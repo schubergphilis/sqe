@@ -326,7 +326,7 @@ pub fn delete_heavy_files(
     for (path, tasks) in tasks_by_path {
         let distinct: HashSet<&str> = tasks
             .iter()
-            .flat_map(|t| t.deletes().iter().map(|d| d.file_path.as_str()))
+            .flat_map(|t| t.deletes().iter().map(|d| d.file_path()))
             .collect();
         if distinct.len() >= threshold {
             out.insert(path.clone());
@@ -369,16 +369,16 @@ pub fn delete_ratio_heavy_files(
         let mut dv_rows: Option<u64> = None;
         let mut scoped_rows: u64 = 0;
         for d in tasks.iter().flat_map(|t| t.deletes().iter()) {
-            if !seen.insert(d.file_path.as_str()) {
+            if !seen.insert(d.file_path()) {
                 continue;
             }
-            if d.file_type != DataContentType::PositionDeletes
-                || d.referenced_data_file.as_deref() != Some(path.as_str())
+            if d.file_type() != DataContentType::PositionDeletes
+                || d.referenced_data_file() != Some(path.as_str())
             {
                 continue;
             }
-            let Some(n) = d.record_count else { continue };
-            if d.file_format == iceberg::spec::DataFileFormat::Puffin {
+            let Some(n) = d.record_count() else { continue };
+            if d.file_format() == iceberg::spec::DataFileFormat::Puffin {
                 dv_rows = Some(dv_rows.map_or(n, |m| m.max(n)));
             } else {
                 scoped_rows = scoped_rows.saturating_add(n);
@@ -1064,6 +1064,7 @@ mod tests {
         referenced: Option<&str>,
         rows: Option<u64>,
     ) -> iceberg::scan::FileScanTaskDeleteFile {
+        let is_dv = format == iceberg::spec::DataFileFormat::Puffin;
         iceberg::scan::FileScanTaskDeleteFile::builder()
             .with_file_path(path.to_string())
             .with_file_size_in_bytes(1)
@@ -1071,8 +1072,12 @@ mod tests {
             .with_file_format(format)
             .with_partition_spec_id(0)
             .with_referenced_data_file(referenced.map(str::to_string))
+            // A deletion vector must say where its blob sits in the Puffin file.
+            .with_content_offset(is_dv.then_some(4))
+            .with_content_size_in_bytes(is_dv.then_some(40))
             .with_record_count(rows)
             .build()
+            .unwrap()
     }
 
     fn dv(path: &str, data: &str, rows: u64) -> iceberg::scan::FileScanTaskDeleteFile {
@@ -1210,18 +1215,13 @@ mod tests {
             None,
             Some(90),
         );
+        // A deletion vector without a row count is refused when the scan
+        // task is built, so it never reaches this function.
         let other_file = dv("b.puffin", "b", 90);
-        let no_count = delete_desc(
-            "a.puffin",
-            DataContentType::PositionDeletes,
-            iceberg::spec::DataFileFormat::Puffin,
-            Some("a"),
-            None,
-        );
         let map = by_path(vec![ratio_task(
             "a",
             Some(100),
-            vec![equality, unscoped, other_file, no_count],
+            vec![equality, unscoped, other_file],
         )]);
         assert!(delete_ratio_heavy_files(&map, 0.01).is_empty());
     }

@@ -47,6 +47,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -57,7 +58,7 @@ use aws_sigv4::http_request::{
 };
 use aws_sigv4::sign::v4;
 use http::HeaderValue;
-use iceberg::{Error, ErrorKind, Result};
+use iceberg::{Error, ErrorKind, Result, SessionContext};
 use tokio::sync::OnceCell;
 
 use crate::auth::{AuthManager, AuthSession};
@@ -94,6 +95,9 @@ pub struct SigV4Manager {
     fallback: Arc<dyn AuthManager>,
     user_requested: bool,
     bearer_bound: bool,
+    /// Whether [`AuthManager::catalog_session`] chose SigV4; when it did not,
+    /// per-request sessions come from `fallback`.
+    signing: AtomicBool,
 }
 
 impl SigV4Manager {
@@ -109,6 +113,7 @@ impl SigV4Manager {
             user_requested: forced || sigv4_enabled(props),
             bearer_bound: non_empty(props, "token").is_some()
                 || non_empty(props, "credential").is_some(),
+            signing: AtomicBool::new(false),
         }
     }
 
@@ -160,10 +165,25 @@ impl AuthManager for SigV4Manager {
         client: &HttpClient,
         props: &HashMap<String, String>,
     ) -> Result<Arc<dyn AuthSession>> {
-        match self.signer(props) {
+        let signer = self.signer(props);
+        self.signing.store(signer.is_some(), Ordering::Relaxed);
+        match signer {
             Some(signer) => Ok(Arc::new(SigV4Session(signer))),
             None => self.fallback.catalog_session(client, props).await,
         }
+    }
+
+    async fn contextual_session(
+        &self,
+        context: &SessionContext,
+        catalog_session: Arc<dyn AuthSession>,
+    ) -> Result<Arc<dyn AuthSession>> {
+        if self.signing.load(Ordering::Relaxed) {
+            return Ok(catalog_session);
+        }
+        self.fallback
+            .contextual_session(context, catalog_session)
+            .await
     }
 }
 
@@ -388,14 +408,13 @@ impl SigV4Signer {
             // SAFETY: `name_str` is one of `authorization`,
             // `x-amz-date`, etc., all valid header names by
             // construction.
-            let header_name = http::HeaderName::from_bytes(name_str.as_bytes())
-                .map_err(|e| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("SigV4 produced an invalid header name {name_str}"),
-                    )
-                    .with_source(e)
-                })?;
+            let header_name = http::HeaderName::from_bytes(name_str.as_bytes()).map_err(|e| {
+                Error::new(
+                    ErrorKind::DataInvalid,
+                    format!("SigV4 produced an invalid header name {name_str}"),
+                )
+                .with_source(e)
+            })?;
             headers.insert(header_name, value);
         }
 
@@ -407,6 +426,59 @@ impl SigV4Signer {
 mod tests {
     use super::*;
     use crate::auth::NoopAuthManager;
+
+    /// A fallback that counts `contextual_session` calls.
+    #[derive(Debug, Default)]
+    struct ContextualManager(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl AuthManager for ContextualManager {
+        async fn init_session(
+            &self,
+            _client: &HttpClient,
+            _props: &HashMap<String, String>,
+        ) -> Result<Box<dyn AuthSession>> {
+            Ok(Box::new(crate::auth::NoopSession))
+        }
+
+        async fn catalog_session(
+            &self,
+            _client: &HttpClient,
+            _props: &HashMap<String, String>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            Ok(Arc::new(crate::auth::NoopSession))
+        }
+
+        async fn contextual_session(
+            &self,
+            _context: &SessionContext,
+            catalog_session: Arc<dyn AuthSession>,
+        ) -> Result<Arc<dyn AuthSession>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(catalog_session)
+        }
+    }
+
+    #[tokio::test]
+    async fn contextual_session_reaches_the_fallback_when_not_signing() {
+        let fallback = Arc::new(ContextualManager::default());
+        let manager = SigV4Manager::wrap(fallback.clone(), &props(&[("token", "t")]), false);
+        let client = HttpClient::new(
+            &crate::RestCatalogConfig::builder()
+                .uri("http://localhost".to_string())
+                .build(),
+        )
+        .unwrap();
+        let session = manager
+            .catalog_session(&client, &props(&ADVERTISED))
+            .await
+            .unwrap();
+        manager
+            .contextual_session(&SessionContext::empty(), session)
+            .await
+            .unwrap();
+        assert_eq!(fallback.0.load(Ordering::SeqCst), 1);
+    }
 
     fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -458,6 +530,10 @@ mod tests {
             &props(&[("rest.sigv4-enabled", "true")]),
             false,
         );
-        assert!(manager.signer(&props(&[("rest.sigv4-enabled", "true")])).is_none());
+        assert!(
+            manager
+                .signer(&props(&[("rest.sigv4-enabled", "true")]))
+                .is_none()
+        );
     }
 }

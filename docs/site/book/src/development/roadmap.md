@@ -122,7 +122,12 @@ CoW rewrites affected data files entirely, and is partition-aware: only the part
 
 ### Iceberg Dependency
 
-Uses the iceberg-rust fork vendored at `vendor/iceberg-rust/` for `rewrite_files()`. When upstream apache/iceberg-rust ships `OverwriteAction` (tracked in Epic #2186), the dependency can be migrated back to the official crate.
+Uses the iceberg-rust tree vendored at `vendor/iceberg-rust/` for `rewrite_files()`. The tree is now rebased on apache `main`, with two open apache pull requests applied at a pinned tip: the merging snapshot producer and manifest filter, and the retry on 401 / 419. SQE carries its own patches on top only where upstream has no equivalent; `vendor/iceberg-rust/README.md` lists each one with its drop condition.
+
+- [x] Rebase the vendored tree on apache `main` and drop the patches upstream now covers
+- [ ] Move the remaining legacy transaction actions onto the merging snapshot producer
+- [ ] Take apache's overwrite and rewrite-manifests pull requests once they merge
+- [ ] Offer the SQE read-path patches upstream, one pull request each
 
 ### SQE Changes
 

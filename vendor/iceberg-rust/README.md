@@ -1,26 +1,35 @@
 # iceberg-rust (SQE vendored copy)
 
-Built from three layers, in this order:
+Built from these layers, in this order:
 
-1. **apache/iceberg-rust `main` @ `119fad92c`** (2026-09-24). Base for everything:
-   core, catalogs, the OpenDAL storage crate. Arrow / Parquet 59.2, no DataFusion.
-2. **risingwavelabs/iceberg-rust `dev_rebase_main_20260807` @ `07906417c`**, merged on
-   top in one merge commit. It carries the row-level write stack apache still lacks:
-   `ReplaceFilesAction` (rewrite and overwrite), position-delete and deletion-vector
-   writers, rewrite manifests, snapshot and orphan cleanup, delete pruning by file
-   metrics (#213, #214), the V3 row-lineage reader (#239) and ~40 fixes.
-3. **SQE patch families**, re-applied on the result. Every site is marked
-   `SQE PATCH (sqe#NNN)`.
+1. **The previous vendored tree**: apache `main` @ `119fad92c` (2026-09-24), with
+   risingwavelabs/iceberg-rust `dev_rebase_main_20260807` @ `07906417c` merged on top
+   and the SQE patch families below. The RisingWave layer brought the row-level write
+   stack apache still lacks: `ReplaceFilesAction` (rewrite and overwrite),
+   position-delete and deletion-vector writers, rewrite manifests, snapshot and orphan
+   cleanup, delete pruning by file metrics (RW #213, #214), the V3 row-lineage reader
+   (RW #239) and ~40 fixes. What apache has since shipped replaced the RW copy.
+2. **apache/iceberg-rust `main` @ `b879b9626`** (2026-11-10, the last commit on Arrow /
+   Parquet 59), merged into that tree in one merge commit. Every apache backport the old
+   README listed (rounds 1 to 3, and #3277, #3516, #3454, #3145, #3354, #3107, #3267,
+   #3341, #3342) is part of this base, so the backports are gone.
+3. **Open apache PRs, applied at a pinned PR tip** until they merge upstream:
+
+   | PR | Tip | What |
+   |---|---|---|
+   | apache #3564 | `38c731493` | Merging snapshot producer and manifest filter (`transaction/snapshot/merging.rs`, `manifest_filter.rs`) |
+   | apache #3769 | `633bead0` | `AuthSession::on_unauthorized` -> `UnauthorizedAction` and `HttpRequest::try_clone`: a REST request rejected with 401 or 419 is retried when the session asks. Replaces SQE's own refresh-after-401 patch |
+
+   Drop a row when the PR merges and the next refresh picks it up.
+4. **SQE patch families**, re-applied on the result. Every site is marked
+   `SQE PATCH (...)`.
 
 The DataFusion integration moved out of iceberg-rust on 2026-09-17 (apache #3228). It
 is vendored separately in `../datafusion-iceberg`.
 
-Geometry / geography is backported from apache ahead of the next re-vendor (sqe#863):
-`697abcee` (the types, part 1 of 3) and PR #3341 at `a7af50d5` (read as `LargeBinary`
-tagged `geoarrow.wkb`, part 2). Part 3, the writer (PR #3342), is still a draft
-upstream; its `parquet_writer.rs` change is carried as `SQE PATCH (sqe#863)`: no byte-wise
-min/max for geospatial columns, and a geometry column's bounds taken from the parquet
-bounding box. A re-vendor past these commits drops the backport.
+Iceberg `binary` maps to Arrow `Binary` since apache #2710 (this tree mapped it to
+`LargeBinary` before). Geometry and geography read and write as apache ships them
+(#3341, #3342); SQE's `GeoBoundsAggregator` backport is gone.
 
 ## Crates
 
@@ -38,134 +47,92 @@ Upstream `testdata/` is vendored in full, so `cargo test -p iceberg --lib` runs 
 
 ## SQE patch families
 
-| # | Patch | Where |
-|---|---|---|
-| 1 | `DynamicPredicate` runtime-filter pushdown | `expr/dynamic.rs`, `scan/mod.rs`, `arrow/reader/file_reader.rs` |
-| 6 | Current-schema projection for non-time-travel scans (#358) | `scan/mod.rs` |
-| 7 | `DecodeGate` decode admission (#367) | `arrow/reader/mod.rs`, `pipeline.rs` (`read_parallel`) |
-| 8 | SBBF bloom row-group probing for runtime filters (#369) | `expr/visitors/sbbf_row_group_evaluator.rs`, `arrow/reader/pipeline.rs`; skips when apache's own bloom pass is on |
-| 9 | Fetch / decode pipelining (`with_fetch_ahead`, `DecodeGate::admit_fetch`) | `arrow/reader/pipeline.rs` |
-| 10 | Strict-metrics residual elimination | `scan/context.rs` |
-| — | Intra-file row-group split (#131), `FileScanTask::with_byte_range` | `arrow/reader/pipeline.rs`, `scan/task.rs` |
-| — | Hash-set membership for large `IN` row filters | `arrow/reader/predicate_visitor.rs` |
-| — | A page index is `Optional`, not `Required`: an incomplete one (Snowflake writes no offset index for VARIANT and nested columns) is dropped instead of failing the file with "missing offset index" (`SQE PATCH (partial-page-index)`) | `arrow/reader/file_reader.rs` (`preload_policy`) |
-| — | Read amplification: 64 KiB footer prefetch and 64 KiB range-coalesce gap (upstream 512 KiB / 1 MiB) | `arrow/reader/mod.rs` |
-| 2 | REST SigV4 as an `AuthManager` (`rest.sigv4-enabled`, server-advertised, never replaces a bearer) | `catalog/rest/src/sigv4.rs` |
-| — | Vended credentials win: `storage-credentials` longest-prefix selection, vended `s3.*`/`gcs.*`/`adls.sas-token*` keys replace local static keys in table FileIO (`SQE PATCH (vended-credentials)`); `is_vended_credential_key`, `select_storage_credential` and `table_file_io_props` are `pub` so engine-keyed reads merge keys from `/credentials` by the same rules (`SQE PATCH (engine credential identity, #934)`) | `catalog/rest/src/catalog.rs` (`table_file_io_props`) |
-| — | `RestCatalog::path_prefix`: the server-advertised `{prefix}`, for SQE's raw REST calls (`SQE PATCH (sqe#873)`) | `catalog/rest/src/catalog.rs` |
-| — | `RestCatalog::update_namespace`: `POST .../namespaces/{namespace}/properties` with the given keys as `updates`, nothing removed; upstream returns `FeatureUnsupported` (`SQE PATCH (sqe#922)`) | `catalog/rest/src/catalog.rs` |
-| — | Empty-token guards (#2) and W3C trace propagation | `catalog/rest/src/auth/oauth2.rs`, `client.rs` |
-| — | Refresh-after-401 on `AuthSession::on_unauthorized` (replaces RW #157; apache has no refresh) | `catalog/rest/src/auth/` |
-| — | 429 Too Many Requests replayed up to 6 times, `Retry-After` honoured (capped 10 s), else jittered backoff; Snowflake Horizon throttles bursts (`SQE PATCH (catalog-429)`) | `catalog/rest/src/client.rs` (`send_throttled`) |
-| 5 | Loader feature gates + `Send + Sync` | `catalog/loader` |
-| — | sqlx 0.9 (`AssertSqlSafe`, `LIMIT 0` schema probe) | `catalog/sql` |
-| — | Concurrent catalog bootstrap: a failed `CREATE TABLE IF NOT EXISTS` is ignored when the table exists afterwards (`SQE PATCH (sqe#872)`) | `catalog/sql/src/catalog.rs` (`create_table_if_missing`) |
-| — | `TableCommit::from_parts`: a public constructor so SQE's ALTER TABLE updates reach a non-REST `Catalog::update_table` (`SQE PATCH (embedded-alter)`) | `catalog/mod.rs` |
-| — | Ring-only TLS: no `default-https-client`, opendal no-provider transport installed on first use | root `Cargo.toml`, `storage/opendal` |
-| — | New-delete conflict guard on `ReplaceFilesAction` (`set_validate_from_snapshot_id`) | `transaction/replace_files.rs` |
-| — | `RowDeltaAction` (apache PR #2203; no upstream equivalent) | `transaction/row_delta.rs` |
-| — | `ReplaceTableShapeAction`: a schema- and spec-changing replace as one commit on the live table (field ids kept by name, explicit `spec-id` on `add-spec`, shape pins), and `with_sort_order` to make a requested sort order default in the same commit (`sqe#897`); `TableMetadata::schema_for_partition_spec` binds an old spec whose source column was dropped to a schema that still holds it, for manifests and validation (`SQE PATCH (sqe#892)`) | `transaction/replace_shape.rs`, `transaction/snapshot.rs`, `spec/table_metadata.rs` |
-| — | Puffin blob range check | `puffin/reader.rs` |
-| — | `ManifestFile::load_manifest` shim over apache's `ManifestReader` | `spec/manifest_list/manifest_file.rs` |
-| — | V3 `unknown` columns are never written to a data file (top-level projected out, nested refused) (`SQE PATCH (v3-unknown)`) | `writer/file_writer/parquet_writer.rs` |
-| — | Shredded V3 variants read: variant manifest bounds skipped, `typed_value` storage accepted and unshredded by `PromotePlan::Unshred` (`SQE PATCH (v3-shredded-variant)`) | `spec/manifest/_serde.rs`, `arrow/reader/projection.rs`, `arrow/record_batch_transformer.rs` |
-| — | Strings as `Utf8View`: `TableScanBuilder`/`ArrowReaderBuilder::with_string_view` decode top-level string columns as views; `string_view_schema`, view literals in the predicate visitor, view constants and defaults in the transformer (`SQE PATCH (string view)`) | `arrow/reader/mod.rs`, `arrow/reader/pipeline.rs`, `arrow/reader/predicate_visitor.rs`, `arrow/record_batch_transformer.rs`, `arrow/schema.rs`, `arrow/value.rs`, `scan/mod.rs` |
-| — | Static row filter opt-out: `TableScanBuilder`/`ArrowReaderBuilder::with_static_row_filter(false)` keeps the task predicate for row-group, page-index and bloom pruning but leaves it out of the per-row parquet `RowFilter`; equality deletes and the dynamic predicate stay in it. Default `true` (upstream behaviour) (`SQE PATCH (static row filter)`) | `arrow/reader/mod.rs`, `arrow/reader/pipeline.rs`, `scan/mod.rs` |
-| — | `RowGroupPruner`: an engine hook that drops row groups after the byte-range selection and before the predicate, for conditions iceberg-rust cannot express (shredded variant fields) (`SQE PATCH (sqe#870)`) | `arrow/reader/mod.rs`, `arrow/reader/pipeline.rs`, `scan/mod.rs` |
-| — | V3 `source-ids` read on partition fields: one id reads as `source-id`, several are refused by field name; `source-id` is always written (`SQE PATCH (sqe#864)`; apache #3267 carries the list but its bound field still holds one id) | `spec/partition.rs` |
+Scan and read path:
 
-Dropped because the new base already has them: the INT96, `read_with_metrics`, NaN,
-equality-delete NULL, positional-delete wakeup and run-buffering, constant-column and
-temporal-partition-path backports; RW #186 #188 #190 #196 #208; sqe#388 (apache's
-`post_form` sets the content type); FileIO scheme shims; SQE's OpenDAL operator cache.
-RW's BigLake GCP token exchange was dropped (SQE does not use it).
+| Patch | Where |
+|---|---|
+| `DynamicPredicate` runtime-filter pushdown (apache PR #2376) | `expr/dynamic.rs`, `scan/mod.rs`, `arrow/reader/file_reader.rs` |
+| Current-schema projection for non-time-travel scans (sqe#358) | `scan/mod.rs` |
+| `DecodeGate` decode admission (sqe#367); a waiting admission races the consumer going away, so a cancelled scan stops (sqe#788) | `arrow/reader/mod.rs`, `pipeline.rs` (`read_parallel`) |
+| SBBF bloom row-group probing for runtime filters (sqe#369); skips when apache's own bloom pass is on | `expr/visitors/sbbf_row_group_evaluator.rs`, `arrow/reader/pipeline.rs` |
+| Fetch / decode pipelining (`with_fetch_ahead`, `DecodeGate::admit_fetch`) | `arrow/reader/pipeline.rs` |
+| `read_parallel` workers race each open and batch read against the consumer closing (`cancel-open`) | `arrow/reader/pipeline.rs` |
+| Strict-metrics residual elimination | `scan/context.rs` |
+| Intra-file row-group split (sqe#131), `FileScanTask::with_byte_range` | `arrow/reader/pipeline.rs`, `scan/task.rs` |
+| Hash-set membership for large `IN` row filters | `arrow/reader/predicate_visitor.rs` |
+| A page index is `Optional`, not `Required`: an incomplete one (Snowflake writes no offset index for VARIANT and nested columns) is dropped instead of failing the file (`partial-page-index`) | `arrow/reader/file_reader.rs` (`preload_policy`) |
+| Read amplification: 64 KiB footer prefetch and 64 KiB range-coalesce gap (upstream 512 KiB / 1 MiB) | `arrow/reader/mod.rs` |
+| Strings as `Utf8View`: `with_string_view` decodes top-level string columns as views; view literals in the predicate visitor, view constants and defaults in the transformer (`string view`) | `arrow/reader/mod.rs`, `pipeline.rs` (in apache's `configure_arrow_reader_metadata`), `predicate_visitor.rs`, `arrow/record_batch_transformer.rs`, `arrow/schema.rs`, `arrow/value.rs`, `scan/mod.rs` |
+| Static row filter opt-out: `with_static_row_filter(false)` keeps the task predicate for row-group, page-index and bloom pruning but leaves it out of the per-row parquet `RowFilter`; equality deletes and the dynamic predicate stay in it. Default `true` (upstream behaviour) | `arrow/reader/mod.rs`, `pipeline.rs`, `scan/mod.rs` |
+| `RowGroupPruner`: an engine hook that drops row groups after the byte-range selection and before the predicate, for conditions iceberg-rust cannot express (shredded variant fields) (sqe#870) | `arrow/reader/mod.rs`, `pipeline.rs`, `scan/mod.rs` |
+| A column the file predates reads its `initial-default` in predicates, not NULL (sqe#830) | `arrow/reader/predicate_visitor.rs` |
+| Shredded V3 variants read: variant manifest bounds skipped, `typed_value` storage accepted and unshredded by `PromotePlan::Unshred` (`v3-shredded-variant`); a variant is recognised by shape because apache-avro 0.22 strips `logicalType` from records (`v3-variant`) | `spec/manifest/_serde.rs`, `arrow/reader/projection.rs`, `arrow/record_batch_transformer.rs` |
+| The delete file's sequence number survives `FileScanTask` serde; apache's shim dropped it and a worker read every delete as sequence 0 (`delete-sequence-number`) | `scan/task.rs` |
+| `RangeNotSatisfied` maps to `DataInvalid`; the parquet reader relies on it (`range-not-satisfied`) | `storage/opendal` |
+| Puffin footer ranges checked for overflow and EOF before reading | `puffin/reader.rs` |
 
-## Backported since the base
+Write path and transactions:
 
-Read-correctness fixes cherry-picked onto the tree above (2026-10-18), until the next
-full refresh picks them up:
+| Patch | Where |
+|---|---|
+| Commits to a named branch: `set_target_branch` on the apache producers. A missing branch forks from the current snapshot, a tag is refused, a dangling ref is refused, retention is kept; Java semantics. No apache PR commits to a non-`main` branch (`target-branch`) | `transaction/snapshot/{mod,simple,merging}.rs`, `transaction/append.rs` |
+| Transaction branches: `Table::pinned_to_ref`, `TableMetadata::pinned_to_ref`, branch publish action, `TableCommit::updates`, `RowDeltaAction` on a target branch (#821) | `table.rs`, `spec/table_metadata.rs`, `transaction/branch.rs`, `catalog/mod.rs`, `transaction/row_delta.rs` |
+| Legacy-producer bridge: `RowDeltaAction`, `ReplaceFilesAction` and `RewriteManifestsAction` still run on the SQE / RW snapshot producer behind apache's action trait. Exit: port each onto `MergingSnapshotProducer` (`legacy-producer`) | `transaction/legacy_snapshot.rs` |
+| `RowDeltaAction` (apache PR #2203; no upstream equivalent) | `transaction/row_delta.rs` |
+| `create_branch` / `create_tag` / `remove_ref` actions | `transaction/branch.rs` |
+| New-delete conflict guard on `ReplaceFilesAction` (`set_validate_from_snapshot_id`) | `transaction/replace_files.rs` |
+| `ReplaceTableShapeAction`: a schema- and spec-changing replace as one commit on the live table (field ids kept by name, explicit `spec-id` on `add-spec`, shape pins), and `with_sort_order` to make a requested sort order default in the same commit (sqe#897); `TableMetadata::schema_for_partition_spec` binds an old spec whose source column was dropped to a schema that still holds it (sqe#892) | `transaction/replace_shape.rs`, `transaction/legacy_snapshot.rs`, `spec/table_metadata.rs` |
+| Unknown transforms are refused by the shared producers before a commit (`unknown-transform`) | `transaction/snapshot/mod.rs` (`validate_known_transforms`) |
+| Manifest size estimate stays uncompressed after apache #3643 deflates manifests: same entries per manifest as before (`manifest-estimate`); revisit at the benchmark gate | `spec/manifest/writer.rs` |
+| `ManifestFile::load_manifest` shim over apache's `ManifestReader`, for the RW transaction and maintenance code | `spec/manifest_list/manifest_file.rs` |
+| V3 `unknown` columns are never written to a data file (top-level projected out, nested refused) (`v3-unknown`) | `writer/file_writer/parquet_writer.rs` |
+| V3 deletion vectors in the delete loader and the legacy producers | `arrow/caching_delete_file_loader.rs`, `transaction/legacy_snapshot.rs`, `transaction/row_delta.rs` |
+| V3 partition fields: SQE's bound `PartitionFieldSerde` and unknown transforms; apache #3267 reads `source-ids` on unbound fields (sqe#864) | `spec/partition.rs` |
 
-| Source | Commit | Fix |
-|---|---|---|
-| apache #2892 | `9a2111a91` | Pre-epoch `timestamptz` formatting |
-| apache #3247 | `615af68da` | BYTE_ARRAY page-index bounds decoded by field type |
-| apache #3256 | `fc682d7a0` | Decimal and fixed type string parsing |
-| apache #3314 | `ffa864bf2` | Page-index pruning dropped rows for INT32/INT64 decimals |
-| apache #3323 | `ecba0b537` | Day transform floors pre-epoch timestamps |
-| apache #2635 | `f2409e9f5` | Schema-added nested columns read as typed NULL arrays |
-| apache #3328 | `3c952e171` | Page-index pruning for FIXED_LEN_BYTE_ARRAY decimals |
-| apache #3327 | `1f3bc3405` | `-0.0` and `0.0` are distinct float literals |
-| apache #3386 | `e42840bc9` | FLBA decimal page-index tests |
-| apache #3070 | `d63e8610f` | Ambiguous case-insensitive field names are rejected |
-| apache #3255 | `050ddfda8` | Evolved nested structs reconciled by field id, not position (`PromotePlan`) |
-| apache #3334 | `2fddb1601` | Boolean literals rejected for non-boolean types |
-| apache #3303 | `9092073f9` | Nested field metadata stripped, container field names normalized |
-| apache #3364 | `693339072` | Short BYTE_ARRAY decimal row-group stats |
-| apache #3243 | `b154603a7` | Decimal and binary truncate literals |
-| apache #3416 | `a269dad56` | NOT rewritten out of the read predicate before pruning |
-| apache #3358 | `e6b2ed4fb` | Float partition values formatted like iceberg-java |
-| apache #2930 | `f83bec422` | UUID fields round-trip (`arrow.uuid` extension) |
-| RW | `c54989537` | `<`, `<=`, `NOT IN`, `NOT STARTS_WITH` never match a column missing from the file |
-| RW | `30a72274c` | Snapshot summaries count delete files dropped by the delete filter |
+Catalogs and storage:
 
-Round 2 (2026-10-24):
+| Patch | Where |
+|---|---|
+| REST SigV4 as an `AuthManager` (`rest.sigv4-enabled`, server-advertised, never replaces a bearer); forwards apache's per-call session when it does not sign (`aws-sigv4`) | `catalog/rest/src/sigv4.rs` |
+| Vended credentials win: `storage-credentials` longest-prefix selection, vended `s3.*`/`gcs.*`/`adls.sas-token*` keys replace local static keys in table FileIO; apache's table cache skips any table carrying vended keys (`vended-credentials`). `is_vended_credential_key`, `select_storage_credential` and `table_file_io_props` are `pub` so engine-keyed reads merge keys from `/credentials` by the same rules (#934) | `catalog/rest/src/catalog.rs` (`table_file_io_props`) |
+| `RestCatalog::path_prefix`: the server-advertised `{prefix}`, for SQE's raw REST calls (sqe#873) | `catalog/rest/src/catalog.rs` |
+| `RestCatalog::update_namespace`: `POST .../namespaces/{namespace}/properties` with the given keys as `updates`, nothing removed; upstream returns `FeatureUnsupported` (sqe#922) | `catalog/rest/src/catalog.rs` |
+| Multi-table `commit_transaction` (sqe#823) | `catalog/rest/src/{catalog,types}.rs`, `catalog/mod.rs`, `transaction/mod.rs` |
+| Embedded OAuth2 views: `bearer_token` / `bearer_token_rejected` over apache's per-call session | `catalog/rest/src/{catalog,client}.rs` |
+| An empty bearer token, or a `/v1/config` override that clears it, is refused (sqe#2) | `catalog/rest/src/auth/oauth2.rs` |
+| 429 Too Many Requests replayed up to 6 times, `Retry-After` honoured (capped 10 s), else jittered backoff, re-authenticating each replay; Snowflake Horizon throttles bursts (`catalog-429`) | `catalog/rest/src/client.rs` (`send_throttled`) |
+| REST client span with W3C `traceparent`, and a warning on 401 (sqe#803, `observability`) | `catalog/rest/src/client.rs` |
+| Loader feature gates + `Send + Sync` (`loader-features`) | `catalog/loader` |
+| sqlx 0.9 (`AssertSqlSafe`, `LIMIT 0` schema probe) | `catalog/sql` |
+| Concurrent catalog bootstrap: a failed `CREATE TABLE IF NOT EXISTS` is ignored when the table exists afterwards (sqe#872) | `catalog/sql/src/catalog.rs` (`create_table_if_missing`) |
+| `TableCommit::from_parts`: a public constructor so SQE's ALTER TABLE updates reach a non-REST `Catalog::update_table` (`embedded-alter`) | `catalog/mod.rs` |
+| Ring-only TLS: no `default-https-client`, opendal no-provider transport installed on first use | root `Cargo.toml`, `storage/opendal` (`install_http_transport`) |
+| `Storage::list` for the OpenDAL storages; `remove_orphan_files` needs `FileIO::list` (`storage-list`) | `storage/opendal` |
+| OpenDAL Prometheus metrics layer, ported from RW #232 (`opendal metrics`) | `storage/opendal` (`install_prometheus_metrics`) |
 
-| Source | Commit | Fix |
-|---|---|---|
-| apache #3502 | `aa9986fe` | NaN row-group bounds might match inequalities |
-| apache #3476 | `217e66db` | Float JSON values read like iceberg-java |
-| apache #3473 | `464225dc` | Empty projections prune data columns |
-| apache #3483 | `5c271576` | Promoted (int -> long, float -> double) partition values and bounds widened before pruning |
-| apache #3431 | `1c05452b` | Partition specs produced by spec evolution accepted |
-| apache #3413 | `e4b9c3ef` | Highest matching partition field id reused |
-| RW #261 | `35266e28` | `rewrite_files` inherits parent snapshot properties |
-| RW #262 | `6155e752` | Added files written into per-spec manifests |
-| RW #246 | `5d8df5e5` | Snapshot summary totals never wrap below zero |
+SQE turns apache's REST table cache off (`rest-table-cache.max-entries=0`, set in
+`sqe-catalog`): SQE's own per-user metadata cache already revalidates with ETag / 304
+and is invalidated on every write.
 
-Two SQE patches came with round 2, both for files written before an `int` -> `long` or
-`float` -> `double` promotion: `Transform::to_human_string` widens the partition literal
-before formatting it (a DELETE removing such a file panicked building the summary
-partition path), and `ManifestWriter::write_manifest_file` widens carried-over partition
-literals to the manifest's partition type, as iceberg-java's projected read does (the
-commit failed with "value is not compatible with type").
+## Dropped in this refresh
 
-The shredded-variant patch moved into #3255's plan as `PromotePlan::Unshred`. Local
-adjustments: #3303's variant test expects `value` required (this tree's storage
-layout), #3327's test uses the infallible `source_id` builder. Round 2: #3483 keeps
-this tree's `scan/mod.rs` and drops its scan-level fixtures (covered by the SQE
-`type_promotion_keeps_old_files_in_filtered_scans` integration test); #3431 keeps the
-`allow_non_primitive_void_source` flag; #3413 keys on a single `source_id`; #262 keeps
-the V3 deletion-vector check in `validate_added_files`.
+- The RW snapshot producer (`transaction/snapshot.rs`) and `BoxedTransactionAction`:
+  apache's `snapshot/{mod,simple}.rs` and #3564's merging producer replace them; three
+  actions stay on the legacy bridge above.
+- The RW OpenDAL operator cache (RW #210, #236) and RW `IO_*` options (apache #3605
+  carries retry config). The benchmark gate decides whether the operator cache comes back.
+- The RW azblob backend and BigLake GCP token exchange (SQE enables neither).
+- Fast-append extras: `set_snapshot_id` / `generate_snapshot_id`, delete files through
+  fast append, `set_check_duplicate` (apache has `with_check_duplicate`). SQE has no
+  caller; deletes commit through `RowDeltaAction`.
+- SQE's refresh-after-401 patch (replaced by apache #3769), its `promote_to` copy in
+  `transform.rs` (equal to #3564's fix), its unbound partition-field serde (apache
+  #3267), the geo bounds backport (apache #3342) and RW's name-mapping backport (apache
+  #3384, #3437).
 
-Round 3 (2026-11-01):
-
-| Source | Commit | Fix |
-|---|---|---|
-| apache #3539 | `36aa0e43` | Parquet writer skips NaN when it tracks min/max |
-| apache #3437 | `de0a6ac8` | Nested struct fields of files without field ids read as null |
-| apache #3432 | `1ee5c72a` | Dropped-source partition values (int, long, uuid, decimal) render instead of panicking |
-| apache #3420 | `b5cc6a1c` | Partition field name check skipped for a dropped source column |
-| apache #3144 | `2135b377` | `IN` predicates prune when every literal falls outside the bounds on either side |
-| RW #264 | `9b1bce2d` | Manifest bounds on non-primitive fields are ignored, not an error |
-| RW #269 | `c61e1f32` | Writers stamp the unpartitioned spec id on their files |
-
-Round 3 adjustments: #3144 keeps this tree's fallible `bytes_to_datum` (an undecodable
-bound keeps the file); #3432's summary fix lives in `collect_file` (this tree has no
-`transaction/snapshot/mod.rs`), it also covers `int` -> `long` promotion, and its
-partition-path test is replaced by a `Datum` display test in `spec/values/tests.rs`;
-RW #264 keeps the shredded-variant branch ahead of the primitive check.
-
-Deferred to a separate change, measured with the engine bench: apache #3277 (data-file
-opens on the IO runtime; collides with this tree's pipeline patches), #3516 and #3454
-(scan and delete-selection perf), and RW #263 (one delete manifest per spec). RW #265
-(deleting duplicate data file references) rewrites the commit path that carries SQE's
-own summary patches; until then such a delete fails with "referenced multiple times".
-
-Not taken: apache #3145 (makes `FileScanTaskDeleteFile` fields private and its builder
-fallible; needs an SQE API migration and collides with the DV patches), #3354 (Avro
-reader locking), #2904 (already here as the sqe#358 patch in `scan/mod.rs`), #3107, and
-#3267 (`UnboundPartitionField` source-ids; changes the partition builder API, deferred to
-sqe#864).
+Not taken from RisingWave: RW #263 (one delete manifest per spec) and #265 (deleting
+duplicate data file references) are on a later RW branch than the one merged here.
+Until #265 lands somewhere, such a delete fails with "referenced multiple times".
 
 ## Fixes the merged test suite surfaced
 
@@ -178,18 +145,20 @@ sqe#864).
 
 ## Refreshing
 
-Work in a scratch clone of apache/iceberg-rust with `rw` as a second remote:
+Work in a scratch clone that holds the current vendored tree as a commit, with
+`apache` as a remote:
 
 ```
-git checkout -B sqe-base origin/main
-git merge --no-ff rw/dev_rebase_main_<date>        # one merge, not per-commit picks
-# SQE's delta = diff between the previous vendored tree and its merge base:
-git diff <old-base> <old-sqe-tree> -- crates > sqe-delta.patch
-git apply -3 sqe-delta.patch                       # port what conflicts by intent
-cargo test --workspace --exclude pyiceberg_core_rust --exclude iceberg-integration-tests --lib
+git merge --no-ff apache/main                      # one merge, not per-commit picks
+git fetch apache pull/<n>/head && git cherry-pick <base>..<tip>   # each open PR above
+cargo +<toolchain> test -p iceberg --lib           # then each catalog / storage crate
 ```
+
+Port SQE patches that conflict by intent, one commit per family, and keep a ledger of
+what was taken, dropped and re-ported. Check every `SQE PATCH` marker and every
+serde shim field by eye: marker counts miss unmarked code.
 
 Then copy `crates/{iceberg,property-macro,catalog,storage,test_utils}`, `Cargo.toml`,
-`LICENSE`, `NOTICE` here, trim the workspace members, and run SQE's gates plus
-`make test-integration`. Compare the integration result against a main baseline;
-main carries its own reds.
+`LICENSE`, `NOTICE` here, trim the workspace members, run `cargo hakari generate`, and
+run SQE's gates plus `make test-integration`. Compare the integration result against a
+main baseline; main carries its own reds.

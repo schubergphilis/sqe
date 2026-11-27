@@ -31,7 +31,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("serialization-roundtrip");
         let path = format!("file:/{}", path.display());
-        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::fs())).build();
+        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Fs)).build();
         let serialized = file_io.serialize_all().unwrap();
         let file_io = FileIO::deserialize_all(&serialized).unwrap();
 

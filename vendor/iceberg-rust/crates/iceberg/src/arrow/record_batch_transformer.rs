@@ -1523,7 +1523,7 @@ mod test {
     use arrow_array::types::Int32Type;
     use arrow_array::{
         Array, ArrayRef, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array,
-        Int32Array, Int64Array, LargeBinaryArray, LargeListArray, ListArray, MapArray,
+        Int32Array, Int64Array, BinaryArray, LargeListArray, ListArray, MapArray,
         RecordBatch, StringArray, StructArray, Time64MicrosecondArray, new_null_array,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
@@ -2531,7 +2531,7 @@ mod test {
         let result = transformer.process_record_batch(file_batch).unwrap();
         assert_eq!(result.num_columns(), projected_field_ids.len());
         assert_eq!(result.num_rows(), 3);
-        assert!(result.column(1).as_any().is::<LargeBinaryArray>());
+        assert!(result.column(1).as_any().is::<BinaryArray>());
         assert!(result.column(2).as_any().is::<Time64MicrosecondArray>());
         assert!(result.column(3).as_any().is::<FixedSizeBinaryArray>());
         assert!(result.column(4).as_any().is::<FixedSizeBinaryArray>());

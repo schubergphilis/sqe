@@ -29,7 +29,7 @@ use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, Manifest, ManifestContentType,
     ManifestFile, ManifestStatus, ManifestWriter, ManifestWriterBuilder, PartitionSpec, Schema,
 };
-use crate::transaction::snapshot::{
+use crate::transaction::legacy_snapshot::{
     DataFileIdentity, data_file_identity, format_data_file_identity,
 };
 use crate::{Error, ErrorKind};

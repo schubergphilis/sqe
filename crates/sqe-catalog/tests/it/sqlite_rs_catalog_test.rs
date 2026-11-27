@@ -269,7 +269,7 @@ async fn commit_transaction_moves_two_tables() {
         let table = catalog.create_table(&ns, creation(name)).await.unwrap();
         before.push(table.metadata_location().unwrap().to_string());
         let tx = Transaction::new(&table);
-        let tx = tx
+        let mut tx = tx
             .update_table_properties()
             .set("batch".to_string(), "7".to_string())
             .apply(tx)

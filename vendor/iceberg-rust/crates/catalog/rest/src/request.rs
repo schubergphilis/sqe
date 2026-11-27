@@ -19,6 +19,8 @@
 
 use http::{HeaderMap, Method};
 use iceberg::Result;
+#[cfg(feature = "sigv4")]
+use reqwest::Url;
 use reqwest::{Request, RequestBuilder};
 
 /// An outgoing REST request being authenticated by an
@@ -43,15 +45,26 @@ impl HttpRequest {
         Ok(Self::new(builder.build()?))
     }
 
-    /// A copy for a retry; `None` when the body is a stream that cannot be
-    /// replayed.
+    /// The wrapped request, for the client that sends it.
+    pub(crate) fn into_inner(self) -> Request {
+        self.inner
+    }
+
+    /// A copy of the request, or `None` when its body streams.
     pub(crate) fn try_clone(&self) -> Option<Self> {
         self.inner.try_clone().map(Self::new)
     }
 
-    /// The wrapped request, for the client that sends it.
-    pub(crate) fn into_inner(self) -> Request {
-        self.inner
+    /// The request URL.
+    #[cfg(feature = "sigv4")]
+    pub(crate) fn url(&self) -> &Url {
+        self.inner.url()
+    }
+
+    /// The mutable request URL, for signers that rewrite it.
+    #[cfg(feature = "sigv4")]
+    pub(crate) fn url_mut(&mut self) -> &mut Url {
+        self.inner.url_mut()
     }
 
     /// The request method.

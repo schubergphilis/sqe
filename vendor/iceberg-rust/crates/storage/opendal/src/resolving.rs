@@ -35,9 +35,7 @@ use url::Url;
 
 #[cfg(feature = "opendal-s3")]
 use crate::s3::CustomAwsCredentialLoader;
-use crate::{
-    ConfiguredOpenDalStorage, OpenDalStorage, SharedOperatorCache, default_operator_cache,
-};
+use crate::{OpenDalClientConfig, OpenDalStorage};
 
 /// Schemes supported by OpenDalResolvingStorage
 pub const SCHEME_MEMORY: &str = "memory";
@@ -52,8 +50,8 @@ pub const SCHEME_ABFSS: &str = "abfss";
 pub const SCHEME_ABFS: &str = "abfs";
 pub const SCHEME_WASBS: &str = "wasbs";
 pub const SCHEME_WASB: &str = "wasb";
-pub const SCHEME_AZBLOB: &str = "azblob";
 pub const SCHEME_HF: &str = "hf";
+pub const SCHEME_HDFS: &str = "hdfs";
 
 /// Parse a URL scheme string.
 fn parse_scheme(scheme: &str) -> Result<&'static str> {
@@ -64,8 +62,8 @@ fn parse_scheme(scheme: &str) -> Result<&'static str> {
         SCHEME_GS | SCHEME_GCS => Ok("gcs"),
         SCHEME_OSS => Ok("oss"),
         SCHEME_ABFSS | SCHEME_ABFS | SCHEME_WASBS | SCHEME_WASB => Ok("azdls"),
-        SCHEME_AZBLOB => Ok("azblob"),
         SCHEME_HF => Ok("hf"),
+        SCHEME_HDFS => Ok("hdfs"),
         s => Err(Error::new(
             ErrorKind::FeatureUnsupported,
             format!("Unsupported storage scheme: {s}"),
@@ -90,13 +88,16 @@ fn build_storage_for_scheme(
     props: &HashMap<String, String>,
     #[cfg(feature = "opendal-s3")] customized_credential_load: &Option<CustomAwsCredentialLoader>,
 ) -> Result<OpenDalStorage> {
+    let client_config = OpenDalClientConfig::from_properties(props)?;
     match scheme {
         #[cfg(feature = "opendal-s3")]
         "s3" => {
             let config = crate::s3::s3_config_parse(props.clone())?;
             Ok(OpenDalStorage::S3 {
                 config: Arc::new(config),
+                multipart_part_size: crate::s3::s3_multipart_part_size_parse(props)?,
                 customized_credential_load: customized_credential_load.clone(),
+                client_config: crate::s3::s3_client_config(props, client_config)?,
             })
         }
         #[cfg(feature = "opendal-gcs")]
@@ -104,6 +105,7 @@ fn build_storage_for_scheme(
             let config = crate::gcs::gcs_config_parse(props.clone())?;
             Ok(OpenDalStorage::Gcs {
                 config: Arc::new(config),
+                client_config,
             })
         }
         #[cfg(feature = "opendal-oss")]
@@ -111,6 +113,7 @@ fn build_storage_for_scheme(
             let config = crate::oss::oss_config_parse(props.clone())?;
             Ok(OpenDalStorage::Oss {
                 config: Arc::new(config),
+                client_config,
             })
         }
         #[cfg(feature = "opendal-azdls")]
@@ -118,25 +121,31 @@ fn build_storage_for_scheme(
             let config = crate::azdls::azdls_config_parse(props.clone())?;
             Ok(OpenDalStorage::Azdls {
                 config: Arc::new(config),
-            })
-        }
-        #[cfg(feature = "opendal-azblob")]
-        "azblob" => {
-            let config = crate::azblob::azblob_config_parse(props.clone());
-            Ok(OpenDalStorage::Azblob {
-                config: Arc::new(config),
+                client_config,
             })
         }
         #[cfg(feature = "opendal-fs")]
-        "file" => Ok(OpenDalStorage::LocalFs),
+        "file" => Ok(OpenDalStorage::LocalFs { client_config }),
         #[cfg(feature = "opendal-memory")]
-        "memory" => Ok(OpenDalStorage::Memory(crate::memory::memory_config_build()?)),
+        "memory" => Ok(OpenDalStorage::Memory {
+            operator: crate::memory::memory_config_build()?,
+            client_config,
+        }),
         #[cfg(feature = "opendal-hf")]
         "hf" => {
             let config = crate::hf::hf_config_parse(props.clone())?;
             Ok(OpenDalStorage::Hf {
                 config: Arc::new(config),
+                client_config,
             })
+        }
+        #[cfg(feature = "opendal-hdfs-native")]
+        "hdfs" => {
+            let config = crate::hdfs_native::hdfs_native_config_parse(props.clone())?;
+            Ok(OpenDalStorage::HdfsNative(crate::HdfsNativeStorage::new(
+                config,
+                client_config,
+            )))
         }
         unsupported => Err(Error::new(
             ErrorKind::FeatureUnsupported,
@@ -179,9 +188,6 @@ pub struct OpenDalResolvingStorageFactory {
         serialize_with = "crate::serialize_custom_credential_loader"
     )]
     customized_credential_load: Option<CustomAwsCredentialLoader>,
-    /// Operator cache shared by all resolving storages built by this factory.
-    #[serde(skip, default = "default_operator_cache")]
-    operator_cache: SharedOperatorCache,
 }
 
 impl Default for OpenDalResolvingStorageFactory {
@@ -196,7 +202,6 @@ impl OpenDalResolvingStorageFactory {
         Self {
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: None,
-            operator_cache: default_operator_cache(),
         }
     }
 
@@ -216,7 +221,6 @@ impl StorageFactory for OpenDalResolvingStorageFactory {
             storages: RwLock::new(HashMap::new()),
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: self.customized_credential_load.clone(),
-            operator_cache: self.operator_cache.clone(),
         }))
     }
 }
@@ -233,20 +237,17 @@ pub struct OpenDalResolvingStorage {
     props: HashMap<String, String>,
     /// Cache of canonical scheme to storage mappings.
     #[serde(skip, default)]
-    storages: RwLock<HashMap<&'static str, Arc<ConfiguredOpenDalStorage>>>,
+    storages: RwLock<HashMap<&'static str, Arc<OpenDalStorage>>>,
     /// Custom AWS credential loader for S3 storage.
     #[cfg(feature = "opendal-s3")]
     #[serde(skip)]
     customized_credential_load: Option<CustomAwsCredentialLoader>,
-    /// Operator cache inherited from the resolving factory.
-    #[serde(skip, default = "default_operator_cache")]
-    operator_cache: SharedOperatorCache,
 }
 
 impl OpenDalResolvingStorage {
     /// Resolve the storage for the given path by extracting the canonical scheme and
     /// returning the cached or newly-created [`OpenDalStorage`].
-    fn resolve(&self, path: &str) -> Result<Arc<ConfiguredOpenDalStorage>> {
+    fn resolve(&self, path: &str) -> Result<Arc<OpenDalStorage>> {
         let scheme = extract_scheme(path)?;
 
         // Fast path: check read lock first.
@@ -277,12 +278,7 @@ impl OpenDalResolvingStorage {
             #[cfg(feature = "opendal-s3")]
             &self.customized_credential_load,
         )?;
-        let config = StorageConfig::from_props(self.props.clone());
-        let storage = Arc::new(ConfiguredOpenDalStorage::new(
-            storage,
-            &config,
-            self.operator_cache.clone(),
-        )?);
+        let storage = Arc::new(storage);
         cache.insert(scheme, storage.clone());
         Ok(storage)
     }
@@ -341,6 +337,7 @@ impl Storage for OpenDalResolvingStorage {
         Ok(())
     }
 
+    // SQE PATCH(storage-list): see `OpenDalStorage::list`.
     async fn list(
         &self,
         path: &str,
@@ -366,7 +363,10 @@ impl Storage for OpenDalResolvingStorage {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::OPENDAL_IO_TIMEOUT_MS;
 
     #[cfg(feature = "opendal-s3")]
     #[derive(Debug)]
@@ -404,9 +404,41 @@ mod tests {
         OpenDalResolvingStorage {
             props: HashMap::new(),
             storages: RwLock::new(HashMap::new()),
-            operator_cache: default_operator_cache(),
             #[cfg(feature = "opendal-s3")]
             customized_credential_load: None,
+        }
+    }
+
+    #[test]
+    fn test_resolve_propagates_io_timeout() {
+        let mut storage = empty_resolving_storage();
+        storage
+            .props
+            .insert(OPENDAL_IO_TIMEOUT_MS.to_string(), "45000".to_string());
+
+        let paths: &[&str] = &[
+            #[cfg(feature = "opendal-memory")]
+            "memory:/key",
+            #[cfg(feature = "opendal-fs")]
+            "file:/key",
+            #[cfg(feature = "opendal-s3")]
+            "s3://bucket/key",
+            #[cfg(feature = "opendal-gcs")]
+            "gs://bucket/key",
+            #[cfg(feature = "opendal-oss")]
+            "oss://bucket/key",
+            #[cfg(feature = "opendal-azdls")]
+            "abfss://myfs@myaccount.dfs.core.windows.net/key",
+            #[cfg(feature = "opendal-hf")]
+            "hf://datasets/user/repo/key",
+        ];
+        for path in paths {
+            let resolved = storage.resolve(path).unwrap();
+            assert_eq!(
+                resolved.client_config().io_timeout(),
+                Duration::from_secs(45),
+                "{path}"
+            );
         }
     }
 
@@ -426,6 +458,33 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &c), "s3 and s3n should share one instance");
     }
 
+    #[cfg(feature = "opendal-hdfs-native")]
+    #[test]
+    fn test_resolve_hdfs_native_returns_hdfs_variant() {
+        let storage = empty_resolving_storage();
+
+        let resolved = storage.resolve("hdfs://nameservice1/a/b").unwrap();
+
+        assert!(
+            matches!(&*resolved, OpenDalStorage::HdfsNative(_)),
+            "expected HdfsNative variant, got {resolved:?}"
+        );
+    }
+
+    #[cfg(feature = "opendal-hdfs-native")]
+    #[test]
+    fn test_resolve_hdfs_native_distinct_authorities_share_instance() {
+        let storage = empty_resolving_storage();
+
+        let a = storage.resolve("hdfs://ns1/a").unwrap();
+        let b = storage.resolve("hdfs://ns2/b").unwrap();
+
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "different authorities should share the OpenDalStorage::HdfsNative instance (operator cache is internal)"
+        );
+    }
+
     #[cfg(feature = "opendal-azdls")]
     #[test]
     fn test_resolve_azdls_aliases_share_instance() {
@@ -443,15 +502,5 @@ mod tests {
             Arc::ptr_eq(&abfss, &abfs),
             "abfss and abfs should share one instance"
         );
-    }
-
-    #[cfg(feature = "opendal-azblob")]
-    #[test]
-    fn test_resolve_azblob() {
-        let storage = empty_resolving_storage();
-        let resolved = storage
-            .resolve("azblob://container/path/to/file.parquet")
-            .unwrap();
-        assert!(matches!(resolved.storage, OpenDalStorage::Azblob { .. }));
     }
 }

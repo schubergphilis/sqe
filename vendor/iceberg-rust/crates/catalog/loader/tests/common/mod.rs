@@ -247,9 +247,11 @@ async fn glue_catalog(kms_client_factory: Arc<dyn KmsClientFactory>) -> GlueCata
         (S3_PATH_STYLE_ACCESS.to_string(), "true".to_string()),
     ]);
 
-    let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::s3()))
-        .with_props(props.clone())
-        .build();
+    let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
+        customized_credential_load: None,
+    }))
+    .with_props(props.clone())
+    .build();
 
     let mut retries = 0;
     while retries < 30 {
@@ -297,9 +299,11 @@ async fn hms_catalog(kms_client_factory: Arc<dyn KmsClientFactory>) -> HmsCatalo
         (S3_PATH_STYLE_ACCESS.to_string(), "true".to_string()),
     ]);
 
-    let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::s3()))
-        .with_props(props.clone())
-        .build();
+    let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
+        customized_credential_load: None,
+    }))
+    .with_props(props.clone())
+    .build();
 
     let mut retries = 0;
     while retries < 30 {
@@ -311,7 +315,9 @@ async fn hms_catalog(kms_client_factory: Arc<dyn KmsClientFactory>) -> HmsCatalo
     }
 
     HmsCatalogBuilder::default()
-        .with_storage_factory(Arc::new(OpenDalStorageFactory::s3()))
+        .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
+            customized_credential_load: None,
+        }))
         .with_kms_client_factory(kms_client_factory)
         .load("hms", props)
         .await

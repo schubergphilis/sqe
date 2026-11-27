@@ -36,11 +36,11 @@ use uuid::Uuid;
 use crate::spec::{
     FormatVersion, ListType, MAIN_BRANCH, MapType, NestedField, NestedFieldRef,
     PartitionSpecBuilder, PrimitiveType, Schema, SchemaId, SortOrder, StructType, TableMetadata,
-    Transform, Type, UnboundPartitionSpec,
+    Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
 };
 use crate::table::Table;
 use crate::transaction::Transaction;
-use crate::transaction::action::{ActionCommit, TransactionAction};
+use crate::transaction::action::{ActionCommit, StatelessAction};
 use crate::{Error, ErrorKind, Result, TableRequirement, TableUpdate};
 
 /// The ids of a table's shape when a replace was planned.
@@ -189,15 +189,27 @@ impl ReplaceTableShapeAction {
         let schema = assigned;
         let mut spec = spec;
         for field in &mut spec.fields {
-            field.source_id = *ids.get(&field.source_id).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "partition field {} names source id {}, which is not in the schema",
-                        field.name, field.source_id
-                    ),
-                )
-            })?;
+            let source_ids = field
+                .source_ids()
+                .iter()
+                .map(|source_id| {
+                    ids.get(source_id).copied().ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::DataInvalid,
+                            format!(
+                                "partition field {} names source id {source_id}, which is not in the schema",
+                                field.name()
+                            ),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            *field = UnboundPartitionField::builder()
+                .source_ids(source_ids)
+                .field_id_opt(field.field_id())
+                .name(field.name())
+                .transform(field.transform())
+                .build()?;
         }
         Ok(Self {
             schema,
@@ -470,8 +482,11 @@ impl ReplaceTableShapeAction {
         }
         let mut spec = self.spec.clone();
         for field in &mut spec.fields {
-            if field.field_id.is_none() {
-                field.field_id = equivalent.get(&(field.source_id, field.transform)).copied();
+            if field.field_id().is_none()
+                && let Ok(source_id) = field.source_id()
+                && let Some(id) = equivalent.get(&(source_id, field.transform())).copied()
+            {
+                *field = field.clone().with_field_id(id);
             }
         }
         spec
@@ -652,8 +667,8 @@ fn keeps_id(old: &Type, new: &Type) -> bool {
 }
 
 #[async_trait]
-impl TransactionAction for ReplaceTableShapeAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+impl StatelessAction for ReplaceTableShapeAction {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         let (updates, requirements) = self.plan(table.metadata())?;
         Ok(ActionCommit::new(updates, requirements))
     }
@@ -666,7 +681,7 @@ mod tests {
     use super::assign_ids_by_name;
     use crate::spec::{
         FormatVersion, ListType, NestedField, NullOrder, PrimitiveType, Schema, SortDirection,
-        SortField, SortOrder, StructType, Transform, Type, UnboundPartitionSpec,
+        SortField, SortOrder, StructType, Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::transaction::action::ApplyTransactionAction;
@@ -692,7 +707,14 @@ mod tests {
 
     fn identity(source_id: i32, name: &str) -> UnboundPartitionSpec {
         UnboundPartitionSpec::builder()
-            .add_partition_field(source_id, name, Transform::Identity)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![source_id])
+                    .name(name)
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build()
     }
@@ -859,7 +881,7 @@ mod tests {
             schema(vec![long(6, "w"), long(7, "y")]),
             identity(7, "y"),
         );
-        assert_eq!(action.spec.fields[0].source_id, 2);
+        assert_eq!(action.spec.fields[0].source_id().unwrap(), 2);
         assert_eq!(action.schema().field_by_name("w").unwrap().id, 4);
     }
 
@@ -895,7 +917,7 @@ mod tests {
         table: &Table,
         action: ReplaceTableShapeAction,
     ) -> (Vec<TableUpdate>, Vec<TableRequirement>) {
-        let tx = action.apply(Transaction::new(table)).unwrap();
+        let mut tx = action.apply(Transaction::new(table)).unwrap();
         let mut commit = tx.prepare_commit().await.unwrap();
         (commit.take_updates(), commit.take_requirements())
     }
@@ -1071,7 +1093,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(added.fields()[0].field_id, Some(1001));
+        assert_eq!(added.fields()[0].field_id(), Some(1001));
 
         // Back to identity(x) from the evolved table: spec 0 by id.
         let action = shape(&evolved, schema(fields), identity(1, "x"));

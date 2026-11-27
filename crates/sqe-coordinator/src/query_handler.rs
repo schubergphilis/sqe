@@ -9064,9 +9064,13 @@ mod tests {
             .unwrap();
         let mut spec = UnboundPartitionSpec::builder();
         for (source_id, name, transform) in fields {
-            spec = spec
-                .add_partition_field(*source_id, *name, *transform)
+            let field = iceberg::spec::UnboundPartitionField::builder()
+                .source_ids(vec![*source_id])
+                .name(*name)
+                .transform(*transform)
+                .build()
                 .unwrap();
+            spec = spec.add_partition_field(field).unwrap();
         }
         TableMetadataBuilder::new(
             schema,

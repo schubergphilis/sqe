@@ -129,8 +129,7 @@ fn partition_types_differ(current: &StructType, written: &StructType) -> bool {
 }
 
 impl ManifestFileContext {
-    /// Consumes this [`ManifestFileContext`], fetching its Manifest from FileIO and then
-    /// streaming its constituent [`ManifestEntries`] to the channel provided in the context
+    /// Fetches the manifest and streams its live entries to the context's channel.
     pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
         let ManifestFileContext {
             object_cache,
@@ -172,6 +171,10 @@ impl ManifestFileContext {
             .iter()
             .filter(|entry| entry_filter.matches(entry))
         {
+            if !manifest_entry.is_alive() {
+                continue;
+            }
+
             let manifest_entry = match promotion_target.as_ref() {
                 Some((current, written)) => {
                     let mut entry = manifest_entry.as_ref().clone();
@@ -274,6 +277,23 @@ impl ManifestEntryContext {
             .with_sort_order(self.sort_order)
             .build()
     }
+
+    /// Consume this `ManifestEntryContext`, returning a COW rewrite file candidate.
+    ///
+    /// The scan task keeps everything planned for a normal read (projection,
+    /// delete files, partition metadata, ...) except the row predicate: the
+    /// candidate was already selected by that predicate during planning, and
+    /// the rewrite must read the whole file.
+    pub(crate) async fn into_cow_rewrite_file(self) -> Result<crate::cow_rewrite::CowRewriteFile> {
+        let old_data_file = self.manifest_entry.data_file().clone();
+        let mut scan_task = self.into_file_scan_task().await?;
+        scan_task.clear_predicate();
+
+        Ok(crate::cow_rewrite::CowRewriteFile {
+            old_data_file,
+            scan_task,
+        })
+    }
 }
 
 /// PlanContext wraps a [`SnapshotRef`] alongside all the other
@@ -283,6 +303,9 @@ pub(crate) struct PlanContext {
     pub snapshot: SnapshotRef,
 
     pub table_metadata: TableMetadataRef,
+    /// The schema the scan projects. For a scan of the current state, this is
+    /// the table's current schema, not the snapshot's; for time travel, it is
+    /// the schema the snapshot was written with.
     pub snapshot_schema: SchemaRef,
     pub case_sensitive: bool,
     pub predicate: Option<Arc<Predicate>>,

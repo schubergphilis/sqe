@@ -26,7 +26,8 @@ mod utils;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, RwLock};
+use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -35,18 +36,14 @@ use cfg_if::cfg_if;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use iceberg::io::{
-    FileMetadata, FileRead, FileWrite, IO_CHUNK_SIZE, IO_MAX_RETRIES, IO_RETRY_MAX_DELAY_MS,
-    IO_RETRY_MIN_DELAY_MS, IO_TIMEOUT_SECONDS, InputFile, ListEntry, OutputFile, Storage,
-    StorageConfig, StorageFactory,
+    FileMetadata, FileRead, FileWrite, InputFile, ListEntry, OutputFile, Storage, StorageConfig,
+    StorageFactory,
 };
 use iceberg::{Error, ErrorKind, Result};
-use once_cell::sync::OnceCell;
+use iceberg_property_macro::Properties;
 use opendal::Operator;
-use opendal::layers::RetryLayer;
-#[cfg(not(madsim))]
-use opendal::layers::TimeoutLayer;
-#[cfg(feature = "prometheus")]
-use opendal_layer_prometheus::PrometheusLayer;
+use opendal::layers::{RetryLayer, TimeoutLayer};
+use opendal::options::WriteOptions;
 use serde::{Deserialize, Serialize};
 use utils::from_opendal_error;
 
@@ -55,14 +52,6 @@ cfg_if! {
         mod azdls;
         use azdls::*;
         use opendal::services::AzdlsConfig;
-    }
-}
-
-cfg_if! {
-    if #[cfg(feature = "opendal-azblob")] {
-        mod azblob;
-        use azblob::*;
-        use opendal::services::AzblobConfig;
     }
 }
 
@@ -86,6 +75,14 @@ cfg_if! {
         mod gcs;
         use gcs::*;
         use opendal::services::GcsConfig;
+    }
+}
+
+cfg_if! {
+    if #[cfg(feature = "opendal-hdfs-native")] {
+        mod hdfs_native;
+        use hdfs_native::*;
+        pub use hdfs_native::HdfsNativeStorage;
     }
 }
 
@@ -115,8 +112,12 @@ cfg_if! {
 mod resolving;
 pub use resolving::{OpenDalResolvingStorage, OpenDalResolvingStorageFactory};
 
+/// SQE PATCH (opendal metrics): one Prometheus layer for every operator in
+/// the process, set by [`install_prometheus_metrics`]. Ported from RisingWave
+/// (#232) onto apache's operator builder.
 #[cfg(feature = "prometheus")]
-static PROMETHEUS_LAYER: OnceCell<PrometheusLayer> = OnceCell::new();
+static PROMETHEUS_LAYER: once_cell::sync::OnceCell<opendal_layer_prometheus::PrometheusLayer> =
+    once_cell::sync::OnceCell::new();
 
 /// Installs OpenDAL metrics into the supplied Prometheus registry.
 ///
@@ -127,189 +128,11 @@ static PROMETHEUS_LAYER: OnceCell<PrometheusLayer> = OnceCell::new();
 pub fn install_prometheus_metrics(registry: &prometheus::Registry) -> Result<()> {
     PROMETHEUS_LAYER
         .get_or_try_init(|| {
-            PrometheusLayer::builder()
+            opendal_layer_prometheus::PrometheusLayer::builder()
                 .register(registry)
                 .map_err(from_opendal_error)
         })
         .map(|_| ())
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct OpenDalStorageOptions {
-    write_chunk_size: Option<usize>,
-    timeout_seconds: Option<u64>,
-    max_retries: Option<usize>,
-    retry_min_delay_ms: Option<u64>,
-    retry_max_delay_ms: Option<u64>,
-}
-
-impl TryFrom<&StorageConfig> for OpenDalStorageOptions {
-    type Error = Error;
-
-    fn try_from(config: &StorageConfig) -> Result<Self> {
-        let options = Self {
-            write_chunk_size: parse_config(config, IO_CHUNK_SIZE)?,
-            timeout_seconds: parse_config(config, IO_TIMEOUT_SECONDS)?,
-            max_retries: parse_config(config, IO_MAX_RETRIES)?,
-            retry_min_delay_ms: parse_config(config, IO_RETRY_MIN_DELAY_MS)?,
-            retry_max_delay_ms: parse_config(config, IO_RETRY_MAX_DELAY_MS)?,
-        };
-        if options.write_chunk_size == Some(0) {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!("{IO_CHUNK_SIZE} must be greater than zero"),
-            ));
-        }
-        if options
-            .retry_min_delay_ms
-            .zip(options.retry_max_delay_ms)
-            .is_some_and(|(min, max)| min > max)
-        {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                format!("{IO_RETRY_MIN_DELAY_MS} must not exceed {IO_RETRY_MAX_DELAY_MS}"),
-            ));
-        }
-        Ok(options)
-    }
-}
-
-fn parse_config<T>(config: &StorageConfig, key: &str) -> Result<Option<T>>
-where T: std::str::FromStr {
-    config
-        .get(key)
-        .map(|value| {
-            value.parse::<T>().map_err(|_| {
-                Error::new(
-                    ErrorKind::DataInvalid,
-                    format!("Invalid {key}: '{value}' must be a non-negative integer"),
-                )
-            })
-        })
-        .transpose()
-}
-
-type SharedOperatorCache = Arc<OperatorCache>;
-
-/// The subset of [`OpenDalStorageOptions`] that changes a configured operator.
-///
-/// `write_chunk_size` is intentionally excluded because it is applied to each
-/// writer after the operator is selected.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct OperatorLayerOptions {
-    timeout_seconds: Option<u64>,
-    max_retries: Option<usize>,
-    retry_min_delay_ms: Option<u64>,
-    retry_max_delay_ms: Option<u64>,
-}
-
-impl From<&OpenDalStorageOptions> for OperatorLayerOptions {
-    fn from(options: &OpenDalStorageOptions) -> Self {
-        Self {
-            timeout_seconds: options.timeout_seconds,
-            max_retries: options.max_retries,
-            retry_min_delay_ms: options.retry_min_delay_ms,
-            retry_max_delay_ms: options.retry_max_delay_ms,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum OperatorBackendConfig {
-    #[cfg(feature = "opendal-s3")]
-    S3(Arc<S3Config>),
-    #[cfg(feature = "opendal-gcs")]
-    Gcs(Arc<GcsConfig>),
-    #[cfg(feature = "opendal-azdls")]
-    Azdls(Arc<AzdlsConfig>),
-}
-
-/// Cache entries are scoped by everything that affects the resulting operator.
-/// Keeping the parsed backend config in the key also normalizes aliases and
-/// defaults before equality is evaluated.
-#[derive(Clone, PartialEq, Eq)]
-struct OperatorCacheKey {
-    backend_config: OperatorBackendConfig,
-    /// The bucket name for S3 and GCS. For ADLS this is
-    /// `<scheme>://<filesystem>@<account host>`, because the operator's
-    /// endpoint is derived from the path scheme and host unless configured.
-    bucket: String,
-    layer_options: OperatorLayerOptions,
-}
-
-struct OperatorCacheEntry {
-    key: OperatorCacheKey,
-    operator: Arc<OnceCell<Operator>>,
-}
-
-#[derive(Default)]
-struct OperatorCache {
-    // OpenDAL config types intentionally do not implement `Hash`. The number of
-    // distinct bucket/config pairs owned by one catalog factory is expected to
-    // be small, so a vector keeps equality exact without hashing credentials.
-    entries: RwLock<Vec<OperatorCacheEntry>>,
-}
-
-impl std::fmt::Debug for OperatorCache {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let entry_count = self.entries.read().map(|entries| entries.len()).ok();
-        formatter
-            .debug_struct("OperatorCache")
-            .field("entry_count", &entry_count)
-            .finish()
-    }
-}
-
-impl OperatorCache {
-    fn get_or_create(
-        &self,
-        key: OperatorCacheKey,
-        build: impl FnOnce() -> Result<Operator>,
-    ) -> Result<Operator> {
-        let operator = {
-            let entries = self.entries.read().map_err(|error| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    format!("Operator cache lock poisoned: {error}"),
-                )
-            })?;
-            entries
-                .iter()
-                .find(|entry| entry.key == key)
-                .map(|entry| entry.operator.clone())
-        };
-
-        let operator = match operator {
-            Some(operator) => operator,
-            None => {
-                let mut entries = self.entries.write().map_err(|error| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        format!("Operator cache lock poisoned: {error}"),
-                    )
-                })?;
-                if let Some(entry) = entries.iter().find(|entry| entry.key == key) {
-                    entry.operator.clone()
-                } else {
-                    let operator = Arc::new(OnceCell::new());
-                    entries.push(OperatorCacheEntry {
-                        key,
-                        operator: operator.clone(),
-                    });
-                    operator
-                }
-            }
-        };
-
-        // `get_or_try_init` coalesces concurrent construction for this key,
-        // while a failed build leaves the cell empty so a later call can retry.
-        operator.get_or_try_init(build).cloned()
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.read().unwrap().len()
-    }
 }
 
 /// Installs opendal's process-wide reqwest HTTP transport before the first
@@ -328,60 +151,122 @@ fn install_http_transport() {
     INSTALL.call_once(opendal_http_transport_reqwest::install_default);
 }
 
-fn default_operator_cache() -> SharedOperatorCache {
-    Arc::new(OperatorCache::default())
+/// Timeout in milliseconds for each IO call on a reader, writer, lister or deleter, applied per
+/// retry attempt via OpenDAL's `TimeoutLayer::with_io_timeout`. Defaults to 10 seconds.
+///
+/// OpenDAL's separate `timeout`, which bounds whole control operations such as `stat`, is not
+/// affected and stays at its 60-second default.
+pub const OPENDAL_IO_TIMEOUT_MS: &str = "opendal.io-timeout-ms";
+
+/// Number of times to retry a failed operation on any backend, `0` to disable retrying. Unset keeps
+/// OpenDAL's default. For S3, [`S3_RETRY_NUM_RETRIES`](iceberg::io::S3_RETRY_NUM_RETRIES) takes precedence.
+pub const OPENDAL_RETRY_NUM_RETRIES: &str = "opendal.retry.num-retries";
+
+/// Minimum wait in milliseconds before retrying a failed operation on any backend. Unset keeps
+/// OpenDAL's default. For S3, [`S3_RETRY_MIN_WAIT_MS`](iceberg::io::S3_RETRY_MIN_WAIT_MS) takes precedence.
+pub const OPENDAL_RETRY_MIN_WAIT_MS: &str = "opendal.retry.min-wait-ms";
+
+/// Maximum wait in milliseconds between two retries on any backend. Unset keeps OpenDAL's default.
+/// For S3, [`S3_RETRY_MAX_WAIT_MS`](iceberg::io::S3_RETRY_MAX_WAIT_MS) takes precedence.
+pub const OPENDAL_RETRY_MAX_WAIT_MS: &str = "opendal.retry.max-wait-ms";
+
+/// Matches OpenDAL's `TimeoutLayer` default.
+const DEFAULT_IO_TIMEOUT_MS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
+
+/// Backend-independent client settings shared by every [`OpenDalStorage`] variant.
+#[derive(Clone, Debug, Properties, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenDalClientConfig {
+    /// IO timeout in milliseconds.
+    #[property(
+        key = OPENDAL_IO_TIMEOUT_MS,
+        default = DEFAULT_IO_TIMEOUT_MS,
+        parse_with = parse_positive_ms
+    )]
+    io_timeout_ms: NonZeroU64,
+    /// Retries on any backend.
+    #[property(key = OPENDAL_RETRY_NUM_RETRIES, default = None)]
+    retry_num_retries: Option<usize>,
+    /// Delay before the first retry on any backend in milliseconds.
+    #[property(
+        key = OPENDAL_RETRY_MIN_WAIT_MS,
+        default = None,
+        parse_with = parse_positive_ms
+    )]
+    retry_min_wait_ms: Option<NonZeroU64>,
+    /// Upper bound of the delay between two retries on any backend in milliseconds.
+    #[property(
+        key = OPENDAL_RETRY_MAX_WAIT_MS,
+        default = None,
+        parse_with = parse_positive_ms
+    )]
+    retry_max_wait_ms: Option<NonZeroU64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ConfiguredOpenDalStorage {
-    storage: OpenDalStorage,
-    options: OpenDalStorageOptions,
-    /// Shared factory-owned cache for fully configured S3, GCS and ADLS operators.
-    #[serde(skip, default = "default_operator_cache")]
-    operator_cache: SharedOperatorCache,
-}
-
-impl ConfiguredOpenDalStorage {
-    fn new(
-        storage: OpenDalStorage,
-        config: &StorageConfig,
-        operator_cache: SharedOperatorCache,
-    ) -> Result<Self> {
-        Ok(Self {
-            storage,
-            options: OpenDalStorageOptions::try_from(config)?,
-            operator_cache,
-        })
+impl Default for OpenDalClientConfig {
+    fn default() -> Self {
+        Self {
+            io_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
+            retry_num_retries: None,
+            retry_min_wait_ms: None,
+            retry_max_wait_ms: None,
+        }
     }
+}
+
+impl OpenDalClientConfig {
+    pub(crate) fn io_timeout(&self) -> Duration {
+        Duration::from_millis(self.io_timeout_ms.get())
+    }
+
+    /// The retry policy, with jitter; OpenDAL's default when no key is set.
+    pub(crate) fn retry_layer(&self) -> RetryLayer {
+        let mut layer = RetryLayer::new();
+        if self.retry_num_retries.is_none()
+            && self.retry_min_wait_ms.is_none()
+            && self.retry_max_wait_ms.is_none()
+        {
+            return layer;
+        }
+        if let Some(times) = self.retry_num_retries {
+            layer = layer.with_max_times(times);
+        }
+        if let Some(ms) = self.retry_min_wait_ms {
+            layer = layer.with_min_delay(Duration::from_millis(ms.get()));
+        }
+        if let Some(ms) = self.retry_max_wait_ms {
+            layer = layer.with_max_delay(Duration::from_millis(ms.get()));
+        }
+        layer.with_jitter()
+    }
+}
+
+fn parse_positive_ms(value: &str) -> Result<NonZeroU64> {
+    value.parse().map_err(|error| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            "Expected a positive integer number of milliseconds",
+        )
+        .with_context("value", format!("{value:?}"))
+        .with_source(error)
+    })
 }
 
 /// OpenDAL-based storage factory.
 ///
-/// Maps a backend to the corresponding [`OpenDalStorage`] variant. All
-/// [`FileIO`](iceberg::io::FileIO) instances built from this factory share its
-/// S3/GCS operator cache for the lifetime of the factory. Cloning a factory
-/// preserves that cache; calling a backend constructor creates an independent
-/// factory and cache.
+/// Maps scheme to the corresponding OpenDalStorage storage variant.
+/// Use this factory with `FileIOBuilder::new(factory)` to create FileIO instances.
 ///
 /// # Serialization
 ///
-/// The receiving binary must enable the feature corresponding to the serialized backend.
-/// For example, deserializing an S3 factory requires the `opendal-s3` feature. The operator
-/// cache is process-local and is not serialized; a deserialized factory starts empty.
+/// The receiving binary must enable the feature corresponding to the serialized backend variant.
+/// For example, deserializing `OpenDalStorageFactory::S3` requires the `opendal-s3` feature.
 ///
-/// Serialization fails when an S3 factory holds a custom AWS credential loader because the
-/// loader holds process-local state that cannot be reconstructed in another process.
-/// Construct the factory without a custom loader before serializing it.
+/// Serialization fails when the `OpenDalStorageFactory::S3` variant contains a custom AWS
+/// credential loader because the loader holds process-local state that cannot be reconstructed in
+/// another process. Construct the factory without a custom loader before serializing it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct OpenDalStorageFactory {
-    backend: OpenDalStorageBackend,
-    #[serde(skip, default = "default_operator_cache")]
-    operator_cache: SharedOperatorCache,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-enum OpenDalStorageBackend {
+pub enum OpenDalStorageFactory {
     /// Memory storage factory.
     #[cfg(feature = "opendal-memory")]
     Memory,
@@ -402,15 +287,15 @@ enum OpenDalStorageBackend {
     /// GCS storage factory.
     #[cfg(feature = "opendal-gcs")]
     Gcs,
+    /// HDFS storage factory.
+    #[cfg(feature = "opendal-hdfs-native")]
+    HdfsNative,
     /// OSS storage factory.
     #[cfg(feature = "opendal-oss")]
     Oss,
     /// Azure Data Lake Storage factory.
     #[cfg(feature = "opendal-azdls")]
     Azdls,
-    /// Azure Blob Storage factory.
-    #[cfg(feature = "opendal-azblob")]
-    Azblob,
     /// HuggingFace Hub storage factory.
     #[cfg(feature = "opendal-hf")]
     Hf,
@@ -429,106 +314,55 @@ where
     ))
 }
 
-impl OpenDalStorageFactory {
-    fn new(backend: OpenDalStorageBackend) -> Self {
-        Self {
-            backend,
-            operator_cache: default_operator_cache(),
-        }
-    }
-
-    /// Create a memory storage factory.
-    #[cfg(feature = "opendal-memory")]
-    pub fn memory() -> Self {
-        Self::new(OpenDalStorageBackend::Memory)
-    }
-
-    /// Create a local filesystem storage factory.
-    #[cfg(feature = "opendal-fs")]
-    pub fn fs() -> Self {
-        Self::new(OpenDalStorageBackend::Fs)
-    }
-
-    /// Create an S3 storage factory using the default credential chain.
-    #[cfg(feature = "opendal-s3")]
-    pub fn s3() -> Self {
-        Self::new(OpenDalStorageBackend::S3 {
-            customized_credential_load: None,
-        })
-    }
-
-    /// Create an S3 storage factory using a custom credential loader.
-    #[cfg(feature = "opendal-s3")]
-    pub fn s3_with_credential_loader(loader: CustomAwsCredentialLoader) -> Self {
-        Self::new(OpenDalStorageBackend::S3 {
-            customized_credential_load: Some(loader),
-        })
-    }
-
-    /// Create a GCS storage factory.
-    #[cfg(feature = "opendal-gcs")]
-    pub fn gcs() -> Self {
-        Self::new(OpenDalStorageBackend::Gcs)
-    }
-
-    /// Create an OSS storage factory.
-    #[cfg(feature = "opendal-oss")]
-    pub fn oss() -> Self {
-        Self::new(OpenDalStorageBackend::Oss)
-    }
-
-    /// Create an Azure Data Lake Storage factory.
-    #[cfg(feature = "opendal-azdls")]
-    pub fn azdls() -> Self {
-        Self::new(OpenDalStorageBackend::Azdls)
-    }
-
-    /// Create an Azure Blob Storage factory.
-    #[cfg(feature = "opendal-azblob")]
-    pub fn azblob() -> Self {
-        Self::new(OpenDalStorageBackend::Azblob)
-    }
-
-    /// Create a HuggingFace Hub storage factory.
-    #[cfg(feature = "opendal-hf")]
-    pub fn hf() -> Self {
-        Self::new(OpenDalStorageBackend::Hf)
-    }
-
+#[typetag::serde(name = "OpenDalStorageFactory")]
+impl StorageFactory for OpenDalStorageFactory {
     #[allow(unused_variables)]
-    fn build_configured(&self, config: &StorageConfig) -> Result<ConfiguredOpenDalStorage> {
-        let storage = match &self.backend {
+    fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+        let client_config = OpenDalClientConfig::from_properties(config.props())?;
+        match self {
             #[cfg(feature = "opendal-memory")]
-            OpenDalStorageBackend::Memory => OpenDalStorage::Memory(memory_config_build()?),
+            OpenDalStorageFactory::Memory => Ok(Arc::new(OpenDalStorage::Memory {
+                operator: memory_config_build()?,
+                client_config,
+            })),
             #[cfg(feature = "opendal-fs")]
-            OpenDalStorageBackend::Fs => OpenDalStorage::LocalFs,
+            OpenDalStorageFactory::Fs => Ok(Arc::new(OpenDalStorage::LocalFs { client_config })),
             #[cfg(feature = "opendal-s3")]
-            OpenDalStorageBackend::S3 {
+            OpenDalStorageFactory::S3 {
                 customized_credential_load,
-            } => OpenDalStorage::S3 {
+            } => Ok(Arc::new(OpenDalStorage::S3 {
                 config: s3_config_parse(config.props().clone())?.into(),
+                multipart_part_size: s3_multipart_part_size_parse(config.props())?,
                 customized_credential_load: customized_credential_load.clone(),
-            },
+                client_config: s3_client_config(config.props(), client_config)?,
+            })),
             #[cfg(feature = "opendal-gcs")]
-            OpenDalStorageBackend::Gcs => OpenDalStorage::Gcs {
+            OpenDalStorageFactory::Gcs => Ok(Arc::new(OpenDalStorage::Gcs {
                 config: gcs_config_parse(config.props().clone())?.into(),
-            },
+                client_config,
+            })),
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorageFactory::HdfsNative => Ok(Arc::new(OpenDalStorage::HdfsNative(
+                HdfsNativeStorage::new(
+                    hdfs_native_config_parse(config.props().clone())?,
+                    client_config,
+                ),
+            ))),
             #[cfg(feature = "opendal-oss")]
-            OpenDalStorageBackend::Oss => OpenDalStorage::Oss {
+            OpenDalStorageFactory::Oss => Ok(Arc::new(OpenDalStorage::Oss {
                 config: oss_config_parse(config.props().clone())?.into(),
-            },
+                client_config,
+            })),
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorageBackend::Azdls => OpenDalStorage::Azdls {
+            OpenDalStorageFactory::Azdls => Ok(Arc::new(OpenDalStorage::Azdls {
                 config: azdls_config_parse(config.props().clone())?.into(),
-            },
-            #[cfg(feature = "opendal-azblob")]
-            OpenDalStorageBackend::Azblob => OpenDalStorage::Azblob {
-                config: azblob_config_parse(config.props().clone()).into(),
-            },
+                client_config,
+            })),
             #[cfg(feature = "opendal-hf")]
-            OpenDalStorageBackend::Hf => OpenDalStorage::Hf {
+            OpenDalStorageFactory::Hf => Ok(Arc::new(OpenDalStorage::Hf {
                 config: hf_config_parse(config.props().clone())?.into(),
-            },
+                client_config,
+            })),
             #[cfg(all(
                 not(feature = "opendal-memory"),
                 not(feature = "opendal-fs"),
@@ -536,24 +370,14 @@ impl OpenDalStorageFactory {
                 not(feature = "opendal-gcs"),
                 not(feature = "opendal-oss"),
                 not(feature = "opendal-azdls"),
-                not(feature = "opendal-azblob"),
                 not(feature = "opendal-hf"),
+                not(feature = "opendal-hdfs-native"),
             ))]
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::FeatureUnsupported,
-                    "No storage service has been enabled",
-                ));
-            }
-        };
-        ConfiguredOpenDalStorage::new(storage, config, self.operator_cache.clone())
-    }
-}
-
-#[typetag::serde(name = "OpenDalStorageFactory")]
-impl StorageFactory for OpenDalStorageFactory {
-    fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
-        Ok(Arc::new(self.build_configured(config)?))
+            _ => Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "No storage service has been enabled",
+            )),
+        }
     }
 }
 
@@ -564,37 +388,66 @@ fn default_memory_operator() -> Operator {
 }
 
 /// OpenDAL-based storage implementation.
+///
+/// The serialized representation is not a stable format and may change between crate versions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum OpenDalStorage {
     /// Memory storage variant.
     #[cfg(feature = "opendal-memory")]
-    Memory(#[serde(skip, default = "self::default_memory_operator")] Operator),
+    Memory {
+        /// Pre-built memory operator.
+        #[serde(skip, default = "self::default_memory_operator")]
+        operator: Operator,
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
+    },
     /// Local filesystem storage variant.
     #[cfg(feature = "opendal-fs")]
-    LocalFs,
+    LocalFs {
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
+    },
     /// S3 storage variant.
     ///
     /// Accepts any S3-family URL (`s3://`, `s3a://`, `s3n://`); the scheme is
     /// derived from the path at call time.
     #[cfg(feature = "opendal-s3")]
+    #[non_exhaustive]
     S3 {
         /// S3 configuration.
         config: Arc<S3Config>,
+        /// Bytes carried by one multipart upload request.
+        #[serde(default = "default_multipart_part_size")]
+        multipart_part_size: u64,
         /// Custom AWS credential loader.
         #[serde(skip)]
         customized_credential_load: Option<CustomAwsCredentialLoader>,
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
     },
     /// GCS storage variant.
     #[cfg(feature = "opendal-gcs")]
     Gcs {
         /// GCS configuration.
         config: Arc<GcsConfig>,
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
     },
+    /// HDFS storage variant; see [`HdfsNativeStorage`].
+    #[cfg(feature = "opendal-hdfs-native")]
+    HdfsNative(HdfsNativeStorage),
     /// OSS storage variant.
     #[cfg(feature = "opendal-oss")]
     Oss {
         /// OSS configuration.
         config: Arc<OssConfig>,
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
     },
     /// Azure Data Lake Storage variant.
     ///
@@ -606,12 +459,9 @@ pub enum OpenDalStorage {
     Azdls {
         /// Azure DLS configuration.
         config: Arc<AzdlsConfig>,
-    },
-    /// Azure Blob Storage variant.
-    #[cfg(feature = "opendal-azblob")]
-    Azblob {
-        /// Azure Blob Storage configuration.
-        config: Arc<AzblobConfig>,
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
     },
     /// HuggingFace Hub storage variant.
     ///
@@ -622,57 +472,13 @@ pub enum OpenDalStorage {
     Hf {
         /// HuggingFace Hub configuration (token + endpoint).
         config: Arc<HfConfig>,
+        /// Backend-independent client settings.
+        #[serde(default)]
+        client_config: OpenDalClientConfig,
     },
 }
 
 impl OpenDalStorage {
-    #[allow(unreachable_patterns)]
-    fn operator_cache_key(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-    ) -> Result<Option<OperatorCacheKey>> {
-        let backend_config = match self {
-            #[cfg(feature = "opendal-s3")]
-            OpenDalStorage::S3 { config, .. } => OperatorBackendConfig::S3(config.clone()),
-            #[cfg(feature = "opendal-gcs")]
-            OpenDalStorage::Gcs { config } => OperatorBackendConfig::Gcs(config.clone()),
-            #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config } => OperatorBackendConfig::Azdls(config.clone()),
-            _ => return Ok(None),
-        };
-
-        let url = url::Url::parse(path)?;
-        let host = url.host_str().ok_or_else(|| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("Invalid object storage url: {path}, missing bucket"),
-            )
-        })?;
-        let bucket = match &backend_config {
-            #[cfg(feature = "opendal-azdls")]
-            OperatorBackendConfig::Azdls(_) => {
-                // `azdls_config_build` selects the filesystem from the path and,
-                // unless an endpoint is configured, derives the endpoint from the
-                // path's scheme and account host. All of them scope the operator.
-                let filesystem = url.username();
-                if filesystem.is_empty() {
-                    return Err(Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid object storage url: {path}, missing filesystem"),
-                    ));
-                }
-                format!("{}://{filesystem}@{host}", url.scheme())
-            }
-            _ => host.to_string(),
-        };
-        Ok(Some(OperatorCacheKey {
-            backend_config,
-            bucket,
-            layer_options: options.into(),
-        }))
-    }
-
     /// Creates operator from path.
     ///
     /// # Arguments
@@ -686,39 +492,15 @@ impl OpenDalStorage {
     /// * An [`opendal::Operator`] instance used to operate on file.
     /// * Relative path to the root uri of [`opendal::Operator`].
     #[allow(unreachable_code, unused_variables)]
-    fn create_operator_with_options<'a>(
+    pub(crate) fn create_operator<'a>(
         &self,
         path: &'a impl AsRef<str>,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
     ) -> Result<(Operator, &'a str)> {
         install_http_transport();
         let path = path.as_ref();
-        if let Some(operator_cache) = operator_cache
-            && let Some(cache_key) = self.operator_cache_key(path, options)?
-        {
-            // Validate and relativize before consulting the cache so a cached operator
-            // cannot make a malformed path appear valid.
-            let relative_path = self.relativize_path(path)?;
-            let operator = operator_cache.get_or_create(cache_key, || {
-                self.build_operator_with_options(path, options)
-                    .map(|(operator, _)| operator)
-            })?;
-            return Ok((operator, relative_path));
-        }
-
-        self.build_operator_with_options(path, options)
-    }
-
-    #[allow(unreachable_code, unused_variables)]
-    fn build_operator_with_options<'a>(
-        &self,
-        path: &'a str,
-        options: &OpenDalStorageOptions,
-    ) -> Result<(Operator, &'a str)> {
         let (operator, relative_path): (Operator, &str) = match self {
             #[cfg(feature = "opendal-memory")]
-            OpenDalStorage::Memory(op) => {
+            OpenDalStorage::Memory { operator: op, .. } => {
                 if let Some(stripped) = path.strip_prefix("memory:/") {
                     (op.clone(), stripped)
                 } else {
@@ -726,7 +508,7 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-fs")]
-            OpenDalStorage::LocalFs => {
+            OpenDalStorage::LocalFs { .. } => {
                 let op = fs_config_build()?;
                 if let Some(stripped) = path.strip_prefix("file:/") {
                     (op, stripped)
@@ -738,6 +520,7 @@ impl OpenDalStorage {
             OpenDalStorage::S3 {
                 config,
                 customized_credential_load,
+                ..
             } => {
                 let op = s3_config_build(config, customized_credential_load, path)?;
                 let op_info = op.info();
@@ -761,7 +544,7 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-gcs")]
-            OpenDalStorage::Gcs { config } => {
+            OpenDalStorage::Gcs { config, .. } => {
                 let operator = gcs_config_build(config, path)?;
                 let prefix = format!("gs://{}/", operator.info().name());
                 if path.starts_with(&prefix) {
@@ -773,8 +556,12 @@ impl OpenDalStorage {
                     ));
                 }
             }
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorage::HdfsNative(storage) => {
+                hdfs_native_create_operator(path, &storage.config, &storage.operators)?
+            }
             #[cfg(feature = "opendal-oss")]
-            OpenDalStorage::Oss { config } => {
+            OpenDalStorage::Oss { config, .. } => {
                 let op = oss_config_build(config, path)?;
                 let prefix = format!("oss://{}/", op.info().name());
                 if path.starts_with(&prefix) {
@@ -787,30 +574,17 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config } => azdls_create_operator(path, config)?,
-            #[cfg(feature = "opendal-azblob")]
-            OpenDalStorage::Azblob { config } => {
-                let operator = azblob_config_build(config, path)?;
-                let prefix = format!("azblob://{}/", operator.info().name());
-                if path.starts_with(&prefix) {
-                    (operator, &path[prefix.len()..])
-                } else {
-                    return Err(Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid azblob url: {path}, should start with {prefix}"),
-                    ));
-                }
-            }
+            OpenDalStorage::Azdls { config, .. } => azdls_create_operator(path, config)?,
             #[cfg(feature = "opendal-hf")]
-            OpenDalStorage::Hf { config } => hf_config_build(config, path)?,
+            OpenDalStorage::Hf { config, .. } => hf_config_build(config, path)?,
             #[cfg(all(
                 not(feature = "opendal-s3"),
                 not(feature = "opendal-fs"),
                 not(feature = "opendal-gcs"),
                 not(feature = "opendal-oss"),
                 not(feature = "opendal-azdls"),
-                not(feature = "opendal-azblob"),
                 not(feature = "opendal-hf"),
+                not(feature = "opendal-hdfs-native"),
             ))]
             _ => {
                 return Err(Error::new(
@@ -827,32 +601,14 @@ impl OpenDalStorage {
         // RetryLayer cannot retry, leaving the caller hung indefinitely.
         // See: https://opendal.apache.org/docs/rust/opendal/layers/struct.TimeoutLayer.html
         //
-        // OpenDAL's TimeoutLayer depends on Tokio's real timer and panics under
-        // madsim, so simulated builds retain retries but omit only the timeout.
-        #[cfg(not(madsim))]
-        let operator = {
-            let mut timeout = TimeoutLayer::new();
-            if let Some(timeout_seconds) = options.timeout_seconds {
-                timeout = timeout.with_io_timeout(Duration::from_secs(timeout_seconds));
-            }
-            operator.layer(timeout)
-        };
-
         // Transient errors are common for object stores; we retry temporary
         // failures with exponential backoff. The retry behavior also
         // benefits non-object-store backends.
-        let mut retry = RetryLayer::new();
-        if let Some(max_retries) = options.max_retries {
-            retry = retry.with_max_times(max_retries);
-        }
-        if let Some(min_delay_ms) = options.retry_min_delay_ms {
-            retry = retry.with_min_delay(Duration::from_millis(min_delay_ms));
-        }
-        if let Some(max_delay_ms) = options.retry_max_delay_ms {
-            retry = retry.with_max_delay(Duration::from_millis(max_delay_ms));
-        }
-        let operator = operator.layer(retry);
+        let operator = operator
+            .layer(TimeoutLayer::new().with_io_timeout(self.client_config().io_timeout()))
+            .layer(self.client_config().retry_layer());
 
+        // SQE PATCH (opendal metrics): outermost, so a retried call counts once.
         #[cfg(feature = "prometheus")]
         let operator = match PROMETHEUS_LAYER.get() {
             Some(layer) => operator.layer(layer.clone()),
@@ -862,14 +618,53 @@ impl OpenDalStorage {
         Ok((operator, relative_path))
     }
 
-    fn uses_append_mode(&self) -> bool {
-        #[cfg(feature = "opendal-azdls")]
-        {
-            matches!(self, OpenDalStorage::Azdls { .. })
+    pub(crate) fn client_config(&self) -> &OpenDalClientConfig {
+        match self {
+            #[cfg(feature = "opendal-memory")]
+            OpenDalStorage::Memory { client_config, .. } => client_config,
+            #[cfg(feature = "opendal-fs")]
+            OpenDalStorage::LocalFs { client_config } => client_config,
+            #[cfg(feature = "opendal-s3")]
+            OpenDalStorage::S3 { client_config, .. } => client_config,
+            #[cfg(feature = "opendal-gcs")]
+            OpenDalStorage::Gcs { client_config, .. } => client_config,
+            #[cfg(feature = "opendal-oss")]
+            OpenDalStorage::Oss { client_config, .. } => client_config,
+            #[cfg(feature = "opendal-azdls")]
+            OpenDalStorage::Azdls { client_config, .. } => client_config,
+            #[cfg(feature = "opendal-hf")]
+            OpenDalStorage::Hf { client_config, .. } => client_config,
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorage::HdfsNative(storage) => &storage.client_config,
+            #[cfg(all(
+                not(feature = "opendal-memory"),
+                not(feature = "opendal-s3"),
+                not(feature = "opendal-fs"),
+                not(feature = "opendal-gcs"),
+                not(feature = "opendal-oss"),
+                not(feature = "opendal-azdls"),
+                not(feature = "opendal-hf"),
+                not(feature = "opendal-hdfs-native"),
+            ))]
+            _ => unreachable!(),
         }
-        #[cfg(not(feature = "opendal-azdls"))]
-        {
-            false
+    }
+
+    /// Bounds the S3 request size. Without a chunk size OpenDAL turns each caller
+    /// buffer into one request, and `ParquetWriter` hands over a whole row group
+    /// at a time. Other backends keep OpenDAL's defaults.
+    #[allow(unreachable_patterns)]
+    fn write_options(&self) -> WriteOptions {
+        match self {
+            #[cfg(feature = "opendal-s3")]
+            OpenDalStorage::S3 {
+                multipart_part_size,
+                ..
+            } => WriteOptions {
+                chunk: Some(usize::try_from(*multipart_part_size).unwrap_or(usize::MAX)),
+                ..WriteOptions::default()
+            },
+            _ => WriteOptions::default(),
         }
     }
 
@@ -881,6 +676,10 @@ impl OpenDalStorage {
         match self {
             #[cfg(feature = "opendal-hf")]
             OpenDalStorage::Hf { .. } => hf_batch_key(path),
+            // The URL host alone would merge distinct NameNodes that differ
+            // only by port; key by the effective NameNode instead.
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorage::HdfsNative(storage) => hdfs_native_batch_key(&storage.config, path),
             _ => url::Url::parse(path)
                 .ok()
                 .and_then(|u| u.host_str().map(|s| s.to_string()))
@@ -890,15 +689,18 @@ impl OpenDalStorage {
 
     /// Extracts the relative path from an absolute path without building an operator.
     ///
-    /// This is a lightweight alternative to constructing a full operator when
-    /// only the relative path is needed, such as for grouped bulk deletes.
+    /// This is a lightweight alternative to [`create_operator`](Self::create_operator) for cases
+    /// where only the relative path is needed (e.g. bulk deletes where the operator is already
+    /// available).
     #[allow(unreachable_code, unused_variables)]
     pub(crate) fn relativize_path<'a>(&self, path: &'a str) -> Result<&'a str> {
         match self {
             #[cfg(feature = "opendal-memory")]
-            OpenDalStorage::Memory(_) => Ok(path.strip_prefix("memory:/").unwrap_or(&path[1..])),
+            OpenDalStorage::Memory { .. } => {
+                Ok(path.strip_prefix("memory:/").unwrap_or(&path[1..]))
+            }
             #[cfg(feature = "opendal-fs")]
-            OpenDalStorage::LocalFs => Ok(path.strip_prefix("file:/").unwrap_or(&path[1..])),
+            OpenDalStorage::LocalFs { .. } => Ok(path.strip_prefix("file:/").unwrap_or(&path[1..])),
             #[cfg(feature = "opendal-s3")]
             OpenDalStorage::S3 { .. } => {
                 let url = url::Url::parse(path)?;
@@ -937,6 +739,11 @@ impl OpenDalStorage {
                     ))
                 }
             }
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorage::HdfsNative(storage) => {
+                let (_, relative_path) = hdfs_native_effective_name_node(&storage.config, path)?;
+                Ok(relative_path)
+            }
             #[cfg(feature = "opendal-oss")]
             OpenDalStorage::Oss { .. } => {
                 let url = url::Url::parse(path)?;
@@ -956,31 +763,11 @@ impl OpenDalStorage {
                     ))
                 }
             }
-            #[cfg(feature = "opendal-azblob")]
-            OpenDalStorage::Azblob { .. } => {
-                let url = url::Url::parse(path)?;
-                let container = url.host_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid azblob url: {path}, missing container"),
-                    )
-                })?;
-                let prefix = format!("azblob://{container}/");
-                if path.starts_with(&prefix) {
-                    Ok(&path[prefix.len()..])
-                } else {
-                    Err(Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid azblob url: {path}, should start with {prefix}"),
-                    ))
-                }
-            }
             #[cfg(feature = "opendal-azdls")]
-            OpenDalStorage::Azdls { config } => {
+            OpenDalStorage::Azdls { config, .. } => {
                 let azure_path = path.parse::<AzureStoragePath>()?;
                 match_path_with_config(&azure_path, config)?;
-                let relative_path_len = azure_path.path.len();
-                Ok(&path[path.len() - relative_path_len..])
+                Ok(azure_path.relative_path(path))
             }
             #[cfg(feature = "opendal-hf")]
             OpenDalStorage::Hf { .. } => {
@@ -995,8 +782,8 @@ impl OpenDalStorage {
                 not(feature = "opendal-gcs"),
                 not(feature = "opendal-oss"),
                 not(feature = "opendal-azdls"),
-                not(feature = "opendal-azblob"),
                 not(feature = "opendal-hf"),
+                not(feature = "opendal-hdfs-native"),
             ))]
             _ => Err(Error::new(
                 ErrorKind::FeatureUnsupported,
@@ -1004,159 +791,94 @@ impl OpenDalStorage {
             )),
         }
     }
+}
 
-    async fn exists_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<bool> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
-        operator
-            .exists(relative_path)
-            .await
-            .map_err(from_opendal_error)
+#[typetag::serde(name = "OpenDalStorage")]
+#[async_trait]
+impl Storage for OpenDalStorage {
+    async fn exists(&self, path: &str) -> Result<bool> {
+        let (op, relative_path) = self.create_operator(&path)?;
+        Ok(op.exists(relative_path).await.map_err(from_opendal_error)?)
     }
 
-    async fn metadata_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<FileMetadata> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
-        let metadata = operator
-            .stat(relative_path)
-            .await
-            .map_err(from_opendal_error)?;
+    async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+        let (op, relative_path) = self.create_operator(&path)?;
+        let meta = op.stat(relative_path).await.map_err(from_opendal_error)?;
         Ok(FileMetadata {
-            size: metadata.content_length(),
+            size: meta.content_length(),
         })
     }
 
-    async fn read_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<Bytes> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
-        Ok(operator
+    async fn read(&self, path: &str) -> Result<Bytes> {
+        let (op, relative_path) = self.create_operator(&path)?;
+        Ok(op
             .read(relative_path)
             .await
             .map_err(from_opendal_error)?
             .to_bytes())
     }
 
-    async fn reader_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<Box<dyn FileRead>> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
+    async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
+        let (op, relative_path) = self.create_operator(&path)?;
         Ok(Box::new(OpenDalReader(
-            operator
-                .reader(relative_path)
+            op.reader(relative_path).await.map_err(from_opendal_error)?,
+        )))
+    }
+
+    async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+        let (op, relative_path) = self.create_operator(&path)?;
+        op.write_options(relative_path, bs, self.write_options())
+            .await
+            .map_err(from_opendal_error)?;
+        Ok(())
+    }
+
+    async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+        let (op, relative_path) = self.create_operator(&path)?;
+        Ok(Box::new(OpenDalWriter::new(
+            op.writer_options(relative_path, self.write_options())
                 .await
                 .map_err(from_opendal_error)?,
         )))
     }
 
-    async fn write_with_options(
-        &self,
-        path: &str,
-        bytes: Bytes,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<()> {
-        let mut writer = self
-            .writer_with_options(path, options, operator_cache)
-            .await?;
-        writer.write(bytes).await?;
-        writer.close().await.map(|_| ())
+    async fn delete(&self, path: &str) -> Result<()> {
+        let (op, relative_path) = self.create_operator(&path)?;
+        Ok(op.delete(relative_path).await.map_err(from_opendal_error)?)
     }
 
-    async fn writer_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<Box<dyn FileWrite>> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
-        let mut writer = operator.writer_with(relative_path);
-        if self.uses_append_mode() {
-            writer = writer.append(true);
-        }
-        if let Some(chunk_size) = options.write_chunk_size {
-            writer = writer.chunk(chunk_size);
-        }
-        Ok(Box::new(OpenDalWriter::new(
-            writer.await.map_err(from_opendal_error)?,
-        )))
-    }
-
-    async fn delete_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<()> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
-        operator
-            .delete(relative_path)
-            .await
-            .map_err(from_opendal_error)
-    }
-
-    async fn delete_prefix_with_options(
-        &self,
-        path: &str,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<()> {
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
+    async fn delete_prefix(&self, path: &str) -> Result<()> {
+        let (op, relative_path) = self.create_operator(&path)?;
         let path = if relative_path.ends_with('/') {
             relative_path.to_string()
         } else {
             format!("{relative_path}/")
         };
-        operator
+        Ok(op
             .delete_with(&path)
             .recursive(true)
             .await
-            .map_err(from_opendal_error)
+            .map_err(from_opendal_error)?)
     }
 
-    async fn delete_stream_with_options(
-        &self,
-        mut paths: BoxStream<'static, String>,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
-    ) -> Result<()> {
+    async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> Result<()> {
         let mut deleters: HashMap<String, opendal::Deleter> = HashMap::new();
 
         while let Some(path) = paths.next().await {
             let bucket = self.batch_key_for_path(&path);
+
             let (relative_path, deleter) = match deleters.entry(bucket) {
                 Entry::Occupied(entry) => {
                     (self.relativize_path(&path)?.to_string(), entry.into_mut())
                 }
                 Entry::Vacant(entry) => {
-                    let (operator, relative_path) =
-                        self.create_operator_with_options(&path, options, operator_cache)?;
-                    let relative_path = relative_path.to_string();
-                    let deleter = operator.deleter().await.map_err(from_opendal_error)?;
-                    (relative_path, entry.insert(deleter))
+                    let (op, rel) = self.create_operator(&path)?;
+                    let rel = rel.to_string();
+                    let deleter = op.deleter().await.map_err(from_opendal_error)?;
+                    (rel, entry.insert(deleter))
                 }
             };
+
             deleter
                 .delete(relative_path)
                 .await
@@ -1166,19 +888,18 @@ impl OpenDalStorage {
         for (_, mut deleter) in deleters {
             deleter.close().await.map_err(from_opendal_error)?;
         }
+
         Ok(())
     }
 
-    async fn list_with_options(
+    // SQE PATCH(storage-list): `Storage::list` (from the RisingWave fork) backs
+    // `RemoveOrphanFilesAction`; apache's trait has no listing yet.
+    async fn list(
         &self,
         path: &str,
         recursive: bool,
-        options: &OpenDalStorageOptions,
-        operator_cache: Option<&OperatorCache>,
     ) -> Result<BoxStream<'static, Result<ListEntry>>> {
-        let path: Arc<str> = Arc::from(path);
-        let (operator, relative_path) =
-            self.create_operator_with_options(&path, options, operator_cache)?;
+        let (op, relative_path) = self.create_operator(&path)?;
         let absolute_prefix: Arc<str> =
             Arc::from(&path[..path.len().saturating_sub(relative_path.len())]);
         let list_path = if relative_path.is_empty() || relative_path.ends_with('/') {
@@ -1186,7 +907,7 @@ impl OpenDalStorage {
         } else {
             format!("{relative_path}/")
         };
-        let lister = operator
+        let lister = op
             .lister_with(&list_path)
             .recursive(recursive)
             .await
@@ -1213,64 +934,6 @@ impl OpenDalStorage {
             })
             .boxed())
     }
-}
-
-#[typetag::serde(name = "OpenDalStorage")]
-#[async_trait]
-impl Storage for OpenDalStorage {
-    async fn exists(&self, path: &str) -> Result<bool> {
-        self.exists_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn metadata(&self, path: &str) -> Result<FileMetadata> {
-        self.metadata_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn read(&self, path: &str) -> Result<Bytes> {
-        self.read_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
-        self.reader_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
-        self.write_with_options(path, bs, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
-        self.writer_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn delete(&self, path: &str) -> Result<()> {
-        self.delete_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn delete_prefix(&self, path: &str) -> Result<()> {
-        self.delete_prefix_with_options(path, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
-        self.delete_stream_with_options(paths, &OpenDalStorageOptions::default(), None)
-            .await
-    }
-
-    async fn list(
-        &self,
-        path: &str,
-        recursive: bool,
-    ) -> Result<BoxStream<'static, Result<ListEntry>>> {
-        self.list_with_options(path, recursive, &OpenDalStorageOptions::default(), None)
-            .await
-    }
 
     #[allow(unreachable_code, unused_variables)]
     fn new_input(&self, path: &str) -> Result<InputFile> {
@@ -1278,82 +941,6 @@ impl Storage for OpenDalStorage {
     }
 
     #[allow(unreachable_code, unused_variables)]
-    fn new_output(&self, path: &str) -> Result<OutputFile> {
-        Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
-    }
-}
-
-#[typetag::serde(name = "ConfiguredOpenDalStorage")]
-#[async_trait]
-impl Storage for ConfiguredOpenDalStorage {
-    async fn exists(&self, path: &str) -> Result<bool> {
-        self.storage
-            .exists_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn metadata(&self, path: &str) -> Result<FileMetadata> {
-        self.storage
-            .metadata_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn read(&self, path: &str) -> Result<Bytes> {
-        self.storage
-            .read_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
-        self.storage
-            .reader_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn write(&self, path: &str, bytes: Bytes) -> Result<()> {
-        self.storage
-            .write_with_options(path, bytes, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
-        self.storage
-            .writer_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn delete(&self, path: &str) -> Result<()> {
-        self.storage
-            .delete_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn delete_prefix(&self, path: &str) -> Result<()> {
-        self.storage
-            .delete_prefix_with_options(path, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
-        self.storage
-            .delete_stream_with_options(paths, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    async fn list(
-        &self,
-        path: &str,
-        recursive: bool,
-    ) -> Result<BoxStream<'static, Result<ListEntry>>> {
-        self.storage
-            .list_with_options(path, recursive, &self.options, Some(&self.operator_cache))
-            .await
-    }
-
-    fn new_input(&self, path: &str) -> Result<InputFile> {
-        Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
-    }
-
     fn new_output(&self, path: &str) -> Result<OutputFile> {
         Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
     }
@@ -1427,18 +1014,234 @@ impl FileWrite for OpenDalWriter {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "opendal-s3")]
-    use std::sync::Barrier;
-    #[cfg(feature = "opendal-s3")]
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[cfg(feature = "opendal-s3")]
-    use iceberg::io::{
-        CLIENT_REGION, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_PATH_STYLE_ACCESS, S3_REGION,
-        S3_SECRET_ACCESS_KEY,
-    };
-
     use super::*;
+
+    fn client_config(value: &str) -> Result<OpenDalClientConfig> {
+        OpenDalClientConfig::from_properties(&HashMap::from([(
+            OPENDAL_IO_TIMEOUT_MS.to_string(),
+            value.to_string(),
+        )]))
+    }
+
+    #[test]
+    fn test_io_timeout_parsing() {
+        let unset = OpenDalClientConfig::from_properties(&HashMap::new()).unwrap();
+        assert_eq!(
+            unset.io_timeout(),
+            Duration::from_millis(DEFAULT_IO_TIMEOUT_MS.get())
+        );
+
+        let max = u64::MAX.to_string();
+        for (valid, ms) in [("45000", 45_000), ("1", 1), (max.as_str(), u64::MAX)] {
+            assert_eq!(
+                client_config(valid).unwrap().io_timeout(),
+                Duration::from_millis(ms),
+                "{valid}"
+            );
+        }
+
+        for invalid in ["0", "-1", "12.5", "abc", "", "18446744073709551616"] {
+            let err = client_config(invalid).unwrap_err().to_string();
+            assert!(err.contains(OPENDAL_IO_TIMEOUT_MS), "{invalid}");
+            assert!(err.contains(&format!("value: {invalid:?}")), "{err}");
+            let reason = invalid.parse::<NonZeroU64>().unwrap_err().to_string();
+            assert!(err.contains(&reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_default_timeouts_match_opendal() {
+        // `TimeoutLayer` has no getters, so compare through `Debug`.
+        let opendal_default = format!("{:?}", TimeoutLayer::new());
+        let layer = |timeout, io_timeout| {
+            format!(
+                "{:?}",
+                TimeoutLayer::new()
+                    .with_timeout(timeout)
+                    .with_io_timeout(io_timeout)
+            )
+        };
+        let control = Duration::from_secs(60);
+        let io = Duration::from_millis(DEFAULT_IO_TIMEOUT_MS.get());
+        assert_eq!(opendal_default, layer(control, io));
+        assert_ne!(opendal_default, layer(control + Duration::from_secs(1), io));
+        assert_ne!(
+            opendal_default,
+            layer(control, io + Duration::from_millis(1))
+        );
+    }
+
+    fn retry_config(props: &[(&str, &str)]) -> Result<OpenDalClientConfig> {
+        OpenDalClientConfig::from_properties(
+            &props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>(),
+        )
+    }
+
+    fn retry_layer_debug(props: &[(&str, &str)]) -> Result<String> {
+        Ok(format!("{:?}", retry_config(props)?.retry_layer()))
+    }
+
+    #[test]
+    fn test_retry_defaults_match_opendal() {
+        // `RetryLayer` has no getters, so compare through `Debug`.
+        assert_eq!(
+            retry_layer_debug(&[]).unwrap(),
+            format!("{:?}", RetryLayer::new())
+        );
+        assert_ne!(
+            format!("{:?}", RetryLayer::new()),
+            format!("{:?}", RetryLayer::new().with_jitter())
+        );
+    }
+
+    #[test]
+    fn test_retry_properties_reach_retry_layer() {
+        let expected = RetryLayer::new()
+            .with_max_times(5)
+            .with_min_delay(Duration::from_millis(100))
+            .with_max_delay(Duration::from_millis(200))
+            .with_jitter();
+        assert_eq!(
+            retry_layer_debug(&[
+                (OPENDAL_RETRY_NUM_RETRIES, "5"),
+                (OPENDAL_RETRY_MIN_WAIT_MS, "100"),
+                (OPENDAL_RETRY_MAX_WAIT_MS, "200"),
+            ])
+            .unwrap(),
+            format!("{expected:?}")
+        );
+
+        // any one property switches jitter on and leaves the others at OpenDAL's defaults
+        assert_eq!(
+            retry_layer_debug(&[(OPENDAL_RETRY_NUM_RETRIES, "0")]).unwrap(),
+            format!("{:?}", RetryLayer::new().with_max_times(0).with_jitter())
+        );
+    }
+
+    #[test]
+    fn test_retry_property_parsing_rejects_invalid_values() {
+        for (key, invalid) in [
+            (OPENDAL_RETRY_NUM_RETRIES, "-1"),
+            (OPENDAL_RETRY_NUM_RETRIES, "abc"),
+            (OPENDAL_RETRY_NUM_RETRIES, ""),
+            (OPENDAL_RETRY_MIN_WAIT_MS, "0"),
+            (OPENDAL_RETRY_MIN_WAIT_MS, "abc"),
+            (OPENDAL_RETRY_MAX_WAIT_MS, "0"),
+            (OPENDAL_RETRY_MAX_WAIT_MS, "12.5"),
+        ] {
+            let err = retry_config(&[(key, invalid)]).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={invalid}: {err}");
+        }
+    }
+
+    #[cfg(feature = "opendal-s3")]
+    #[test]
+    fn test_client_config_serde_round_trip() {
+        let storage = OpenDalStorage::S3 {
+            config: Arc::new(S3Config::default()),
+            multipart_part_size: default_multipart_part_size(),
+            customized_credential_load: None,
+            client_config: client_config("45000").unwrap(),
+        };
+
+        let mut value = serde_json::to_value(&storage).unwrap();
+        let restored: OpenDalStorage = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            restored.client_config().io_timeout(),
+            Duration::from_secs(45)
+        );
+
+        let mut zero = value.clone();
+        zero["S3"]["client_config"]["io_timeout_ms"] = 0.into();
+        assert!(serde_json::from_value::<OpenDalStorage>(zero).is_err());
+
+        value["S3"].as_object_mut().unwrap().remove("client_config");
+        let restored: OpenDalStorage = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            restored.client_config().io_timeout(),
+            Duration::from_millis(DEFAULT_IO_TIMEOUT_MS.get())
+        );
+    }
+
+    #[cfg(all(feature = "opendal-fs", feature = "opendal-memory"))]
+    #[test]
+    fn test_old_unit_variant_forms_are_rejected() {
+        for old in [r#""LocalFs""#, r#""Memory""#, r#"{"Memory":null}"#] {
+            assert!(
+                serde_json::from_str::<OpenDalStorage>(old).is_err(),
+                "{old}"
+            );
+        }
+    }
+
+    #[cfg(feature = "opendal-memory")]
+    #[test]
+    fn test_factory_rejects_invalid_io_timeout() {
+        let config = StorageConfig::new().with_prop(OPENDAL_IO_TIMEOUT_MS, "nope");
+
+        let err = OpenDalStorageFactory::Memory.build(&config).unwrap_err();
+        assert!(err.to_string().contains(OPENDAL_IO_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn test_factory_propagates_io_timeout() {
+        let config = StorageConfig::new().with_prop(OPENDAL_IO_TIMEOUT_MS, "45000");
+        let factories = [
+            #[cfg(feature = "opendal-memory")]
+            OpenDalStorageFactory::Memory,
+            #[cfg(feature = "opendal-fs")]
+            OpenDalStorageFactory::Fs,
+            #[cfg(feature = "opendal-s3")]
+            OpenDalStorageFactory::S3 {
+                customized_credential_load: None,
+            },
+            #[cfg(feature = "opendal-gcs")]
+            OpenDalStorageFactory::Gcs,
+            #[cfg(feature = "opendal-oss")]
+            OpenDalStorageFactory::Oss,
+            #[cfg(feature = "opendal-azdls")]
+            OpenDalStorageFactory::Azdls,
+            #[cfg(feature = "opendal-hf")]
+            OpenDalStorageFactory::Hf,
+            #[cfg(feature = "opendal-hdfs-native")]
+            OpenDalStorageFactory::HdfsNative,
+        ];
+        for factory in factories {
+            // `build` returns `dyn Storage`, so read the config back from its serialized form.
+            let storage = factory.build(&config).unwrap();
+            let json = serde_json::to_value(&*storage).unwrap();
+            let client_config = json
+                .as_object()
+                .unwrap()
+                .values()
+                .find_map(|variant| variant.get("client_config"))
+                .unwrap_or_else(|| panic!("{json}"));
+            assert_eq!(client_config["io_timeout_ms"], 45_000, "{factory:?}");
+        }
+    }
+
+    #[cfg(feature = "opendal-memory")]
+    #[tokio::test(start_paused = true)]
+    async fn test_io_timeout_reaches_timeout_layer() {
+        use opendal::layers::ConcurrentLimitLayer;
+
+        // A zero concurrency limit stalls every IO call; paused time skips the waits.
+        let storage = OpenDalStorage::Memory {
+            operator: default_memory_operator().layer(ConcurrentLimitLayer::new(0)),
+            client_config: client_config("45000").unwrap(),
+        };
+
+        let err = storage
+            .read("memory:/stalled")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("io operation timeout reached"), "{err}");
+        assert!(err.contains("{ timeout: 45 }"), "{err}");
+    }
 
     #[cfg(feature = "opendal-s3")]
     #[derive(Debug)]
@@ -1459,11 +1262,9 @@ mod tests {
     #[cfg(feature = "opendal-s3")]
     #[test]
     fn test_s3_factory_custom_credential_loader_serialization_fails() {
-        let file_io = iceberg::io::FileIOBuilder::new(Arc::new(
-            OpenDalStorageFactory::s3_with_credential_loader(CustomAwsCredentialLoader::new(
-                EmptyCredentialLoader,
-            )),
-        ))
+        let file_io = iceberg::io::FileIOBuilder::new(Arc::new(OpenDalStorageFactory::S3 {
+            customized_credential_load: Some(CustomAwsCredentialLoader::new(EmptyCredentialLoader)),
+        }))
         .build();
 
         let err = file_io.serialize_all().unwrap_err();
@@ -1473,337 +1274,11 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "opendal-s3")]
-    fn test_s3_cache_key(bucket: &str) -> OperatorCacheKey {
-        let mut config = S3Config::default();
-        config.region = Some("us-east-1".to_string());
-        OperatorCacheKey {
-            backend_config: OperatorBackendConfig::S3(Arc::new(config)),
-            bucket: bucket.to_string(),
-            layer_options: OperatorLayerOptions::from(&OpenDalStorageOptions::default()),
-        }
-    }
-
-    #[cfg(any(feature = "opendal-s3", feature = "opendal-azdls"))]
-    fn create_cached_operator(storage: &ConfiguredOpenDalStorage, path: &str) {
-        storage
-            .storage
-            .create_operator_with_options(&path, &storage.options, Some(&storage.operator_cache))
-            .unwrap();
-    }
-
-    #[cfg(feature = "opendal-azdls")]
-    fn test_azdls_storage(endpoint: Option<&str>) -> ConfiguredOpenDalStorage {
-        let storage = OpenDalStorage::Azdls {
-            config: Arc::new(AzdlsConfig {
-                account_name: Some("myaccount".to_string()),
-                account_key: Some("bXlhY2NvdW50a2V5".to_string()),
-                endpoint: endpoint.map(str::to_string),
-                ..Default::default()
-            }),
-        };
-        ConfiguredOpenDalStorage::new(storage, &StorageConfig::new(), default_operator_cache())
-            .unwrap()
-    }
-
-    #[cfg(feature = "opendal-azdls")]
-    #[test]
-    fn test_azdls_operator_cache_reuses_operator_per_filesystem() {
-        let storage = test_azdls_storage(None);
-
-        create_cached_operator(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/path/to/one.parquet",
-        );
-        create_cached_operator(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/other/two.parquet",
-        );
-        assert_eq!(storage.operator_cache.len(), 1);
-
-        create_cached_operator(
-            &storage,
-            "abfss://otherfs@myaccount.dfs.core.windows.net/path/to/one.parquet",
-        );
-        assert_eq!(storage.operator_cache.len(), 2);
-    }
-
-    #[cfg(feature = "opendal-azdls")]
-    #[test]
-    fn test_azdls_operator_cache_key_scopes_scheme_filesystem_and_host() {
-        let storage = test_azdls_storage(None);
-        let key = |path: &str| {
-            storage
-                .storage
-                .operator_cache_key(path, &storage.options)
-                .unwrap()
-                .expect("azdls operators are cached")
-        };
-
-        let base = key("abfss://myfs@myaccount.dfs.core.windows.net/path/to/one.parquet");
-        assert_eq!(base.bucket, "abfss://myfs@myaccount.dfs.core.windows.net");
-        assert!(base == key("abfss://myfs@myaccount.dfs.core.windows.net/other/two.parquet"));
-        assert!(base != key("abfs://myfs@myaccount.dfs.core.windows.net/path/to/one.parquet"));
-        assert!(base != key("abfss://otherfs@myaccount.dfs.core.windows.net/path/to/one.parquet"));
-        assert!(base != key("abfss://myfs@otheraccount.dfs.core.windows.net/path/to/one.parquet"));
-
-        assert!(
-            storage
-                .storage
-                .operator_cache_key(
-                    "abfss://myaccount.dfs.core.windows.net/path/to/one.parquet",
-                    &storage.options
-                )
-                .is_err()
-        );
-    }
-
-    #[cfg(feature = "opendal-azdls")]
-    #[test]
-    fn test_azdls_operator_cache_validates_path_before_lookup() {
-        let storage = test_azdls_storage(Some("https://myaccount.dfs.core.windows.net"));
-        create_cached_operator(
-            &storage,
-            "abfss://myfs@myaccount.dfs.core.windows.net/path/to/one.parquet",
-        );
-        assert_eq!(storage.operator_cache.len(), 1);
-
-        for invalid in [
-            // account name differs from the configured one
-            "abfss://myfs@otheraccount.dfs.core.windows.net/path/to/one.parquet",
-            // endpoint suffix differs from the configured endpoint
-            "abfss://myfs@myaccount.dfs.core.chinacloudapi.cn/path/to/one.parquet",
-        ] {
-            assert!(
-                storage
-                    .storage
-                    .create_operator_with_options(
-                        &invalid,
-                        &storage.options,
-                        Some(&storage.operator_cache)
-                    )
-                    .is_err()
-            );
-        }
-        assert_eq!(storage.operator_cache.len(), 1);
-    }
-
-    #[cfg(feature = "opendal-s3")]
-    #[test]
-    fn test_operator_cache_coalesces_concurrent_builds() {
-        const CONCURRENCY: usize = 16;
-
-        let cache = default_operator_cache();
-        let barrier = Arc::new(Barrier::new(CONCURRENCY));
-        let build_count = Arc::new(AtomicUsize::new(0));
-
-        std::thread::scope(|scope| {
-            for _ in 0..CONCURRENCY {
-                let cache = cache.clone();
-                let barrier = barrier.clone();
-                let build_count = build_count.clone();
-                scope.spawn(move || {
-                    barrier.wait();
-                    cache
-                        .get_or_create(test_s3_cache_key("test-bucket"), || {
-                            build_count.fetch_add(1, Ordering::SeqCst);
-                            let mut config = S3Config::default();
-                            config.region = Some("us-east-1".to_string());
-                            s3_config_build(&config, &None, "s3://test-bucket/path/to/file")
-                        })
-                        .unwrap();
-                });
-            }
-        });
-
-        assert_eq!(build_count.load(Ordering::SeqCst), 1);
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[cfg(feature = "opendal-s3")]
-    #[test]
-    fn test_failed_operator_build_can_be_retried() {
-        let cache = default_operator_cache();
-        let build_count = AtomicUsize::new(0);
-        let key = test_s3_cache_key("test-bucket");
-
-        let error = cache.get_or_create(key.clone(), || {
-            build_count.fetch_add(1, Ordering::SeqCst);
-            Err(Error::new(ErrorKind::Unexpected, "injected build failure"))
-        });
-        assert!(error.is_err());
-
-        cache
-            .get_or_create(key, || {
-                build_count.fetch_add(1, Ordering::SeqCst);
-                let mut config = S3Config::default();
-                config.region = Some("us-east-1".to_string());
-                s3_config_build(&config, &None, "s3://test-bucket/path/to/file")
-            })
-            .unwrap();
-
-        assert_eq!(build_count.load(Ordering::SeqCst), 2);
-        assert_eq!(cache.len(), 1);
-    }
-
-    #[cfg(feature = "opendal-s3")]
-    #[test]
-    fn test_factory_cache_is_shared_across_storages_and_bucket_scoped() {
-        let factory = OpenDalStorageFactory::s3();
-        let config = StorageConfig::new().with_prop(S3_REGION, "us-east-1");
-        let first_storage = factory.build_configured(&config).unwrap();
-        let second_storage = factory.build_configured(&config).unwrap();
-
-        assert!(Arc::ptr_eq(
-            &first_storage.operator_cache,
-            &second_storage.operator_cache
-        ));
-
-        create_cached_operator(&first_storage, "s3://bucket-a/path/to/first-file");
-        create_cached_operator(&second_storage, "s3://bucket-a/path/to/second-file");
-        create_cached_operator(&second_storage, "s3://bucket-b/path/to/third-file");
-
-        assert_eq!(factory.operator_cache.len(), 2);
-    }
-
-    #[cfg(feature = "opendal-s3")]
-    #[test]
-    fn test_factory_cache_is_scoped_by_effective_configuration() {
-        let factory = OpenDalStorageFactory::s3();
-        let s3_region = StorageConfig::new().with_prop(S3_REGION, "us-east-1");
-        let client_region = StorageConfig::new().with_prop(CLIENT_REGION, "us-east-1");
-        let different_chunk_size = s3_region.clone().with_prop(IO_CHUNK_SIZE, "1024");
-        let different_region = StorageConfig::new().with_prop(S3_REGION, "us-west-2");
-        let different_endpoint = s3_region
-            .clone()
-            .with_prop(S3_ENDPOINT, "http://localhost:9001");
-        let different_credentials = s3_region
-            .clone()
-            .with_prop(S3_ACCESS_KEY_ID, "test-access-key")
-            .with_prop(S3_SECRET_ACCESS_KEY, "test-secret-key");
-        let different_path_style = s3_region.clone().with_prop(S3_PATH_STYLE_ACCESS, "true");
-        let different_timeout = s3_region.clone().with_prop(IO_TIMEOUT_SECONDS, "10");
-        let different_retry = s3_region.clone().with_prop(IO_MAX_RETRIES, "10");
-
-        for config in [&s3_region, &client_region, &different_chunk_size] {
-            let storage = factory.build_configured(config).unwrap();
-            create_cached_operator(&storage, "s3://test-bucket/path/to/file");
-        }
-        // Region aliases normalize to the same S3 config, while write chunk size
-        // is applied per writer and does not change the operator.
-        assert_eq!(factory.operator_cache.len(), 1);
-
-        for config in [
-            &different_region,
-            &different_endpoint,
-            &different_credentials,
-            &different_path_style,
-            &different_timeout,
-            &different_retry,
-        ] {
-            let storage = factory.build_configured(config).unwrap();
-            create_cached_operator(&storage, "s3://test-bucket/path/to/file");
-        }
-        assert_eq!(factory.operator_cache.len(), 7);
-    }
-
-    #[cfg(feature = "opendal-s3")]
-    #[test]
-    fn test_operator_cache_follows_factory_lifecycle() {
-        let first_factory = OpenDalStorageFactory::s3();
-        let cloned_factory = first_factory.clone();
-        let second_factory = OpenDalStorageFactory::s3();
-        let config = StorageConfig::new().with_prop(S3_REGION, "us-east-1");
-
-        let first_storage = first_factory.build_configured(&config).unwrap();
-        let cloned_storage = cloned_factory.build_configured(&config).unwrap();
-        let second_storage = second_factory.build_configured(&config).unwrap();
-
-        assert!(Arc::ptr_eq(
-            &first_storage.operator_cache,
-            &cloned_storage.operator_cache
-        ));
-        assert!(!Arc::ptr_eq(
-            &first_storage.operator_cache,
-            &second_storage.operator_cache
-        ));
-    }
-
-    #[cfg(feature = "opendal-s3")]
-    #[test]
-    fn test_factory_operator_cache_is_reset_after_deserialization() {
-        let factory = OpenDalStorageFactory::s3();
-        let config = StorageConfig::new().with_prop(S3_REGION, "us-east-1");
-        let storage = factory.build_configured(&config).unwrap();
-        create_cached_operator(&storage, "s3://test-bucket/path/to/file");
-
-        let serialized = serde_json::to_string(&factory).unwrap();
-        let deserialized: OpenDalStorageFactory = serde_json::from_str(&serialized).unwrap();
-
-        // Keep the serialized representation compatible with the former
-        // public enum even though the factory now owns runtime state.
-        assert_eq!(serialized, r#"{"S3":{}}"#);
-        assert_eq!(factory.operator_cache.len(), 1);
-        assert_eq!(deserialized.operator_cache.len(), 0);
-        assert!(!Arc::ptr_eq(
-            &factory.operator_cache,
-            &deserialized.operator_cache
-        ));
-    }
-
-    #[cfg(feature = "opendal-gcs")]
-    #[test]
-    fn test_cached_gcs_operator_does_not_bypass_path_validation() {
-        let factory = OpenDalStorageFactory::gcs();
-        let storage = factory.build_configured(&StorageConfig::new()).unwrap();
-
-        storage
-            .storage
-            .create_operator_with_options(
-                &"gs://test-bucket/path/to/file",
-                &storage.options,
-                Some(&storage.operator_cache),
-            )
-            .unwrap();
-
-        assert!(
-            storage
-                .storage
-                .create_operator_with_options(
-                    &"s3://test-bucket/path/to/file",
-                    &storage.options,
-                    Some(&storage.operator_cache),
-                )
-                .is_err()
-        );
-        assert_eq!(factory.operator_cache.len(), 1);
-    }
-
     #[cfg(feature = "opendal-memory")]
     #[test]
     fn test_default_memory_operator() {
         let op = default_memory_operator();
         assert_eq!(op.info().scheme().to_string(), "memory");
-    }
-
-    #[cfg(all(feature = "opendal-memory", feature = "prometheus"))]
-    #[tokio::test]
-    async fn test_prometheus_metrics() {
-        let registry = prometheus::Registry::new();
-        install_prometheus_metrics(&registry).unwrap();
-
-        let storage = OpenDalStorage::Memory(default_memory_operator());
-        storage
-            .write("memory:/metrics.txt", Bytes::from_static(b"metrics"))
-            .await
-            .unwrap();
-
-        assert!(
-            registry
-                .gather()
-                .iter()
-                .any(|family| family.name() == "opendal_operation_duration_seconds")
-        );
     }
 
     #[cfg(feature = "opendal-memory")]
@@ -1813,7 +1288,10 @@ mod tests {
 
         // Note: the memory service does report a content length, so this only pins the happy
         // path. The counter in `OpenDalWriter` is what covers services that don't, such as S3.
-        let storage = Arc::new(OpenDalStorage::Memory(default_memory_operator()));
+        let storage = Arc::new(OpenDalStorage::Memory {
+            operator: default_memory_operator(),
+            client_config: OpenDalClientConfig::default(),
+        });
         let path = "memory:///stored-size";
         for plaintext in [
             Bytes::new(),
@@ -1841,7 +1319,10 @@ mod tests {
     #[cfg(feature = "opendal-memory")]
     #[test]
     fn test_relativize_path_memory() {
-        let storage = OpenDalStorage::Memory(default_memory_operator());
+        let storage = OpenDalStorage::Memory {
+            operator: default_memory_operator(),
+            client_config: OpenDalClientConfig::default(),
+        };
 
         assert_eq!(
             storage.relativize_path("memory:/path/to/file").unwrap(),
@@ -1857,7 +1338,9 @@ mod tests {
     #[cfg(feature = "opendal-fs")]
     #[test]
     fn test_relativize_path_fs() {
-        let storage = OpenDalStorage::LocalFs;
+        let storage = OpenDalStorage::LocalFs {
+            client_config: OpenDalClientConfig::default(),
+        };
 
         assert_eq!(
             storage
@@ -1876,7 +1359,9 @@ mod tests {
     fn test_relativize_path_s3() {
         let storage = OpenDalStorage::S3 {
             config: Arc::new(S3Config::default()),
+            multipart_part_size: default_multipart_part_size(),
             customized_credential_load: None,
+            client_config: OpenDalClientConfig::default(),
         };
 
         // All S3-family schemes are accepted by the same storage instance.
@@ -1897,6 +1382,7 @@ mod tests {
     fn test_relativize_path_gcs() {
         let storage = OpenDalStorage::Gcs {
             config: Arc::new(GcsConfig::default()),
+            client_config: OpenDalClientConfig::default(),
         };
 
         assert_eq!(
@@ -1912,6 +1398,7 @@ mod tests {
     fn test_relativize_path_gcs_invalid_scheme() {
         let storage = OpenDalStorage::Gcs {
             config: Arc::new(GcsConfig::default()),
+            client_config: OpenDalClientConfig::default(),
         };
 
         assert!(
@@ -1926,6 +1413,7 @@ mod tests {
     fn test_relativize_path_oss() {
         let storage = OpenDalStorage::Oss {
             config: Arc::new(OssConfig::default()),
+            client_config: OpenDalClientConfig::default(),
         };
 
         assert_eq!(
@@ -1941,6 +1429,7 @@ mod tests {
     fn test_relativize_path_oss_invalid_scheme() {
         let storage = OpenDalStorage::Oss {
             config: Arc::new(OssConfig::default()),
+            client_config: OpenDalClientConfig::default(),
         };
 
         assert!(
@@ -1959,26 +1448,12 @@ mod tests {
                 endpoint: Some("https://myaccount.dfs.core.windows.net".to_string()),
                 ..Default::default()
             }),
+            client_config: OpenDalClientConfig::default(),
         };
 
         assert_eq!(
             storage
                 .relativize_path("abfss://myfs@myaccount.dfs.core.windows.net/path/to/file.parquet")
-                .unwrap(),
-            "/path/to/file.parquet"
-        );
-        assert!(storage.uses_append_mode());
-    }
-
-    #[cfg(feature = "opendal-azblob")]
-    #[test]
-    fn test_relativize_path_azblob() {
-        let storage = OpenDalStorage::Azblob {
-            config: Arc::new(AzblobConfig::default()),
-        };
-        assert_eq!(
-            storage
-                .relativize_path("azblob://container/path/to/file.parquet")
                 .unwrap(),
             "path/to/file.parquet"
         );
@@ -1989,7 +1464,10 @@ mod tests {
     async fn test_list_memory_storage() {
         use futures::TryStreamExt;
 
-        let storage = OpenDalStorage::Memory(default_memory_operator());
+        let storage = OpenDalStorage::Memory {
+            operator: default_memory_operator(),
+            client_config: OpenDalClientConfig::default(),
+        };
         storage
             .write("memory:/root/direct.txt", Bytes::from_static(b"a"))
             .await
@@ -2019,51 +1497,5 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == "memory:/root/nested/child.txt" && entry.size == 5)
         );
-    }
-
-    #[cfg(feature = "opendal-memory")]
-    #[tokio::test]
-    async fn test_configured_storage_options_and_write() {
-        let config = StorageConfig::new()
-            .with_prop(IO_CHUNK_SIZE, "1024")
-            .with_prop(IO_TIMEOUT_SECONDS, "30")
-            .with_prop(IO_MAX_RETRIES, "5")
-            .with_prop(IO_RETRY_MIN_DELAY_MS, "10")
-            .with_prop(IO_RETRY_MAX_DELAY_MS, "100");
-        let storage = ConfiguredOpenDalStorage::new(
-            OpenDalStorage::Memory(default_memory_operator()),
-            &config,
-            default_operator_cache(),
-        )
-        .unwrap();
-
-        assert_eq!(storage.options.write_chunk_size, Some(1024));
-        assert_eq!(storage.options.timeout_seconds, Some(30));
-        assert_eq!(storage.options.max_retries, Some(5));
-        assert_eq!(storage.options.retry_min_delay_ms, Some(10));
-        assert_eq!(storage.options.retry_max_delay_ms, Some(100));
-
-        storage
-            .write("memory:/configured.txt", Bytes::from_static(b"configured"))
-            .await
-            .unwrap();
-        assert_eq!(
-            storage.read("memory:/configured.txt").await.unwrap(),
-            Bytes::from_static(b"configured")
-        );
-    }
-
-    #[test]
-    fn test_invalid_storage_options() {
-        let invalid_integer = StorageConfig::new().with_prop(IO_TIMEOUT_SECONDS, "not-a-number");
-        assert!(OpenDalStorageOptions::try_from(&invalid_integer).is_err());
-
-        let invalid_delays = StorageConfig::new()
-            .with_prop(IO_RETRY_MIN_DELAY_MS, "101")
-            .with_prop(IO_RETRY_MAX_DELAY_MS, "100");
-        assert!(OpenDalStorageOptions::try_from(&invalid_delays).is_err());
-
-        let zero_chunk = StorageConfig::new().with_prop(IO_CHUNK_SIZE, "0");
-        assert!(OpenDalStorageOptions::try_from(&zero_chunk).is_err());
     }
 }

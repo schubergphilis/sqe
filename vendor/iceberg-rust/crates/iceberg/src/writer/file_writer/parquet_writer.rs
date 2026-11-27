@@ -29,9 +29,11 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::async_writer::AsyncFileWriter as ArrowAsyncFileWriter;
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::encryption::encrypt::FileEncryptionProperties;
-use parquet::file::metadata::{KeyValue, ParquetMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, KeyValue, ParquetMetaData};
 use parquet::file::properties::{CdcOptions, WriterProperties};
 use parquet::file::statistics::Statistics;
+use parquet::geospatial::bounding_box::BoundingBox;
+use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
 use super::{FileWriter, FileWriterBuilder};
 use super::variant_shred::VariantShredder;
@@ -45,8 +47,9 @@ use crate::error::invalid_data;
 use crate::io::{FileIO, FileWrite, OutputFile};
 use crate::spec::{
     DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, Literal, MapType,
-    NestedFieldRef, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef, SchemaVisitor, Struct,
-    StructType, TableMetadata, TableProperties, Type, VariantType, visit_schema,
+    NestedFieldRef, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef,
+    SchemaVisitor, Struct, StructType, TableMetadata, TableProperties, Type, VariantType,
+    visit_schema,
 };
 use crate::transform::create_transform_function;
 use crate::writer::{CurrentFileStatus, DataFile};
@@ -616,7 +619,82 @@ fn contains_null(data_type: &arrow_schema::DataType) -> bool {
 struct MinMaxColAggregator {
     lower_bounds: HashMap<i32, Datum>,
     upper_bounds: HashMap<i32, Datum>,
+    // None means at least one non-null row group has no bounding box: file bounds are unknown.
+    geo_bounds: HashMap<i32, (PrimitiveType, Option<GeospatialBounds>)>,
     schema: SchemaRef,
+}
+
+struct GeospatialBounds {
+    x: WraparoundInterval,
+    y: Interval,
+    z: Interval,
+    m: Interval,
+}
+
+impl From<&BoundingBox> for GeospatialBounds {
+    fn from(bbox: &BoundingBox) -> Self {
+        Self {
+            x: WraparoundInterval::new(bbox.get_xmin(), bbox.get_xmax()),
+            y: Interval::new(bbox.get_ymin(), bbox.get_ymax()),
+            z: bbox
+                .get_zmin()
+                .zip(bbox.get_zmax())
+                .map(|(lo, hi)| Interval::new(lo, hi))
+                .unwrap_or_else(Interval::empty),
+            m: bbox
+                .get_mmin()
+                .zip(bbox.get_mmax())
+                .map(|(lo, hi)| Interval::new(lo, hi))
+                .unwrap_or_else(Interval::empty),
+        }
+    }
+}
+
+impl GeospatialBounds {
+    fn merge(&mut self, bbox: &BoundingBox) {
+        let other = Self::from(bbox);
+        self.x = self.x.merge_interval(&other.x);
+        self.y.update_interval(&other.y);
+        self.z.update_interval(&other.z);
+        self.m.update_interval(&other.m);
+    }
+
+    fn into_datums(self, ty: PrimitiveType) -> (Datum, Datum) {
+        let (xmin, xmax) = if matches!(ty, PrimitiveType::Geography(_)) {
+            // A full interval union uses infinities; Geography requires canonical longitudes.
+            (self.x.lo().max(-180.0), self.x.hi().min(180.0))
+        } else if self.x.is_wraparound() {
+            // Parquet permits wrapping geometry boxes; Iceberg only permits wrapping geography.
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            (self.x.lo(), self.x.hi())
+        };
+        let dimensions = if !self.m.is_empty() {
+            4
+        } else if !self.z.is_empty() {
+            3
+        } else {
+            2
+        };
+        let (zmin, zmax) = if self.z.is_empty() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (self.z.lo(), self.z.hi())
+        };
+        // Iceberg bound serialization is XY[Z[M]] doubles, not WKB (spec Appendix D).
+        let encode = |point: [f64; 4]| {
+            PrimitiveLiteral::Binary(
+                point[..dimensions]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            )
+        };
+        (
+            Datum::new(ty.clone(), encode([xmin, self.y.lo(), zmin, self.m.lo()])),
+            Datum::new(ty, encode([xmax, self.y.hi(), zmax, self.m.hi()])),
+        )
+    }
 }
 
 impl MinMaxColAggregator {
@@ -625,6 +703,7 @@ impl MinMaxColAggregator {
         Self {
             lower_bounds: HashMap::new(),
             upper_bounds: HashMap::new(),
+            geo_bounds: HashMap::new(),
             schema,
         }
     }
@@ -651,8 +730,8 @@ impl MinMaxColAggregator {
             .or_insert(datum);
     }
 
-    /// Update statistics
-    fn update(&mut self, field_id: i32, value: &Statistics) -> Result<()> {
+    /// Update bounds from a column chunk.
+    fn update(&mut self, field_id: i32, column: &ColumnChunkMetaData) -> Result<()> {
         let Some(ty) = self
             .schema
             .field_by_id(field_id)
@@ -662,19 +741,46 @@ impl MinMaxColAggregator {
             // Ignore the field if it is not in schema.
             return Ok(());
         };
-        let Type::Primitive(ty) = ty.clone() else {
+        let Type::Primitive(ty) = ty else {
             return Err(Error::new(
                 ErrorKind::Unexpected,
                 format!("Composed type {ty} is not supported for min max aggregation."),
             ));
         };
 
-        // SQE PATCH (sqe#863, from apache/iceberg-rust #3342): a geospatial
-        // bound is a bounding-box corner, not the smallest WKB value, so the
-        // ordered min/max never applies. `GeoBoundsAggregator` writes them.
-        if matches!(ty, PrimitiveType::Geometry(_) | PrimitiveType::Geography(_)) {
-            return Ok(());
+        match ty {
+            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
+                // Null-only row groups do not contribute coordinates.
+                if column.num_values() == 0
+                    || column
+                        .statistics()
+                        .and_then(Statistics::null_count_opt)
+                        .is_some_and(|nulls| nulls == column.num_values() as u64)
+                {
+                    return Ok(());
+                }
+                // Parquet bounds already account for the logical type's edge interpolation.
+                let bbox = column
+                    .geo_statistics()
+                    .and_then(|stats| stats.bounding_box());
+                self.geo_bounds
+                    .entry(field_id)
+                    .and_modify(|(_, state)| {
+                        if let (Some(bounds), Some(bbox)) = (state.as_mut(), bbox) {
+                            bounds.merge(bbox);
+                        } else {
+                            *state = None;
+                        }
+                    })
+                    .or_insert_with(|| (ty.clone(), bbox.map(GeospatialBounds::from)));
+                return Ok(());
+            }
+            _ => {}
         }
+        let Some(value) = column.statistics() else {
+            return Ok(());
+        };
+        let ty = ty.clone();
 
         if value.min_is_exact() {
             let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
@@ -707,109 +813,15 @@ impl MinMaxColAggregator {
     }
 
     /// Returns lower and upper bounds
-    fn produce(self) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
+    fn produce(mut self) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
+        for (field_id, (ty, bounds)) in self.geo_bounds {
+            if let Some(bounds) = bounds {
+                let (lower, upper) = bounds.into_datums(ty);
+                self.lower_bounds.insert(field_id, lower);
+                self.upper_bounds.insert(field_id, upper);
+            }
+        }
         (self.lower_bounds, self.upper_bounds)
-    }
-}
-
-/// SQE PATCH (sqe#863): bounds of a geometry column, the union of the
-/// bounding boxes parquet records per column chunk. The spec stores the
-/// lower bound as the point (xmin, ymin[, zmin][, mmin]) and the upper bound
-/// as (xmax, ymax[, zmax][, mmax]), each coordinate a little-endian double;
-/// when m is present without z, z is NaN.
-///
-/// Bounds are optional, and a bound that is too tight makes readers skip
-/// files that match, so any doubt drops them: a chunk holding values but no
-/// bounding box, or a non-finite x/y, leaves the column without bounds. A
-/// z or m range is kept only when every chunk has one. Geography gets no
-/// bounds: parquet does not compute its bounding box, and one that crosses
-/// the antimeridian would need xmin > xmax.
-#[derive(Default)]
-struct GeoBoundsAggregator {
-    /// `None` once the column cannot have bounds.
-    boxes: HashMap<i32, Option<GeoBox>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct GeoBox {
-    x: (f64, f64),
-    y: (f64, f64),
-    z: Option<(f64, f64)>,
-    m: Option<(f64, f64)>,
-}
-
-impl GeoBox {
-    fn from_parquet(bbox: &parquet::geospatial::bounding_box::BoundingBox) -> Option<Self> {
-        let range = |lo: f64, hi: f64| (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi));
-        let optional = |lo: Option<f64>, hi: Option<f64>| match (lo, hi) {
-            (Some(lo), Some(hi)) => range(lo, hi),
-            _ => None,
-        };
-        Some(Self {
-            x: range(bbox.get_xmin(), bbox.get_xmax())?,
-            y: range(bbox.get_ymin(), bbox.get_ymax())?,
-            z: optional(bbox.get_zmin(), bbox.get_zmax()),
-            m: optional(bbox.get_mmin(), bbox.get_mmax()),
-        })
-    }
-
-    fn union(self, other: Self) -> Self {
-        let both = |a: (f64, f64), b: (f64, f64)| (a.0.min(b.0), a.1.max(b.1));
-        Self {
-            x: both(self.x, other.x),
-            y: both(self.y, other.y),
-            z: self.z.zip(other.z).map(|(a, b)| both(a, b)),
-            m: self.m.zip(other.m).map(|(a, b)| both(a, b)),
-        }
-    }
-
-    /// The spec's point serialization of one corner.
-    fn corner(&self, pick: impl Fn((f64, f64)) -> f64) -> Vec<u8> {
-        let mut coords = vec![pick(self.x), pick(self.y)];
-        match (self.z, self.m) {
-            (Some(z), Some(m)) => coords.extend([pick(z), pick(m)]),
-            (Some(z), None) => coords.push(pick(z)),
-            (None, Some(m)) => coords.extend([f64::NAN, pick(m)]),
-            (None, None) => {}
-        }
-        coords.iter().flat_map(|c| c.to_le_bytes()).collect()
-    }
-}
-
-impl GeoBoundsAggregator {
-    fn update(
-        &mut self,
-        field_id: i32,
-        chunk: &parquet::file::metadata::ColumnChunkMetaData,
-    ) {
-        let null_count = chunk.statistics().and_then(|s| s.null_count_opt());
-        if null_count == Some(chunk.num_values() as u64) {
-            // Only nulls: nothing to bound.
-            return;
-        }
-        let chunk_box = chunk
-            .geo_statistics()
-            .and_then(|s| s.bounding_box())
-            .and_then(GeoBox::from_parquet);
-        let entry = self.boxes.entry(field_id).or_insert(chunk_box);
-        *entry = entry.zip(chunk_box).map(|(a, b)| a.union(b));
-    }
-
-    fn produce(self, schema: &Schema) -> (HashMap<i32, Datum>, HashMap<i32, Datum>) {
-        let mut lower = HashMap::new();
-        let mut upper = HashMap::new();
-        for (field_id, geo_box) in self.boxes {
-            let (Some(geo_box), Some(field)) = (geo_box, schema.field_by_id(field_id)) else {
-                continue;
-            };
-            let Type::Primitive(ty @ PrimitiveType::Geometry(_)) = field.field_type.as_ref() else {
-                continue;
-            };
-            let bound = |bytes| Datum::new(ty.clone(), PrimitiveLiteral::Binary(bytes));
-            lower.insert(field_id, bound(geo_box.corner(|r| r.0)));
-            upper.insert(field_id, bound(geo_box.corner(|r| r.1)));
-        }
-        (lower, upper)
     }
 }
 
@@ -872,12 +884,6 @@ impl ParquetWriter {
             let mut per_col_val_num: HashMap<i32, u64> = HashMap::new();
             let mut per_col_null_val_num: HashMap<i32, u64> = HashMap::new();
             let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
-            let mut geo_agg = GeoBoundsAggregator::default();
-            let is_geometry = |field_id| {
-                schema.field_by_id(field_id).is_some_and(|f| {
-                    matches!(*f.field_type, Type::Primitive(PrimitiveType::Geometry(_)))
-                })
-            };
 
             for row_group in metadata.row_groups() {
                 for column_chunk_metadata in row_group.columns() {
@@ -936,23 +942,17 @@ impl ParquetWriter {
                     *per_col_val_num.entry(field_id).or_insert(0) +=
                         column_chunk_metadata.num_values() as u64;
 
-                    if let Some(statistics) = column_chunk_metadata.statistics() {
-                        if let Some(null_count) = statistics.null_count_opt() {
-                            *per_col_null_val_num.entry(field_id).or_insert(0) += null_count;
-                        }
+                    min_max_agg.update(field_id, column_chunk_metadata)?;
 
-                        min_max_agg.update(field_id, statistics)?;
-                    }
-
-                    if is_geometry(field_id) {
-                        geo_agg.update(field_id, column_chunk_metadata);
+                    if let Some(null_count) = column_chunk_metadata
+                        .statistics()
+                        .and_then(Statistics::null_count_opt)
+                    {
+                        *per_col_null_val_num.entry(field_id).or_insert(0) += null_count;
                     }
                 }
             }
-            let (mut lower_bounds, mut upper_bounds) = min_max_agg.produce();
-            let (geo_lower, geo_upper) = geo_agg.produce(&schema);
-            lower_bounds.extend(geo_lower);
-            upper_bounds.extend(geo_upper);
+            let (lower_bounds, upper_bounds) = min_max_agg.produce();
             (
                 per_col_size,
                 per_col_val_num,
@@ -1284,9 +1284,12 @@ mod tests {
     use futures::TryStreamExt;
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+    use parquet::basic::{
+        BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType, ZstdLevel,
+    };
     use parquet::file::statistics::ValueStatistics;
     use parquet::schema::types::ColumnPath;
+    use parquet_geospatial::testing::wkb_point_xy;
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -1296,6 +1299,7 @@ mod tests {
     use crate::io::FileIO;
     use crate::scan::{FileScanTask, FileScanTaskStream};
     use crate::spec::decimal_utils::{decimal_mantissa, decimal_new, decimal_scale};
+    use crate::spec::geospatial::EdgeInterpolationAlgorithm as IcebergEdgeInterpolationAlgorithm;
     use crate::spec::{PrimitiveLiteral, Struct, *};
     use crate::test_utils::make_encryption_manager;
     use crate::writer::file_writer::location_generator::{
@@ -2360,7 +2364,7 @@ mod tests {
             None,
             Some("d"),
         ])) as ArrayRef;
-        let col6 = Arc::new(arrow_array::LargeBinaryArray::from_opt_vec(vec![
+        let col6 = Arc::new(arrow_array::BinaryArray::from_opt_vec(vec![
             Some(b"one"),
             None,
             Some(b""),
@@ -3553,71 +3557,60 @@ mod tests {
             (
                 parquet::basic::Type::FIXED_LEN_BYTE_ARRAY,
                 16,
-                Some(&parquet::basic::LogicalType::Uuid)
+                Some(&LogicalType::Uuid)
             )
         );
     }
 
-    // SQE PATCH (sqe#863): geometry columns get bounding-box bounds, unioned
-    // over row groups; geography and all-null columns get none.
-    #[tokio::test]
-    async fn test_parquet_writer_geospatial_bounds() -> Result<()> {
-        use parquet_geospatial::testing::{wkb_point_xy, wkb_point_xyzm};
+    struct GeospatialTestFile {
+        temp_dir: TempDir,
+        file_io: FileIO,
+        schema: SchemaRef,
+        batch: RecordBatch,
+        data_file: DataFile,
+    }
 
+    async fn write_geospatial_test_file() -> Result<GeospatialTestFile> {
         let temp_dir = TempDir::new().unwrap();
         let file_io = FileIO::new_with_fs();
-        let location_gen = DefaultLocationGenerator::with_data_location(
-            temp_dir.path().to_str().unwrap().to_string(),
-        );
-        let file_name_gen =
-            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
-        let geometry = || Type::Primitive(PrimitiveType::Geometry(GeometryType::default()));
+        let geom_type = PrimitiveType::Geometry(GeometryType::new(Some("srid:0".to_string()))?);
         let schema = Arc::new(
             Schema::builder()
                 .with_fields(vec![
-                    NestedField::required(1, "g", geometry()).into(),
-                    NestedField::optional(2, "g_zm", geometry()).into(),
+                    NestedField::required(1, "geom", Type::Primitive(geom_type)).into(),
                     NestedField::optional(
-                        3,
-                        "h",
-                        Type::Primitive(PrimitiveType::Geography(GeographyType::default())),
+                        2,
+                        "geog",
+                        Type::Primitive(PrimitiveType::Geography(GeographyType::new(
+                            None,
+                            IcebergEdgeInterpolationAlgorithm::Karney,
+                        )?)),
                     )
                     .into(),
-                    NestedField::optional(4, "g_null", geometry()).into(),
                 ])
-                .build()
-                .unwrap(),
+                .build()?,
         );
-        let arrow_schema: ArrowSchemaRef = Arc::new(schema_to_arrow_schema(&schema).unwrap());
-        let column = |values: Vec<Option<Vec<u8>>>| {
-            Arc::new(arrow_array::LargeBinaryArray::from_iter(values)) as ArrayRef
-        };
-        let g = [(1.0, 2.0), (5.0, -3.0), (-4.0, 10.0), (0.0, 0.0)];
-        let batch = RecordBatch::try_new(arrow_schema, vec![
-            column(g.iter().map(|&(x, y)| Some(wkb_point_xy(x, y))).collect()),
-            column(vec![
-                Some(wkb_point_xyzm(1.0, 1.0, 7.0, 100.0)),
+        let geometry = [
+            parquet_geospatial::testing::wkb_point_xyzm(1.0, 20.0, f64::NAN, 40.0),
+            parquet_geospatial::testing::wkb_point_xyzm(-3.0, 4.0, f64::NAN, 70.0),
+        ];
+        let geography = wkb_point_xy(3.0, 4.0);
+        let batch = RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema)?), vec![
+            Arc::new(arrow_array::LargeBinaryArray::from_iter_values(&geometry)),
+            Arc::new(arrow_array::LargeBinaryArray::from(vec![
+                Some(geography.as_slice()),
                 None,
-                Some(wkb_point_xyzm(2.0, 3.0, -7.0, 50.0)),
-                None,
-            ]),
-            column(g.iter().map(|&(x, y)| Some(wkb_point_xy(x, y))).collect()),
-            column(vec![None; 4]),
-        ])
-        .unwrap();
-
-        // Two rows per row group, so the bounds are a union of two boxes.
+            ])),
+        ])?;
+        let output = file_io.new_output(temp_dir.path().join("geo.parquet").to_str().unwrap())?;
         let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(2))
+            .set_max_row_group_row_count(Some(1))
             .build();
-        let output_file = file_io.new_output(
-            location_gen.generate_location(None, &file_name_gen.generate_file_name()),
-        )?;
-        let mut pw = ParquetWriterBuilder::new(props, schema.clone())
-            .build(output_file)
+        let mut writer = ParquetWriterBuilder::new(props, schema.clone())
+            .build(output)
             .await?;
-        pw.write(&batch).await?;
-        let data_file = pw
+        writer.write(&batch).await?;
+        let data_file = writer
             .close()
             .await?
             .into_iter()
@@ -3629,64 +3622,313 @@ mod tests {
             .build()
             .unwrap();
 
-        let point = |coords: &[f64]| -> Vec<u8> {
-            coords.iter().flat_map(|c| c.to_le_bytes()).collect()
-        };
-        let bound = |bounds: &HashMap<i32, Datum>, id: i32| match bounds.get(&id).map(|d| d.literal()) {
-            Some(PrimitiveLiteral::Binary(bytes)) => Some(bytes.clone()),
-            other => {
-                assert!(other.is_none(), "field {id}: {other:?}");
-                None
-            }
-        };
-        assert_eq!(bound(data_file.lower_bounds(), 1), Some(point(&[-4.0, -3.0])));
-        assert_eq!(bound(data_file.upper_bounds(), 1), Some(point(&[5.0, 10.0])));
-        assert_eq!(bound(data_file.lower_bounds(), 2), Some(point(&[1.0, 1.0, -7.0, 50.0])));
-        assert_eq!(bound(data_file.upper_bounds(), 2), Some(point(&[2.0, 3.0, 7.0, 100.0])));
-        for id in [3, 4] {
-            assert_eq!(bound(data_file.lower_bounds(), id), None, "field {id}");
-            assert_eq!(bound(data_file.upper_bounds(), id), None, "field {id}");
+        Ok(GeospatialTestFile {
+            temp_dir,
+            file_io,
+            schema,
+            batch,
+            data_file,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_geospatial_parquet_roundtrip() -> Result<()> {
+        let file = write_geospatial_test_file().await?;
+        let input = file.file_io.new_input(file.data_file.file_path())?;
+        let mut parquet_reader =
+            ArrowFileReader::new(input.metadata().await?, input.reader().await?);
+        let metadata = parquet_reader.get_metadata(None).await?;
+        let schema_descr = metadata.file_metadata().schema_descr();
+        assert_eq!(metadata.num_row_groups(), 2);
+        let logical_types: Vec<_> = schema_descr
+            .columns()
+            .iter()
+            .map(|column| column.logical_type_ref())
+            .collect();
+        let expected = [
+            LogicalType::geometry(Some("srid:0".to_string())),
+            LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::KARNEY)),
+        ];
+        assert_eq!(logical_types, expected.iter().map(Some).collect::<Vec<_>>());
+
+        let arrow_schema = parquet::arrow::parquet_to_arrow_schema(
+            schema_descr,
+            metadata.file_metadata().key_value_metadata(),
+        )?;
+        let unset_metadata: serde_json::Value =
+            serde_json::from_str(arrow_schema.field(0).extension_type_metadata().unwrap())?;
+        assert!(unset_metadata.get("crs").is_none());
+
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(file.data_file.file_size_in_bytes())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file.data_file.file_path.clone())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(file.schema)
+            .with_project_field_ids(vec![1, 2])
+            .with_case_sensitive(false)
+            .build()?;
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let reader = ArrowReaderBuilder::new(file.file_io, Runtime::current()).build();
+        let batches: Vec<RecordBatch> = reader.read(tasks)?.stream().try_collect().await?;
+        let read_back = concat_batches(batches[0].schema_ref(), &batches)?;
+        assert_eq!(read_back.columns(), file.batch.columns());
+        Ok(())
+    }
+
+    fn coordinate_bytes(coordinates: &[f64]) -> Vec<u8> {
+        coordinates
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_geometry_bounds_manifest_roundtrip() -> Result<()> {
+        let file = write_geospatial_test_file().await?;
+        let path = file.temp_dir.path().join("manifest.avro");
+        let output = file.file_io.new_output(path.to_str().unwrap())?;
+        let mut writer = ManifestWriterBuilder::new(
+            output,
+            Some(1),
+            file.schema.clone(),
+            PartitionSpec::builder(file.schema).build()?,
+        )
+        .build_v3_data();
+        writer.add_file(file.data_file, 1)?;
+        writer.write_manifest_file().await?;
+        let manifest = Manifest::parse_avro(&std::fs::read(path).unwrap())?;
+        let data_file = manifest.entries()[0].data_file();
+        let ty = PrimitiveType::Geometry(GeometryType::new(Some("srid:0".to_string()))?);
+        let expected_lower = HashMap::from([(
+            1,
+            Datum::new(
+                ty.clone(),
+                PrimitiveLiteral::Binary(coordinate_bytes(&[-3.0, 4.0, f64::NAN, 40.0])),
+            ),
+        )]);
+        let expected_upper = HashMap::from([(
+            1,
+            Datum::new(
+                ty,
+                PrimitiveLiteral::Binary(coordinate_bytes(&[1.0, 20.0, f64::NAN, 70.0])),
+            ),
+        )]);
+        assert_eq!(
+            (data_file.lower_bounds(), data_file.upper_bounds()),
+            (&expected_lower, &expected_upper),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_geometry_bounds_do_not_drive_scalar_metrics() -> Result<()> {
+        use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
+        use crate::expr::visitors::strict_metrics_evaluator::StrictMetricsEvaluator;
+        use crate::expr::{Bind, Reference};
+
+        let file = write_geospatial_test_file().await?;
+        let values = file
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::LargeBinaryArray>()
+            .unwrap();
+        let literal = Datum::try_from_bytes(
+            values.value(0),
+            file.schema
+                .field_by_id(1)
+                .unwrap()
+                .field_type
+                .as_primitive_type()
+                .unwrap()
+                .clone(),
+        )?;
+        let inequality = Reference::new("geom")
+            .less_than(literal.clone())
+            .bind(file.schema.clone(), true)?;
+        let exclusion = Reference::new("geom")
+            .not_equal_to(literal)
+            .bind(file.schema, true)?;
+        assert_eq!(
+            (
+                InclusiveMetricsEvaluator::eval(&inequality, &file.data_file, true)?,
+                StrictMetricsEvaluator::eval(&exclusion, &file.data_file)?,
+            ),
+            (true, false),
+        );
+        Ok(())
+    }
+
+    fn geometry_bound_bytes(bbox: BoundingBox) -> (Vec<u8>, Vec<u8>) {
+        let ty = PrimitiveType::Geometry(GeometryType::default());
+        let (lower, upper) = GeospatialBounds::from(&bbox).into_datums(ty);
+        (
+            lower.to_bytes().unwrap().into_vec(),
+            upper.to_bytes().unwrap().into_vec(),
+        )
+    }
+
+    #[test]
+    fn test_geometry_xy_bounds() {
+        assert_eq!(
+            geometry_bound_bytes(BoundingBox::new(-3.0, 1.0, 4.0, 20.0)),
+            (
+                coordinate_bytes(&[-3.0, 4.0]),
+                coordinate_bytes(&[1.0, 20.0])
+            ),
+        );
+    }
+
+    #[test]
+    fn test_geometry_xyz_bounds() {
+        assert_eq!(
+            geometry_bound_bytes(BoundingBox::new(-3.0, 1.0, 4.0, 20.0).with_zrange(2.0, 9.0)),
+            (
+                coordinate_bytes(&[-3.0, 4.0, 2.0]),
+                coordinate_bytes(&[1.0, 20.0, 9.0])
+            ),
+        );
+    }
+
+    #[test]
+    fn test_wrapping_geometry_bounds_cover_all_x() {
+        assert_eq!(
+            geometry_bound_bytes(BoundingBox::new(170.0, -170.0, -10.0, 10.0)),
+            (
+                coordinate_bytes(&[f64::NEG_INFINITY, -10.0]),
+                coordinate_bytes(&[f64::INFINITY, 10.0]),
+            ),
+        );
+    }
+
+    fn geospatial_stats_fixture(ty: PrimitiveType) -> (SchemaRef, ColumnChunkMetaData) {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "geo", Type::Primitive(ty)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
+        let column = ColumnChunkMetaData::builder(parquet_schema.column(0))
+            .set_num_values(1)
+            .build()
+            .unwrap();
+        (schema, column)
+    }
+
+    fn with_geo_box(column: &ColumnChunkMetaData, bbox: BoundingBox) -> ColumnChunkMetaData {
+        use parquet::geospatial::statistics::GeospatialStatistics;
+        column
+            .clone()
+            .into_builder()
+            .set_geo_statistics(Box::new(GeospatialStatistics::new(Some(bbox), None)))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_geometry_bounds_merge_across_null_row_group() -> Result<()> {
+        let (schema, column) =
+            geospatial_stats_fixture(PrimitiveType::Geometry(GeometryType::default()));
+        let first = with_geo_box(
+            &column,
+            BoundingBox::new(-3.0, 1.0, 4.0, 20.0).with_zrange(4.0, 9.0),
+        );
+        let second = with_geo_box(
+            &column,
+            BoundingBox::new(0.0, 5.0, -20.0, 5.0).with_mrange(1.0, 3.0),
+        );
+        let nulls = column
+            .into_builder()
+            .set_statistics(Statistics::ByteArray(ValueStatistics::new(
+                None,
+                None,
+                None,
+                Some(1),
+                false,
+            )))
+            .build()?;
+        let mut bounds = MinMaxColAggregator::new(schema);
+        for column in [&first, &nulls, &second] {
+            bounds.update(1, column)?;
         }
-        assert_eq!(data_file.null_value_counts()[&4], 4);
+        let (lower, upper) = bounds.produce();
+        assert_eq!(
+            (
+                lower[&1].to_bytes()?.into_vec(),
+                upper[&1].to_bytes()?.into_vec()
+            ),
+            (
+                coordinate_bytes(&[-3.0, -20.0, 4.0, 1.0]),
+                coordinate_bytes(&[5.0, 20.0, 9.0, 3.0])
+            ),
+        );
         Ok(())
     }
 
     #[test]
-    fn test_geo_box_corners() {
-        let point = |coords: &[f64]| -> Vec<u8> {
-            coords.iter().flat_map(|c| c.to_le_bytes()).collect()
-        };
-        let xy = GeoBox {
-            x: (0.0, 1.0),
-            y: (2.0, 3.0),
-            z: None,
-            m: None,
-        };
-        let with_z = GeoBox {
-            z: Some((4.0, 5.0)),
-            ..xy
-        };
-        let with_m = GeoBox {
-            m: Some((6.0, 7.0)),
-            ..xy
-        };
-        assert_eq!(xy.corner(|r| r.0), point(&[0.0, 2.0]));
-        assert_eq!(with_z.corner(|r| r.1), point(&[1.0, 3.0, 5.0]));
-        // m without z: z is NaN.
-        let lower = with_m.corner(|r| r.0);
-        assert_eq!(lower.len(), 32);
-        assert!(f64::from_le_bytes(lower[16..24].try_into().unwrap()).is_nan());
-        assert_eq!(f64::from_le_bytes(lower[24..32].try_into().unwrap()), 6.0);
-        // A z range survives only when both sides have one.
-        let wider = GeoBox {
-            x: (-1.0, 0.5),
-            ..with_z
-        };
-        assert_eq!(xy.union(wider), GeoBox {
-            x: (-1.0, 1.0),
-            ..xy
-        });
-        assert_eq!(with_z.union(wider).z, Some((4.0, 5.0)));
+    fn test_geometry_bounds_require_all_non_null_row_groups() -> Result<()> {
+        let (schema, unknown) =
+            geospatial_stats_fixture(PrimitiveType::Geometry(GeometryType::default()));
+        let known = with_geo_box(&unknown, BoundingBox::new(1.0, 2.0, 3.0, 4.0));
+        let mut bounds = MinMaxColAggregator::new(schema);
+        for column in [&known, &unknown, &known] {
+            bounds.update(1, column)?;
+        }
+        assert_eq!(bounds.produce(), (HashMap::new(), HashMap::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_geography_bounds_merge_from_parquet_statistics() -> Result<()> {
+        let (schema, column) =
+            geospatial_stats_fixture(PrimitiveType::Geography(GeographyType::default()));
+        let first = with_geo_box(&column, BoundingBox::new(170.0, -170.0, -20.0, 20.0));
+        let second = with_geo_box(&column, BoundingBox::new(175.0, 178.0, -10.0, 30.0));
+        let mut bounds = MinMaxColAggregator::new(schema);
+        bounds.update(1, &first)?;
+        bounds.update(1, &second)?;
+        let (lower, upper) = bounds.produce();
+        assert_eq!(
+            (
+                lower[&1].to_bytes()?.into_vec(),
+                upper[&1].to_bytes()?.into_vec()
+            ),
+            (
+                coordinate_bytes(&[170.0, -20.0]),
+                coordinate_bytes(&[-170.0, 30.0])
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_geography_bounds_full_longitude_range() -> Result<()> {
+        let (schema, column) =
+            geospatial_stats_fixture(PrimitiveType::Geography(GeographyType::default()));
+        let first = with_geo_box(&column, BoundingBox::new(170.0, -170.0, -20.0, 20.0));
+        let second = with_geo_box(&column, BoundingBox::new(-175.0, 175.0, -10.0, 30.0));
+        let mut bounds = MinMaxColAggregator::new(schema);
+        bounds.update(1, &first)?;
+        bounds.update(1, &second)?;
+        let (lower, upper) = bounds.produce();
+        assert_eq!(
+            (
+                lower[&1].to_bytes()?.into_vec(),
+                upper[&1].to_bytes()?.into_vec()
+            ),
+            (
+                coordinate_bytes(&[-180.0, -20.0]),
+                coordinate_bytes(&[180.0, 30.0])
+            ),
+        );
+        Ok(())
     }
 
     #[test]
@@ -3702,9 +3944,18 @@ mod tests {
                 .build()
                 .expect("Failed to create schema"),
         );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
         let mut min_max_agg = MinMaxColAggregator::new(schema);
-        let create_statistics =
-            |min, max| Statistics::Int32(ValueStatistics::new(min, max, None, None, false));
+        let create_statistics = |min, max| {
+            ColumnChunkMetaData::builder(parquet_schema.column(0))
+                .set_statistics(Statistics::Int32(ValueStatistics::new(
+                    min, max, None, None, false,
+                )))
+                .build()
+                .unwrap()
+        };
         min_max_agg
             .update(0, &create_statistics(None, Some(42)))
             .unwrap();
@@ -3736,11 +3987,26 @@ mod tests {
                 .build()
                 .expect("Failed to create schema"),
         );
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
         let mut min_max_agg = MinMaxColAggregator::new(schema);
-        let float_stats =
-            |min, max| Statistics::Float(ValueStatistics::new(min, max, None, None, false));
-        let double_stats =
-            |min, max| Statistics::Double(ValueStatistics::new(min, max, None, None, false));
+        let float_stats = |min, max| {
+            ColumnChunkMetaData::builder(parquet_schema.column(0))
+                .set_statistics(Statistics::Float(ValueStatistics::new(
+                    min, max, None, None, false,
+                )))
+                .build()
+                .unwrap()
+        };
+        let double_stats = |min, max| {
+            ColumnChunkMetaData::builder(parquet_schema.column(1))
+                .set_statistics(Statistics::Double(ValueStatistics::new(
+                    min, max, None, None, false,
+                )))
+                .build()
+                .unwrap()
+        };
 
         min_max_agg
             .update(0, &float_stats(Some(-f32::NAN), Some(f32::NAN)))

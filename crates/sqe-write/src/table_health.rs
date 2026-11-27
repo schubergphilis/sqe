@@ -290,6 +290,7 @@ mod tests {
                     .with_file_format(DataFileFormat::Parquet)
                     .with_partition_spec_id(0)
                     .build()
+                    .unwrap()
             })
             .collect();
         FileScanTask::builder()
@@ -415,8 +416,11 @@ mod tests {
                 .with_file_format(DataFileFormat::Puffin)
                 .with_partition_spec_id(0)
                 .with_referenced_data_file(Some(data.to_string()))
+                .with_content_offset(Some(4))
+                .with_content_size_in_bytes(Some(40))
                 .with_record_count(Some(deleted))
-                .build();
+                .build()
+                .unwrap();
             FileScanTask::builder()
                 .with_file_size_in_bytes(1)
                 .with_start(0)

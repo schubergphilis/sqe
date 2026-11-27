@@ -59,7 +59,7 @@ mod glue {
         // doesn't write Parquet, so the Fs storage factory is enough
         // to satisfy `with_storage_factory`. Same pattern as HMS.
         let storage_factory: Arc<dyn iceberg::io::StorageFactory> =
-            Arc::new(OpenDalStorageFactory::fs());
+            Arc::new(OpenDalStorageFactory::Fs);
 
         // Build the upstream GlueCatalog directly through the loader
         // builder pattern — same path the iceberg-catalog-loader uses
@@ -106,7 +106,7 @@ mod glue {
     #[tokio::test]
     async fn glue_builder_rejects_empty_warehouse() {
         let storage_factory: Arc<dyn iceberg::io::StorageFactory> =
-            Arc::new(OpenDalStorageFactory::fs());
+            Arc::new(OpenDalStorageFactory::Fs);
         // Empty warehouse must fail fast at builder.load() rather than
         // surfacing a confusing AWS error later.
         let res = GlueCatalogBuilder::default()
@@ -170,7 +170,7 @@ mod hms {
         // credentials. (Same pattern the existing iceberg-catalog-sql
         // test below uses on line ~209.)
         let storage_factory: Arc<dyn iceberg::io::StorageFactory> =
-            Arc::new(OpenDalStorageFactory::fs());
+            Arc::new(OpenDalStorageFactory::Fs);
 
         // Build the upstream HmsCatalog directly through the builder
         // pattern — same path iceberg-catalog-loader uses when SQE's
@@ -265,7 +265,7 @@ mod sql {
         props.insert(SQL_CATALOG_PROP_WAREHOUSE.to_string(), warehouse);
 
         let storage_factory: Arc<dyn iceberg::io::StorageFactory> =
-            Arc::new(OpenDalStorageFactory::fs());
+            Arc::new(OpenDalStorageFactory::Fs);
 
         let res = SqlCatalogBuilder::default()
             .with_storage_factory(storage_factory)
@@ -327,7 +327,7 @@ mod sql_postgres {
         props.insert(SQL_CATALOG_PROP_WAREHOUSE.to_string(), warehouse);
 
         let catalog = SqlCatalogBuilder::default()
-            .with_storage_factory(Arc::new(OpenDalStorageFactory::fs()))
+            .with_storage_factory(Arc::new(OpenDalStorageFactory::Fs))
             .load("postgres-jdbc-test", props)
             .await
             .expect("SqlCatalog should build against live Postgres");
@@ -520,7 +520,7 @@ warehouse = "{warehouse}"
         props.insert(SQL_CATALOG_PROP_WAREHOUSE.to_string(), warehouse.clone());
 
         let catalog = SqlCatalogBuilder::default()
-            .with_storage_factory(Arc::new(OpenDalStorageFactory::fs()))
+            .with_storage_factory(Arc::new(OpenDalStorageFactory::Fs))
             .load("postgres-jdbc-v3-test", props)
             .await
             .expect("SqlCatalog should build against live Postgres");

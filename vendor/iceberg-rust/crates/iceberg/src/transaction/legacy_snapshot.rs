@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// SQE PATCH(legacy-producer): the RisingWave-era snapshot producer, kept as a
+// bridge for row_delta, replace_files (rewrite/overwrite) and rewrite_manifests.
+// Upstream's merging producer has no target branch, data-file sequence number,
+// delete-file cleanup, validate-from-snapshot or manifest clustering yet. Each
+// action moves onto `snapshot::merging` once upstream covers what SQE calls;
+// this module is deleted with the last of them.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -28,8 +35,8 @@ use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType,
     ManifestEntry, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter,
     ManifestWriterBuilder, Operation, PartitionSpec, Snapshot, SnapshotReference,
-    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties,
-    Transform, UNASSIGNED_SEQUENCE_NUMBER, update_snapshot_summaries,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, Transform,
+    UNASSIGNED_SEQUENCE_NUMBER, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::{
@@ -1088,6 +1095,8 @@ impl<'a> SnapshotProducer<'a> {
             None => None,
         };
 
+        let retention =
+            super::snapshot::branch_retention(self.table.metadata(), &self.target_branch)?;
         let commit_ts = chrono::Utc::now().timestamp_millis();
         let new_snapshot = Snapshot::builder()
             .with_manifest_list(manifest_list_path)
@@ -1129,10 +1138,9 @@ impl<'a> SnapshotProducer<'a> {
             },
             TableUpdate::SetSnapshotRef {
                 ref_name: self.target_branch.clone(),
-                reference: SnapshotReference::new(
-                    self.snapshot_id,
-                    SnapshotRetention::branch(None, None, None),
-                ),
+                // SQE PATCH(target-branch): keep the branch's retention and
+                // refuse a tag, as the snapshot producers do.
+                reference: SnapshotReference::new(self.snapshot_id, retention),
             },
         ]]
         .concat();

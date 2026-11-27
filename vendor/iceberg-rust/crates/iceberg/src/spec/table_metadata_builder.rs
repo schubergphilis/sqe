@@ -454,13 +454,15 @@ impl TableMetadataBuilder {
 
     /// Remove snapshots by its ids from the table metadata.
     /// Does nothing if a snapshot id is not present.
-    /// Keeps as changes only the snapshots that were actually removed.
+    /// Records removed snapshot IDs once each, in the order they first appear
+    /// in `snapshot_ids`.
+    /// Refs pointing to a removed snapshot are removed as well, see [`Self::remove_ref`].
     pub fn remove_snapshots(mut self, snapshot_ids: &[i64]) -> Self {
         let mut removed_snapshots = Vec::with_capacity(snapshot_ids.len());
 
-        for snapshot_id in snapshot_ids {
-            if self.metadata.snapshots.remove(snapshot_id).is_some() {
-                removed_snapshots.push(*snapshot_id);
+        for &snapshot_id in snapshot_ids {
+            if self.metadata.snapshots.remove(&snapshot_id).is_some() {
+                removed_snapshots.push(snapshot_id);
             }
         }
 
@@ -471,9 +473,18 @@ impl TableMetadataBuilder {
         }
 
         // Remove refs that are no longer valid
-        self.metadata
+        let mut dangling_refs: Vec<String> = self
+            .metadata
             .refs
-            .retain(|_, v| self.metadata.snapshots.contains_key(&v.snapshot_id));
+            .iter()
+            .filter(|(_, v)| !self.metadata.snapshots.contains_key(&v.snapshot_id))
+            .map(|(name, _)| name.clone())
+            .collect();
+        dangling_refs.sort();
+
+        for ref_name in dangling_refs {
+            self = self.remove_ref(&ref_name);
+        }
 
         self
     }
@@ -747,7 +758,7 @@ impl TableMetadataBuilder {
         for partition_field in unbound_spec.fields() {
             let exists_in_any_schema = self
                 .metadata
-                .name_exists_in_any_schema(&partition_field.name);
+                .name_exists_in_any_schema(partition_field.name());
 
             // Skip if partition field name doesn't conflict with any schema field
             if !exists_in_any_schema {
@@ -755,13 +766,13 @@ impl TableMetadataBuilder {
             }
 
             // If name exists in schemas, validate against current schema rules
-            if let Some(schema_field) = current_schema.field_by_name(&partition_field.name) {
-                let has_matching_source_id = schema_field.id == partition_field.source_id;
+            if let Some(schema_field) = current_schema.field_by_name(partition_field.name()) {
+                let has_matching_source_id = schema_field.id == partition_field.source_id()?;
 
-                if !partition_field.transform.may_share_name_with_source() {
+                if !partition_field.transform().may_share_name_with_source() {
                     return Err(invalid_data!(
                         "Cannot create partition with name '{}' that conflicts with schema field and is not an identity or void transform.",
-                        partition_field.name
+                        partition_field.name()
                     ));
                 }
 
@@ -769,9 +780,9 @@ impl TableMetadataBuilder {
                     return Err(invalid_data!(
                         "Cannot create identity or void partition sourced from different field in schema. \
                              Field name '{}' has id `{}` in schema but partition source id is `{}`",
-                        partition_field.name,
+                        partition_field.name(),
                         schema_field.id,
-                        partition_field.source_id
+                        partition_field.source_id()?
                     ));
                 }
             }
@@ -859,14 +870,15 @@ impl TableMetadataBuilder {
         let fields = unbound_spec
             .fields
             .into_iter()
-            .map(|mut field| {
-                if field.field_id.is_none()
+            .map(|field| {
+                if field.field_id().is_none()
                     && let Some(&existing_field_id) =
-                        equivalent_field_ids.get(&(field.source_id, field.transform))
+                        equivalent_field_ids.get(&(field.source_ids().to_vec(), field.transform()))
                 {
-                    field.field_id = Some(existing_field_id);
+                    field.with_field_id(existing_field_id)
+                } else {
+                    field
                 }
-                field
             })
             .collect();
 
@@ -882,11 +894,11 @@ impl TableMetadataBuilder {
     /// the specs of a `TableMetadata` is an arbitrary `HashMap` iteration order.
     fn highest_equivalent_field_ids<'a>(
         fields: impl Iterator<Item = &'a PartitionField>,
-    ) -> HashMap<(i32, Transform), i32> {
+    ) -> HashMap<(Vec<i32>, Transform), i32> {
         let mut equivalent_field_ids = HashMap::new();
         for field in fields {
             equivalent_field_ids
-                .entry((field.source_id, field.transform))
+                .entry((vec![field.source_id], field.transform))
                 .and_modify(|id: &mut i32| *id = (*id).max(field.field_id))
                 .or_insert(field.field_id);
         }
@@ -1252,15 +1264,19 @@ impl TableMetadataBuilder {
         // Re-build partition spec with new ids
         let mut fresh_spec = PartitionSpecBuilder::new(fresh_schema.clone());
         for field in spec.fields() {
-            let source_field_name = previous_id_to_name.get(&field.source_id).ok_or_else(|| {
+            let source_id = field.source_id()?;
+            let source_field_name = previous_id_to_name.get(&source_id).ok_or_else(|| {
                 invalid_data!(
                     "Cannot find source column with id {} for partition column {} in schema.",
-                    field.source_id,
-                    field.name
+                    source_id,
+                    field.name()
                 )
             })?;
-            fresh_spec =
-                fresh_spec.add_partition_field(source_field_name, &field.name, field.transform)?;
+            fresh_spec = fresh_spec.add_partition_field(
+                source_field_name,
+                field.name(),
+                field.transform(),
+            )?;
         }
         let fresh_spec = fresh_spec.build()?;
 
@@ -1423,6 +1439,7 @@ mod tests {
         Transform, Type, UnboundPartitionField,
     };
     use crate::table::Table;
+    use crate::test_utils::scan::TableTestFixture;
     use crate::test_utils::test_runtime;
 
     const TEST_LOCATION: &str = "s3://bucket/test/location";
@@ -1456,7 +1473,14 @@ mod tests {
     fn partition_spec() -> UnboundPartitionSpec {
         UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(2, "y", Transform::Identity)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("y")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build()
     }
@@ -1690,12 +1714,15 @@ mod tests {
                 // partition_spec() has None set for field-id
                 spec: PartitionSpec::builder(schema())
                     .with_spec_id(0)
-                    .add_unbound_field(UnboundPartitionField {
-                        name: "y".to_string(),
-                        transform: Transform::Identity,
-                        source_id: 2,
-                        field_id: Some(1000)
-                    })
+                    .add_unbound_field(
+                        UnboundPartitionField::builder()
+                            .source_ids(vec![2])
+                            .field_id(1000)
+                            .name("y".to_string())
+                            .transform(Transform::Identity)
+                            .build()
+                            .unwrap()
+                    )
                     .unwrap()
                     .build()
                     .unwrap()
@@ -1763,20 +1790,21 @@ mod tests {
         let added_spec = UnboundPartitionSpec::builder()
             .with_spec_id(10)
             .add_partition_fields(vec![
-                UnboundPartitionField {
-                    // The previous field - has field_id set
-                    name: "y".to_string(),
-                    transform: Transform::Identity,
-                    source_id: 2,
-                    field_id: Some(1000),
-                },
-                UnboundPartitionField {
-                    // A new field without field id - should still be without field id in changes
-                    name: "z".to_string(),
-                    transform: Transform::Identity,
-                    source_id: 3,
-                    field_id: None,
-                },
+                // The previous field - has field_id set
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .field_id(1000)
+                    .name("y".to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+                // A new field without field id - should still be without field id in changes
+                UnboundPartitionField::builder()
+                    .source_ids(vec![3])
+                    .name("z".to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
             ])
             .unwrap()
             .build();
@@ -1791,19 +1819,25 @@ mod tests {
         let expected_change = added_spec.with_spec_id(1);
         let expected_spec = PartitionSpec::builder(schema())
             .with_spec_id(1)
-            .add_unbound_field(UnboundPartitionField {
-                name: "y".to_string(),
-                transform: Transform::Identity,
-                source_id: 2,
-                field_id: Some(1000),
-            })
+            .add_unbound_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .field_id(1000)
+                    .name("y".to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
-            .add_unbound_field(UnboundPartitionField {
-                name: "z".to_string(),
-                transform: Transform::Identity,
-                source_id: 3,
-                field_id: Some(1001),
-            })
+            .add_unbound_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![3])
+                    .field_id(1001)
+                    .name("z".to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build()
             .unwrap();
@@ -1841,7 +1875,14 @@ mod tests {
         let schema = builder.get_current_schema().unwrap().clone();
         let added_spec = UnboundPartitionSpec::builder()
             .with_spec_id(10)
-            .add_partition_field(1, "y_bucket[2]", Transform::Bucket(2))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("y_bucket[2]")
+                    .transform(Transform::Bucket(2))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -1855,12 +1896,15 @@ mod tests {
 
         let expected_spec = PartitionSpec::builder(schema)
             .with_spec_id(1)
-            .add_unbound_field(UnboundPartitionField {
-                name: "y_bucket[2]".to_string(),
-                transform: Transform::Bucket(2),
-                source_id: 1,
-                field_id: Some(1001),
-            })
+            .add_unbound_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .field_id(1001)
+                    .name("y_bucket[2]".to_string())
+                    .transform(Transform::Bucket(2))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build()
             .unwrap();
@@ -2268,7 +2312,10 @@ mod tests {
         let build_result = builder.remove_snapshots(&[]).build().unwrap();
 
         assert!(build_result.metadata.refs.is_empty());
-        assert!(build_result.changes.is_empty());
+        // The dropped ref is reported, so a catalog applying the changes drops it too.
+        assert_eq!(build_result.changes, vec![TableUpdate::RemoveSnapshotRef {
+            ref_name: "dangling".to_string(),
+        }]);
     }
 
     #[test]
@@ -2451,6 +2498,147 @@ mod tests {
         ]);
     }
 
+    /// Builds metadata with one snapshot per id and the given refs, as committed metadata
+    /// without pending changes.
+    fn metadata_with_snapshots_and_refs(
+        snapshot_ids: &[i64],
+        refs: &[(&str, SnapshotReference)],
+    ) -> TableMetadata {
+        let mut builder = builder_without_changes(FormatVersion::V2);
+        let timestamp_ms = builder.metadata.last_updated_ms + 1;
+        for (i, snapshot_id) in snapshot_ids.iter().enumerate() {
+            let snapshot = Snapshot::builder()
+                .with_snapshot_id(*snapshot_id)
+                .with_timestamp_ms(timestamp_ms + i as i64)
+                .with_sequence_number(i as i64 + 1)
+                .with_schema_id(0)
+                .with_manifest_list(format!("/snap-{snapshot_id}.avro"))
+                .with_summary(Summary {
+                    operation: Operation::Append,
+                    additional_properties: HashMap::new(),
+                })
+                .build();
+            builder = builder.add_snapshot(snapshot).unwrap();
+        }
+        for (ref_name, reference) in refs {
+            builder = builder.set_ref(ref_name, reference.clone()).unwrap();
+        }
+        builder.build().unwrap().metadata
+    }
+
+    fn branch_ref(snapshot_id: i64) -> SnapshotReference {
+        SnapshotReference {
+            snapshot_id,
+            retention: SnapshotRetention::Branch {
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+            },
+        }
+    }
+
+    fn tag_ref(snapshot_id: i64) -> SnapshotReference {
+        SnapshotReference {
+            snapshot_id,
+            retention: SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            },
+        }
+    }
+
+    #[test]
+    fn test_remove_snapshots_records_removal_of_refs_to_removed_snapshots() {
+        let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[
+            (MAIN_BRANCH, branch_ref(2)),
+            ("branch-on-1", branch_ref(1)),
+            ("tag-on-1", tag_ref(1)),
+            ("branch-on-2", branch_ref(2)),
+        ]);
+
+        let result = metadata
+            .into_builder(Some(
+                "s3://bucket/test/location/metadata/metadata2.json".to_string(),
+            ))
+            .remove_snapshots(&[1])
+            .build()
+            .unwrap();
+
+        assert_eq!(result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![1]
+            },
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: "branch-on-1".to_string()
+            },
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: "tag-on-1".to_string()
+            },
+        ]);
+        assert_eq!(
+            result.metadata.refs,
+            HashMap::from([
+                (MAIN_BRANCH.to_string(), branch_ref(2)),
+                ("branch-on-2".to_string(), branch_ref(2)),
+            ])
+        );
+        assert_eq!(result.metadata.current_snapshot_id, Some(2));
+    }
+
+    #[test]
+    fn test_remove_snapshots_clears_current_snapshot_when_main_snapshot_removed() {
+        let metadata = metadata_with_snapshots_and_refs(&[1, 2], &[
+            (MAIN_BRANCH, branch_ref(2)),
+            ("branch-on-1", branch_ref(1)),
+        ]);
+
+        let result = metadata
+            .into_builder(Some(
+                "s3://bucket/test/location/metadata/metadata2.json".to_string(),
+            ))
+            .remove_snapshots(&[2])
+            .build()
+            .unwrap();
+
+        assert_eq!(result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![2]
+            },
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string()
+            },
+        ]);
+        assert_eq!(result.metadata.current_snapshot_id, None);
+        assert_eq!(
+            result.metadata.refs,
+            HashMap::from([("branch-on-1".to_string(), branch_ref(1))])
+        );
+        assert!(result.metadata.snapshot_log.is_empty());
+    }
+
+    #[test]
+    fn test_remove_snapshots_keeps_refs_to_retained_snapshots() {
+        let metadata = metadata_with_snapshots_and_refs(&[1, 2, 3], &[
+            (MAIN_BRANCH, branch_ref(3)),
+            ("branch-on-2", branch_ref(2)),
+            ("tag-on-3", tag_ref(3)),
+        ]);
+        let refs_before = metadata.refs.clone();
+
+        let result = metadata
+            .into_builder(Some(
+                "s3://bucket/test/location/metadata/metadata2.json".to_string(),
+            ))
+            .remove_snapshots(&[1])
+            .build()
+            .unwrap();
+
+        assert_eq!(result.changes, vec![TableUpdate::RemoveSnapshots {
+            snapshot_ids: vec![1]
+        }]);
+        assert_eq!(result.metadata.refs, refs_before);
+        assert_eq!(result.metadata.current_snapshot_id, Some(3));
+    }
+
     #[test]
     fn test_cannot_add_duplicate_snapshot_id() {
         let builder = builder_without_changes(FormatVersion::V2);
@@ -2477,6 +2665,40 @@ mod tests {
 
         let builder = builder.add_snapshot(snapshot.clone()).unwrap();
         builder.add_snapshot(snapshot).unwrap_err();
+    }
+
+    #[test]
+    fn test_remove_snapshots_records_existing_ids_once() {
+        let fixture = TableTestFixture::new_with_deep_history();
+        let metadata = fixture.table.metadata().clone();
+        let first_id = metadata.snapshot_log[0].snapshot_id;
+        let third_id = metadata.snapshot_log[2].snapshot_id;
+        let mut expected_metadata = metadata.clone();
+        expected_metadata.snapshots = [
+            3055729675574597004,
+            3057729675574597004,
+            3059729675574597004,
+        ]
+        .into_iter()
+        .map(|id| (id, metadata.snapshot_by_id(id).unwrap().clone()))
+        .collect();
+        expected_metadata.snapshot_log = metadata.snapshot_log[3..].to_vec();
+        let expected = TableMetadataBuildResult {
+            metadata: expected_metadata,
+            changes: vec![TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![third_id, first_id],
+            }],
+            expired_metadata_logs: vec![],
+        };
+        let mut builder = metadata.into_builder(None);
+        builder.last_updated_ms = Some(expected.metadata.last_updated_ms);
+
+        let result = builder
+            .remove_snapshots(&[third_id, 0, first_id, third_id, 0, first_id])
+            .build()
+            .unwrap();
+
+        assert_eq!(result, expected);
     }
 
     #[test]
@@ -2508,18 +2730,20 @@ mod tests {
         let added_spec = UnboundPartitionSpec::builder()
             .with_spec_id(10)
             .add_partition_fields(vec![
-                UnboundPartitionField {
-                    name: "y".to_string(),
-                    transform: Transform::Identity,
-                    source_id: 2,
-                    field_id: Some(1000),
-                },
-                UnboundPartitionField {
-                    name: "z".to_string(),
-                    transform: Transform::Identity,
-                    source_id: 3,
-                    field_id: Some(1002),
-                },
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .field_id(1000)
+                    .name("y".to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+                UnboundPartitionField::builder()
+                    .source_ids(vec![3])
+                    .field_id(1002)
+                    .name("z".to_string())
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
             ])
             .unwrap()
             .build();
@@ -2535,11 +2759,12 @@ mod tests {
         let builder = builder_without_changes(FormatVersion::V1);
         let void_field = |field_id: i32, name: &str| {
             UnboundPartitionField::builder()
-                .source_id(2)
+                .source_ids(vec![2])
                 .field_id(field_id)
-                .name(name.to_string())
+                .name(name)
                 .transform(Transform::Void)
                 .build()
+                .unwrap()
         };
         let added_spec = UnboundPartitionSpec {
             spec_id: None,
@@ -2568,11 +2793,12 @@ mod tests {
             .unwrap();
         let time_field = |field_id: i32, name: &str, transform: Transform| {
             UnboundPartitionField::builder()
-                .source_id(1)
+                .source_ids(vec![1])
                 .field_id(field_id)
-                .name(name.to_string())
+                .name(name)
                 .transform(transform)
                 .build()
+                .unwrap()
         };
         let added_spec = UnboundPartitionSpec {
             spec_id: None,
@@ -2928,7 +3154,14 @@ mod tests {
 
         let partition_spec_with_bucket = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "bucket_data", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("bucket_data")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -2987,7 +3220,14 @@ mod tests {
 
         let partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "partition_col", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("partition_col")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3036,7 +3276,14 @@ mod tests {
 
         let partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "data_bucket", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("data_bucket")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3059,7 +3306,14 @@ mod tests {
 
         let conflicting_partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(1)
-            .add_partition_field(1, "existing_field", Transform::Bucket(8))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("existing_field")
+                    .transform(Transform::Bucket(8))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3089,7 +3343,14 @@ mod tests {
 
         let partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "bucket_data", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("bucket_data")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3186,7 +3447,14 @@ mod tests {
 
         let partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(2, "partition_data", Transform::Identity)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("partition_data")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3233,7 +3501,14 @@ mod tests {
             .unwrap();
         let spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "bucket_data", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("bucket_data")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3375,7 +3650,14 @@ mod tests {
             .build()
             .unwrap();
         let spec = UnboundPartitionSpec::builder()
-            .add_partition_field(1, "bucket_data", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("bucket_data")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3445,7 +3727,14 @@ mod tests {
 
         let partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "bucket_data", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("bucket_data")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3496,7 +3785,14 @@ mod tests {
 
         let partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(0)
-            .add_partition_field(1, "data_bucket", Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("data_bucket")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3520,7 +3816,14 @@ mod tests {
         // Try to add a partition spec with a field name that does NOT conflict with existing schema fields
         let non_conflicting_partition_spec = UnboundPartitionSpec::builder()
             .with_spec_id(1)
-            .add_partition_field(2, "new_partition_field", Transform::Bucket(8))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("new_partition_field")
+                    .transform(Transform::Bucket(8))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3921,7 +4224,14 @@ mod tests {
 
         // Create initial table with spec 0: identity(id) -> field_id = 1000
         let initial_spec = UnboundPartitionSpec::builder()
-            .add_partition_field(1, "id", Transform::Identity)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("id")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -3940,7 +4250,14 @@ mod tests {
 
         // Add spec 1: bucket(data) -> field_id = 1001
         let spec1 = UnboundPartitionSpec::builder()
-            .add_partition_field(2, "data_bucket", Transform::Bucket(10))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("data_bucket")
+                    .transform(Transform::Bucket(10))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
         let builder = metadata.into_builder(Some("s3://bucket/table/metadata/v1.json".to_string()));
@@ -3950,11 +4267,32 @@ mod tests {
         // Add spec 2: identity(id) + bucket(data) + year(timestamp)
         // Should reuse field_id 1000 for identity(id) and 1001 for bucket(data)
         let spec2 = UnboundPartitionSpec::builder()
-            .add_partition_field(1, "id", Transform::Identity) // Should reuse 1000
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("id")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            ) // Should reuse 1000
             .unwrap()
-            .add_partition_field(2, "data_bucket", Transform::Bucket(10)) // Should reuse 1001
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("data_bucket")
+                    .transform(Transform::Bucket(10))
+                    .build()
+                    .unwrap(),
+            ) // Should reuse 1001
             .unwrap()
-            .add_partition_field(3, "year", Transform::Year) // Should get new 1002
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![3])
+                    .name("year")
+                    .transform(Transform::Year)
+                    .build()
+                    .unwrap(),
+            ) // Should get new 1002
             .unwrap()
             .build();
         let builder = metadata.into_builder(Some("s3://bucket/table/metadata/v2.json".to_string()));
@@ -3984,9 +4322,9 @@ mod tests {
             field(1, 1004, Transform::Bucket(16)),
         ];
         let expected = HashMap::from([
-            ((1, Transform::Identity), 1006),
-            ((2, Transform::Identity), 1003),
-            ((1, Transform::Bucket(16)), 1005),
+            ((vec![1], Transform::Identity), 1006),
+            ((vec![2], Transform::Identity), 1003),
+            ((vec![1], Transform::Bucket(16)), 1005),
         ]);
 
         assert_eq!(
@@ -4044,9 +4382,23 @@ mod tests {
         // Two fields, so this is not compatible with any existing spec and is added as a new
         // one rather than resolving to an existing spec id.
         let new_spec = UnboundPartitionSpec::builder()
-            .add_partition_field(1, "x", Transform::Identity)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("x")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
-            .add_partition_field(2, "y", Transform::Identity)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("y")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 

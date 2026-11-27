@@ -686,7 +686,7 @@ async fn publish_branches(
             }
             heads.extend(branch_head(&table, branch).map(|id| (ident.clone(), id)));
             let tx = Transaction::new(&table);
-            let tx = tx
+            let mut tx = tx
                 .publish_branch(branch.clone(), *base_snapshot_id)
                 .apply(tx)
                 .map_err(conflict)?;
