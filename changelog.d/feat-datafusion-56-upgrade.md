@@ -4,6 +4,10 @@
 
     The vendored iceberg-rust takes the upstream Arrow 60 bump, and datafusion-iceberg is moved to DataFusion 56 in place. `datafusion-functions-json` has no DataFusion 56 release yet, so a copy of 0.55.6 with the upstream DataFusion 56 change is vendored until it does. The vendored copies of `datafusion-physical-plan` and `object_store` are gone: their fixes ship upstream. A recursive CTE no longer needs SQE's planner workaround for a MIN or MAX in its recursive term.
 
+- Playground: the browser build moves to DataFusion 56 and object_store 0.14
+
+    object_store 0.14's `http` and `aws` features pull in a TLS stack that does not build for WebAssembly, so the browser build takes the `-base` features with `ring` and leaves TLS to the browser. The `getrandom` 0.2 and 0.3 entries a dependency update had moved to 0.4 are restored, so the lockfile resolves again.
+
 - `element_at` on a map follows the client protocol
 
     Over Flight SQL (ADBC, JDBC, dbt) `element_at(map, key)` returns DataFusion's list of matches: `[]` for an absent key and NULL for a NULL map. Over the Trino HTTP protocol it keeps Trino's semantics and returns the value, or NULL when the key is absent. Array `element_at` is the Trino one on both protocols.
