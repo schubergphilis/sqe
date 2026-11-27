@@ -363,6 +363,50 @@ pub fn alias_anonymous_select_columns(sql: &str) -> String {
         .join("; ")
 }
 
+/// The function a Trino client's `element_at` resolves to.
+pub use sqe_core::TRINO_ELEMENT_AT;
+
+/// Point every `element_at(..)` call at [`TRINO_ELEMENT_AT`] and return
+/// whether anything changed. Trino HTTP only (`WireDialect::Trino`).
+///
+/// On a map, Trino's `element_at` returns the value, NULL for an absent key.
+/// DataFusion's returns a list (`[]` for an absent key, `[v]` otherwise), and
+/// the other protocols keep that. Arrays index from 1 on both. Runs after
+/// the `_colN` aliasing so output column names do not depend on the rename.
+pub fn apply_trino_element_at(statements: &mut [Statement], source: &str) -> bool {
+    if !source.to_ascii_lowercase().contains("element_at") {
+        return false;
+    }
+    if check_expression_depth(statements).is_err() {
+        return false;
+    }
+    struct Rename(usize);
+    impl VisitorMut for Rename {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Function(Function { name, .. }) = expr {
+                if let [part] = name.0.as_mut_slice() {
+                    let is_element_at = part
+                        .as_ident()
+                        .is_some_and(|i| i.value.eq_ignore_ascii_case("element_at"));
+                    if is_element_at {
+                        *part = sqlparser::ast::ObjectNamePart::Identifier(Ident::new(
+                            TRINO_ELEMENT_AT,
+                        ));
+                        self.0 += 1;
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut rename = Rename(0);
+    for stmt in statements.iter_mut() {
+        let _ = VisitMut::visit(stmt, &mut rename);
+    }
+    rename.0 > 0
+}
+
 /// AST-level entry point of [`alias_anonymous_select_columns`]: alias the
 /// anonymous output columns of each top-level query in place and return
 /// whether anything changed.
@@ -858,7 +902,6 @@ fn rewrite_exponent_literal_to_double(expr: &mut Expr) -> bool {
         kind: sqlparser::ast::CastKind::Cast,
         expr: Box::new(Expr::Value(Value::SingleQuotedString(text.clone()).into())),
         data_type: SqlDataType::Double(sqlparser::ast::ExactNumberInfo::None),
-        array: false,
         format: None,
     };
     true
@@ -923,7 +966,6 @@ fn rewrite_timestamp_precision(expr: &mut Expr) -> bool {
                 kind: CastKind::Cast,
                 expr: Box::new(Expr::Value(Value::SingleQuotedString(text.clone()).into())),
                 data_type,
-                array: false,
                 format: None,
             };
             // DataFusion's WITH TIME ZONE takes the engine zone and drops the
@@ -1094,7 +1136,6 @@ fn rewrite_decimal_typed_string(expr: &mut Expr, info: sqlparser::ast::ExactNumb
         kind: sqlparser::ast::CastKind::Cast,
         expr: Box::new(Expr::Value(Value::SingleQuotedString(text.clone()).into())),
         data_type,
-        array: false,
         format: None,
     };
     true
@@ -1407,7 +1448,6 @@ fn rewrite_cast_as_json(expr: &mut Expr) -> bool {
         expr: inner,
         data_type,
         format: _,
-        array: _,
     } = expr
     else {
         return false;
@@ -1801,7 +1841,6 @@ fn rewrite_spark_explode(body: &mut SetExpr) -> bool {
             expr: Box::new(call("array_length", arg)),
             data_type: SqlDataType::BigInt(None),
             format: None,
-            array: false,
         };
         let range = Expr::Function(Function {
             name: ObjectName::from(vec![Ident::new("range")]),
@@ -3130,7 +3169,10 @@ mod tests {
         let out = rewrite_trino_compat(
             "SELECT (SELECT display_name FROM users WHERE id = sa.manager_id) AS m FROM agreements sa",
         );
-        assert!(out.contains("SELECT max(display_name) FROM users WHERE id = sa.manager_id"), "{out}");
+        assert!(
+            out.contains("SELECT max(display_name) FROM users WHERE id = sa.manager_id"),
+            "{out}"
+        );
         // A subquery already aggregated, with DISTINCT, with LIMIT, or not
         // correlated at all is left alone.
         for sql in [

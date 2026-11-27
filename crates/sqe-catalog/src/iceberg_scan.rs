@@ -4460,11 +4460,8 @@ mod projection_evolution_tests {
 
     /// A parquet field carrying its Iceberg field ID, as an Iceberg writer stamps it.
     fn stamped(name: &str, id: i32, nullable: bool) -> Field {
-        Field::new(name, DataType::Utf8, nullable).with_metadata(
-            [(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]
-                .into_iter()
-                .collect(),
-        )
+        Field::new(name, DataType::Utf8, nullable)
+            .with_metadata([(PARQUET_FIELD_ID_META_KEY, id.to_string())])
     }
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -4694,13 +4691,8 @@ mod projection_evolution_tests {
     #[test]
     fn a_binary_column_widens_to_the_declared_large_binary() {
         use arrow::array::{Array, BinaryArray, LargeBinaryArray};
-        let tagged = Field::new("g", DataType::LargeBinary, true).with_metadata(
-            [(
-                "ARROW:extension:name".to_string(),
-                "geoarrow.wkb".to_string(),
-            )]
-            .into(),
-        );
+        let tagged = Field::new("g", DataType::LargeBinary, true)
+            .with_metadata([("ARROW:extension:name", "geoarrow.wkb")]);
         let target = Arc::new(Schema::new(vec![tagged]));
         let decoded = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("g", DataType::Binary, true)])),

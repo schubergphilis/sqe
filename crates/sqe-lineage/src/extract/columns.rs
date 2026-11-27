@@ -500,7 +500,7 @@ fn untraced_kind(plan: &LogicalPlan) -> String {
         Dml(_) => "Dml",
         Ddl(_) => "Ddl",
         Copy(_) => "Copy",
-        DescribeTable(_) => "DescribeTable",
+        Show(_) => "Show",
         other => return format!("{}", other.display()),
     }
     .to_string()

@@ -4,6 +4,11 @@ apache/datafusion-iceberg @ `b12e9871` (2026-09-24), vendored unmodified apart f
 the `iceberg` / `iceberg-catalog-rest` paths in `Cargo.toml`, which point at
 `../iceberg-rust`, and seven SQE patches. Only `crates/datafusion` is vendored.
 
+Bumped in place to DataFusion 56 and Parquet 60: upstream had no DataFusion 56
+commit yet. The only source change is the `TableProvider::scan` projection type
+(`Option<&Vec<usize>>` became `Option<&[usize]>`). Re-vendor from upstream once it
+moves to DataFusion 56.
+
 SQE patch: `IcebergSchemaProvider::try_new` (`src/schema.rs`) skips a table that
 fails to load, with a `tracing` warning, where upstream fails the whole catalog. A
 Unity Catalog namespace lists its Delta tables too, and each answers 400 "not an

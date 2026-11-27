@@ -37,18 +37,36 @@ async fn values(ctx: &SessionContext, sql: &str) -> Vec<String> {
     row(ctx, sql).await.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Trino semantics, reached over the Trino protocol (its front door renames
+/// `element_at` to `trino_element_at`).
 #[tokio::test]
-async fn element_at_on_a_map_returns_the_value_or_null() {
+async fn trino_element_at_on_a_map_returns_the_value_or_null() {
+    let ctx = ctx();
+    assert_eq!(
+        values(
+            &ctx,
+            "SELECT trino_element_at(MAP(ARRAY['a'], ARRAY[1]), 'missing'), \
+             trino_element_at(MAP(ARRAY['a'], ARRAY[1]), 'a'), \
+             trino_element_at(MAP(ARRAY['a'], ARRAY[CAST(NULL AS BIGINT)]), 'a')",
+        )
+        .await,
+        ["NULL", "1", "NULL"]
+    );
+}
+
+/// DataFusion semantics on the other protocols: a list, `[]` for a missing
+/// key, as `map_extract` returns.
+#[tokio::test]
+async fn element_at_on_a_map_returns_a_list() {
     let ctx = ctx();
     assert_eq!(
         values(
             &ctx,
             "SELECT element_at(MAP(ARRAY['a'], ARRAY[1]), 'missing'), \
-             element_at(MAP(ARRAY['a'], ARRAY[1]), 'a'), \
-             element_at(MAP(ARRAY['a'], ARRAY[CAST(NULL AS BIGINT)]), 'a')",
+             element_at(MAP(ARRAY['a'], ARRAY[1]), 'a')",
         )
         .await,
-        ["NULL", "1", "NULL"]
+        ["[]", "[1]"]
     );
 }
 
@@ -95,9 +113,9 @@ async fn json_arrow_column_names_under_a_cast() {
     );
 }
 
-/// On DataFusion 55 the naive side is read as UTC, not in the session zone as
-/// Trino reads it; an upgrade that moves to Trino's reading flips the first
-/// value and must list the change.
+/// Since DataFusion 56 the naive side is read in the session zone, as Trino
+/// reads it (12:00 in Amsterdam is 11:00 UTC). DataFusion 55 read it as UTC,
+/// which gave `["false", "true"]`; the changelog lists the change.
 #[tokio::test]
 async fn naive_timestamp_compared_with_an_aware_one_under_a_session_zone() {
     let ctx = ctx();
@@ -116,6 +134,6 @@ async fn naive_timestamp_compared_with_an_aware_one_under_a_session_zone() {
                  = TIMESTAMP '2024-01-01 12:00:00'",
         )
         .await,
-        ["false", "true"]
+        ["true", "false"]
     );
 }

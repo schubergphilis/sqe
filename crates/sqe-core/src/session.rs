@@ -39,6 +39,10 @@ impl Credentials {
     }
 }
 
+/// `element_at` with Trino's map semantics (value, or NULL): the Trino front
+/// door renames to it; `sqe-trino-functions` registers it.
+pub const TRINO_ELEMENT_AT: &str = "trino_element_at";
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
@@ -108,6 +112,9 @@ pub struct Session {
     /// The verified catalog scope of this request (#908). Set on a
     /// per-request clone by the front door, never on the stored session.
     catalog_scope: Option<Arc<CatalogScope>>,
+    /// A Trino HTTP request: set by the Trino adapter on a per-request clone,
+    /// so the front door applies `sqe_sql::WireDialect::Trino` rewrites.
+    trino_protocol: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -169,7 +176,20 @@ impl Session {
             maintenance_authority: false,
             token_binding: None,
             catalog_scope: None,
+            trino_protocol: false,
         }
+    }
+
+    /// Marks a per-request clone as a Trino HTTP request.
+    #[must_use = "with_trino_protocol consumes self; bind the returned Session"]
+    pub fn with_trino_protocol(mut self) -> Self {
+        self.trino_protocol = true;
+        self
+    }
+
+    /// Whether this request arrived over the Trino HTTP protocol.
+    pub fn is_trino_protocol(&self) -> bool {
+        self.trino_protocol
     }
 
     /// Returns a new session bound to the bearer claims a catalog scope is

@@ -28,8 +28,8 @@ ignore = [
     # webpki 0.101.7, hyper 0.14) is gone from the tree. Ignores removed so the
     # gate catches any regression.
     # RUSTSEC-2026-0194/0195 (quick-xml < 0.41) were ignored until 2026-10-08:
-    # object_store 0.13.2 is now patched to quick-xml ^0.41 (vendor/object_store,
-    # [patch.crates-io] in Cargo.toml) and no older quick-xml is locked.
+    # object_store 0.14 takes quick-xml ^0.41 as published and no older
+    # quick-xml is locked.
     # libsqlite3-sys 0.37.0 (bundled C SQLite CVE-2026-119375): only via
     # sqlx-sqlite 0.9.0 (caps it at <0.38; latest sqlx), behind the opt-in
     # sqe-cli `sqlite-c` / sqe-catalog `sql-sqlite` features. No shipped build
@@ -37,8 +37,8 @@ ignore = [
     "RUSTSEC-2026-0459",  # review-by 2027-01-09 owner=sqe-maintainers
     # chrono, chrono-tz and humantime were declared unmaintained on
     # 2026-11-17 (chronotope/chrono#1768); every version is affected, there is
-    # no fixed release and no known vulnerability. arrow 59 and DataFusion 55
-    # depend on chrono and chrono-tz, object_store 0.13 on humantime, and SQE
+    # no fixed release and no known vulnerability. arrow 60 and DataFusion 56
+    # depend on chrono and chrono-tz, object_store 0.14 on humantime, and SQE
     # uses chrono in most crates, so the way out is an upstream move to jiff
     # or time. Review when arrow publishes its plan.
     "RUSTSEC-2026-0542",  # review-by 2027-01-17 owner=sqe-maintainers (humantime)

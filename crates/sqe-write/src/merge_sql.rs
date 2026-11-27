@@ -28,7 +28,8 @@ use std::borrow::Cow;
 use sqe_core::SqeError;
 use sqe_policy::write_predicates::WritePolicyPredicates;
 use sqlparser::ast::{
-    Assignment, Expr, Ident, MergeAction, MergeClause, MergeClauseKind, MergeInsertKind, ObjectName,
+    Assignment, Expr, Ident, MergeAction, MergeClause, MergeClauseKind, MergeInsertKind,
+    MergeUpdateExpr, MergeUpdateKind, ObjectName,
 };
 
 /// Name of the synthetic boolean column that marks rows surviving the MERGE.
@@ -219,12 +220,13 @@ pub(crate) enum MergeOp<'a> {
 /// `INSERT *` is `INSERT ROW` with every target column required in the source.
 static INSERT_ROW: MergeInsertKind = MergeInsertKind::Row;
 
-/// Is this the `__sqe_merge_star__` marker the front door left for `*`?
-fn is_star_marker(name: &ObjectName) -> bool {
-    matches!(
-        name.0.as_slice(),
-        [part] if part.as_ident().is_some_and(|i| i.value == sqe_sql::MERGE_STAR_MARKER)
-    )
+/// The `SET` list of an update action. Empty for `UPDATE SET *`, which the
+/// caller has already expanded through [`star_columns`].
+fn set_assignments(update: &MergeUpdateExpr) -> &[Assignment] {
+    match &update.kind {
+        MergeUpdateKind::Set(assignments) => assignments,
+        MergeUpdateKind::Wildcard => &[],
+    }
 }
 
 /// The target columns `UPDATE SET *` / `INSERT *` stand for: every user
@@ -433,17 +435,14 @@ pub(crate) fn classify_merge_clauses<'a>(
             };
             rewrite_aliases(format!("{p}"), names)
         });
-        // `UPDATE SET *` / `INSERT *`, left as a marker by the front door.
+        // Spark `UPDATE SET *` / `INSERT *`, parsed as wildcards.
         let update_star = matches!(
             &clause.action,
-            MergeAction::Update(u) if matches!(
-                u.assignments.as_slice(),
-                [a] if matches!(&a.target, sqlparser::ast::AssignmentTarget::ColumnName(n) if is_star_marker(n))
-            )
+            MergeAction::Update(u) if matches!(u.kind, MergeUpdateKind::Wildcard)
         );
         let insert_star = matches!(
             &clause.action,
-            MergeAction::Insert(i) if matches!(i.columns.as_slice(), [c] if is_star_marker(c))
+            MergeAction::Insert(i) if matches!(i.kind, MergeInsertKind::Wildcard)
         );
         let (class, op) = match (&clause.clause_kind, &clause.action) {
             (MergeClauseKind::NotMatchedBySource, MergeAction::Update(_)) if update_star => {
@@ -465,11 +464,11 @@ pub(crate) fn classify_merge_clauses<'a>(
                 star_columns(names, "INSERT *")?;
                 (&mut out.not_matched, MergeOp::Insert(&[], &INSERT_ROW))
             }
-            // sqlparser 0.62: MergeAction::Update is a tuple variant holding
-            // MergeUpdateExpr; Delete is a struct variant carrying a token.
+            // MergeAction::Update holds a MergeUpdateExpr; Delete is a struct
+            // variant carrying a token.
             (MergeClauseKind::Matched, MergeAction::Update(update_expr)) => (
                 &mut out.matched,
-                MergeOp::Update(Cow::Borrowed(&update_expr.assignments)),
+                MergeOp::Update(Cow::Borrowed(set_assignments(update_expr))),
             ),
             (MergeClauseKind::Matched, MergeAction::Delete { .. }) => {
                 (&mut out.matched, MergeOp::Delete)
@@ -483,7 +482,7 @@ pub(crate) fn classify_merge_clauses<'a>(
             ),
             (MergeClauseKind::NotMatchedBySource, MergeAction::Update(update_expr)) => (
                 &mut out.by_source,
-                MergeOp::Update(Cow::Borrowed(&update_expr.assignments)),
+                MergeOp::Update(Cow::Borrowed(set_assignments(update_expr))),
             ),
             (MergeClauseKind::NotMatchedBySource, MergeAction::Delete { .. }) => {
                 (&mut out.by_source, MergeOp::Delete)
@@ -1037,7 +1036,9 @@ pub(crate) fn resolve_insert_expr(
                 omitted.to_string()
             }
         }
-        MergeInsertKind::Row => {
+        // `INSERT *` reaches here as `INSERT ROW` (see `INSERT_ROW`); both
+        // take the source column of the same name.
+        MergeInsertKind::Row | MergeInsertKind::Wildcard => {
             // INSERT ROW: use the source column with the same name
             if source_columns.contains(&col.to_string()) {
                 format!("{source_table_ref}.\"{col}\"")
@@ -2590,17 +2591,14 @@ mod tests {
         );
     }
 
-    /// Spark `UPDATE SET *` / `INSERT *`, as the front door rewrites them,
-    /// update and insert every target column from the same-named source
+    /// Spark `UPDATE SET *` / `INSERT *` update and insert every target column from the same-named source
     /// column.
     #[tokio::test]
     async fn update_set_star_and_insert_star_copy_every_column() {
-        let sql = sqe_sql::rewrite_merge_star(
-            "MERGE INTO tgt AS t USING src AS s ON t.id = s.id \
+        let sql = "MERGE INTO tgt AS t USING src AS s ON t.id = s.id \
              WHEN MATCHED THEN UPDATE SET * \
-             WHEN NOT MATCHED THEN INSERT *",
-        );
-        let clauses = merge_clauses(&sql);
+             WHEN NOT MATCHED THEN INSERT *";
+        let clauses = merge_clauses(sql);
         let ctx = SessionContext::new();
         ctx.register_batch(
             "__merge_target_x",
@@ -2695,7 +2693,7 @@ mod tests {
                 "MERGE INTO tgt AS t USING src AS s ON t.id = s.id WHEN NOT MATCHED THEN INSERT *",
             ),
         ] {
-            let clauses = merge_clauses(&sqe_sql::rewrite_merge_star(sql));
+            let clauses = merge_clauses(sql);
             let Err(err) = classify_merge_clauses(&clauses, &n) else {
                 panic!("{form} with a missing source column must fail");
             };
@@ -2706,11 +2704,9 @@ mod tests {
 
     #[test]
     fn update_set_star_is_refused_when_not_matched_by_source() {
-        let sql = sqe_sql::rewrite_merge_star(
-            "MERGE INTO tgt AS t USING src AS s ON t.id = s.id \
-             WHEN NOT MATCHED BY SOURCE THEN UPDATE SET *",
-        );
-        let clauses = merge_clauses(&sql);
+        let sql = "MERGE INTO tgt AS t USING src AS s ON t.id = s.id \
+             WHEN NOT MATCHED BY SOURCE THEN UPDATE SET *";
+        let clauses = merge_clauses(sql);
         let tc = cols(&["id", "v"]);
         let n = names(&tc, &tc);
         assert!(classify_merge_clauses(&clauses, &n).is_err());
@@ -2719,10 +2715,9 @@ mod tests {
     /// The V3 row-lineage columns the handler appends are not star columns.
     #[test]
     fn update_set_star_skips_row_lineage_columns() {
-        let sql = sqe_sql::rewrite_merge_star(
-            "MERGE INTO tgt AS t USING src AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *",
-        );
-        let clauses = merge_clauses(&sql);
+        let sql =
+            "MERGE INTO tgt AS t USING src AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET *";
+        let clauses = merge_clauses(sql);
         let tc = cols(&[
             "id",
             "v",

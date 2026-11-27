@@ -278,7 +278,9 @@ fn promote_lambdas(
                 sqe_sql::promote_lambda_arguments(query.as_mut(), higher_order);
             }
         }
-        DFStatement::CreateExternalTable(_) | DFStatement::Reset(_) => {}
+        DFStatement::CreateExternalTable(_)
+        | DFStatement::CreateExternalCatalog(_)
+        | DFStatement::Reset(_) => {}
     }
 }
 
@@ -417,10 +419,12 @@ pub async fn plan_parsed(
 
 /// The schema `plan` yields once the analyzer has coerced it, which is what
 /// execution produces. A freshly planned `DataFrame` carries the
-/// pre-analysis schema, where a `UNION` of decimal literals with different
-/// precisions takes its first branch's type (`500000.0` and `1000000.0`:
-/// Decimal(7,1)) and execution widens it (Decimal(8,1)). A table created
-/// from the pre-analysis schema refuses its own rows (#839). Recursive like
+/// pre-analysis schema. Before DataFusion 56 a `UNION` of decimal literals
+/// with different precisions took its first branch's type there
+/// (`500000.0` and `1000000.0`: Decimal(7,1)) while execution widened it
+/// (Decimal(8,1)), and a table created from the pre-analysis schema refused
+/// its own rows (#839). 56 widens the union at planning; other coercions can
+/// still differ, so CTAS keeps reading this schema. Recursive like
 /// planning: call it where the plan was planned.
 pub fn analyzed_schema(
     ctx: &SessionContext,
@@ -597,7 +601,7 @@ impl TableProvider for FileTableProvider {
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         state: &'life1 dyn datafusion::catalog::Session,
-        projection: Option<&'life2 Vec<usize>>,
+        projection: Option<&'life2 [usize]>,
         filters: &'life3 [Expr],
         limit: Option<usize>,
     ) -> BoxFuture<'async_trait, DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>
@@ -1092,8 +1096,9 @@ mod tests {
         }
     }
 
-    /// #839: the planned schema types the UNION by its first branch; the
-    /// analyzed one matches what execution yields.
+    /// #839: the analyzed schema matches what execution yields. Before
+    /// DataFusion 56 the planned schema typed the UNION by its first branch
+    /// (7, 1); since 56 it is widened at planning as well.
     #[tokio::test]
     async fn analyzed_schema_widens_a_mixed_precision_decimal_union() {
         use datafusion::arrow::datatypes::DataType;
@@ -1104,7 +1109,10 @@ mod tests {
         let df = plan_sql(&ctx, "SELECT 500000.0 AS b UNION ALL SELECT 1000000.0")
             .await
             .unwrap();
-        assert_eq!(df.schema().field(0).data_type(), &DataType::Decimal128(7, 1));
+        assert_eq!(
+            df.schema().field(0).data_type(),
+            &DataType::Decimal128(8, 1)
+        );
         let analyzed = analyzed_schema(&ctx, df.logical_plan()).unwrap();
         assert_eq!(analyzed.field(0).data_type(), &DataType::Decimal128(8, 1));
         let batches = df.collect().await.unwrap();
@@ -1341,6 +1349,27 @@ mod tests {
         plan_sql(&ctx, "SELECT 1")
             .await
             .expect("queries still plan");
+    }
+
+    /// DataFusion 56 adds `CREATE EXTERNAL CATALOG` (and `DROP CATALOG`),
+    /// DataFusion-only statements sqlparser does not parse. They plan as DDL
+    /// and are refused the same way; no catalog is registered.
+    #[tokio::test]
+    async fn planning_refuses_external_catalog_ddl() {
+        let ctx = SessionContext::new();
+        for sql in [
+            "CREATE EXTERNAL CATALOG ext_c STORED AS ICEBERG",
+            "CREATE OR REPLACE EXTERNAL CATALOG IF NOT EXISTS ext_c STORED AS ICEBERG \
+             OPTIONS ('catalog.uri' 'http://localhost:1')",
+            "DROP CATALOG datafusion",
+        ] {
+            plan_sql(&ctx, sql).await.expect_err(sql);
+        }
+        assert!(ctx.catalog("ext_c").is_none(), "ext_c was registered");
+        assert!(
+            ctx.catalog("datafusion").is_some(),
+            "datafusion was dropped"
+        );
     }
 
     /// #903: one catalog currency check per table per statement. Outside a

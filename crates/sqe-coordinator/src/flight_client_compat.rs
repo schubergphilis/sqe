@@ -25,7 +25,6 @@
 //! in the handler body (where the IPC options are built), not in the
 //! response stream.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -117,12 +116,12 @@ const SCALE_KEY: &str = "ARROW:FLIGHT:SQL:SCALE";
 /// Derived from the data type alone, so the FlightInfo schema and the stream
 /// schema get the same keys.
 pub fn with_column_metadata(field: Field) -> Field {
-    let mut metadata: HashMap<String, String> = field.metadata().clone();
+    let mut metadata = field.metadata().clone();
     let data_type = field.data_type();
-    metadata.insert(TYPE_NAME_KEY.into(), type_name(data_type));
+    metadata.insert(TYPE_NAME_KEY, type_name(data_type));
     if let Some((precision, scale)) = precision_scale(data_type) {
-        metadata.insert(PRECISION_KEY.into(), precision.to_string());
-        metadata.insert(SCALE_KEY.into(), scale.to_string());
+        metadata.insert(PRECISION_KEY, precision.to_string());
+        metadata.insert(SCALE_KEY, scale.to_string());
     }
     field.with_metadata(metadata)
 }
@@ -298,10 +297,7 @@ mod tests {
 
     #[test]
     fn existing_metadata_is_kept() {
-        let f = Field::new("x", DataType::Int64, true).with_metadata(HashMap::from([(
-            "PARQUET:field_id".to_string(),
-            "7".to_string(),
-        )]));
+        let f = Field::new("x", DataType::Int64, true).with_metadata([("PARQUET:field_id", "7")]);
         let f = with_column_metadata(f);
         assert_eq!(f.metadata()["PARQUET:field_id"], "7");
         assert_eq!(f.metadata()[TYPE_NAME_KEY], "bigint");

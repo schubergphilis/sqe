@@ -62,7 +62,7 @@ fn word_eq(token: &Token, name: &str) -> bool {
 }
 
 fn render(tokens: &[Token]) -> String {
-    tokens.iter().map(Token::to_string).collect()
+    tokens.iter().map(crate::token_scan::token_text).collect()
 }
 
 fn rewrite(sql: &str) -> Option<String> {

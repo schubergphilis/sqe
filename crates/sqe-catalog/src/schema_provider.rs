@@ -712,7 +712,7 @@ fn qualify_view_scans(
             .with_projection(scan.projection.clone())
             .with_filters(scan.filters.clone())
             .with_fetch(scan.fetch)
-            .with_statistics_requests(scan.statistics_requests.clone())
+            .with_statistics_requests(scan.statistics_requests.as_ref().clone())
             .build()?;
         let alias = SubqueryAlias::try_new(
             Arc::new(LogicalPlan::TableScan(qualified)),

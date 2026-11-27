@@ -41,8 +41,7 @@ pub fn storage_type() -> DataType {
 
 /// A variant column `name`: the storage struct tagged with the extension.
 pub fn field(name: impl Into<String>, nullable: bool) -> Field {
-    Field::new(name, storage_type(), nullable)
-        .with_metadata([(EXTENSION_KEY.to_string(), EXTENSION_NAME.to_string())].into())
+    Field::new(name, storage_type(), nullable).with_metadata([(EXTENSION_KEY, EXTENSION_NAME)])
 }
 
 /// True when `field` holds variant values, by extension or by shape.
@@ -480,7 +479,7 @@ mod tests {
 
         // `s STRUCT<v VARIANT>`: the variant keeps its field id.
         let v = Field::new("v", inner.data_type().clone(), true)
-            .with_metadata([("PARQUET:field_id".to_string(), "7".to_string())].into());
+            .with_metadata([("PARQUET:field_id", "7")]);
         let s: ArrayRef = Arc::new(
             datafusion::arrow::array::StructArray::try_new(
                 vec![v.clone()].into(),

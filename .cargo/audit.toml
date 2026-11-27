@@ -6,13 +6,12 @@
 # RUSTSEC-2026-0176/0177 (pyo3 is now patched 0.29.2 in the lockfile).
 #
 # Removed on 2026-10-08: RUSTSEC-2026-0194/0195 (quick-xml 0.39.4 is absent
-# from Cargo.lock; object_store 0.13.2 is patched to quick-xml ^0.41 in
-# vendor/object_store).
+# from Cargo.lock; object_store 0.14 takes quick-xml ^0.41 as published).
 #
 # RUSTSEC-2026-0391 (zstd < 0.14.3): cargo-audit matches the lockfile label
 # zstd 0.13.4, but vendor/zstd ([patch.crates-io]) is the 0.14.3 code that
-# fixes it, on zstd-safe 8.2.0. arrow/parquet 59 and DataFusion 55 require
-# zstd ^0.13. Drop the ignore with the patch when DataFusion 56 ships.
+# fixes it, on zstd-safe 8.2.0. The vendored iceberg-rust and apache-avro
+# still require zstd ^0.13. Drop the ignore with the patch when they move.
 # cargo-deny does not match path crates, so deny.toml has no entry.
 #
 # RUSTSEC-2026-0459 (libsqlite3-sys < 0.39, bundled C SQLite CVE-2026-119375):

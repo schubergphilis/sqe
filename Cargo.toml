@@ -37,9 +37,8 @@ exclude = [
     "vendor/iceberg-rust",
     "vendor/datafusion-iceberg",
     "vendor/sqlite-rs",
-    "vendor/object_store",
     "vendor/zstd",
-    "vendor/datafusion-physical-plan",
+    "vendor/datafusion-functions-json",
     "playground",
 ]
 
@@ -60,33 +59,32 @@ authors = ["Schuberg Philis"]
 await_holding_lock = "deny"
 
 [workspace.dependencies]
-# Query engine — DataFusion 55. See docs/evidence/perf/df55-arrow59-ab.md for
-# the validated upgrade results and docs/internal/research/2026-09-02-datafusion-55-followups.md
-# for the post-upgrade workaround and feature audit.
-datafusion = "55"
-datafusion-expr = "55"
-datafusion-proto = "55"
+# Query engine — DataFusion 56. openspec/changes/datafusion-56-upgrade holds the
+# upgrade design; docs/evidence/perf/df55-arrow59-ab.md the previous one.
+datafusion = "56"
+datafusion-expr = "56"
+datafusion-proto = "56"
 
-# Arrow 59 / Parquet 59 — aligned with DataFusion 55
-arrow = { version = "59", features = ["prettyprint", "ipc_compression"] }
-arrow-flight = { version = "59", features = ["flight-sql-experimental"] }
-arrow-ipc = { version = "59", features = ["lz4", "zstd"] }
+# Arrow 60 / Parquet 60 — aligned with DataFusion 56
+arrow = { version = "60.1", features = ["prettyprint", "ipc_compression"] }
+arrow-flight = { version = "60.1", features = ["flight-sql"] }
+arrow-ipc = { version = "60.1", features = ["lz4", "zstd"] }
 # `serde` is enabled for cycle 5: a Hive ScanTask carries the table's full
 # Arrow schema so a worker can type directory-encoded partition literals the
 # same way the coordinator does. The feature only adds Serialize/Deserialize
 # impls; it changes no behaviour for anything already using arrow-schema.
-arrow-schema = { version = "59", features = ["serde"] }
-arrow-array = "59"
-arrow-cast = "59"
-arrow-buffer = "59"
-parquet = { version = "59", features = ["async", "object_store"] }
+arrow-schema = { version = "60.1", features = ["serde"] }
+arrow-array = "60.1"
+arrow-cast = "60.1"
+arrow-buffer = "60.1"
+parquet = { version = "60.1", features = ["async", "object_store"] }
 # Iceberg V3 variant values (encode/decode, JSON). Already in the graph via
 # parquet's `variant_experimental` feature, which iceberg-rust enables.
-parquet-variant-compute = "59"
-parquet-variant-json = "59"
+parquet-variant-compute = "60.1"
+parquet-variant-json = "60.1"
 # WKB parsing for Iceberg V3 geospatial writes. Already in the graph via
 # parquet's `geospatial` feature, which iceberg-rust enables.
-parquet-geospatial = "59"
+parquet-geospatial = "60.1"
 # Planar geometry for the ST_* functions (sqe-geo). `wkb` and `geo-traits`
 # are already in the graph via parquet-geospatial. `geo` without its default
 # features: no triangulation (earcut, spade) and no rayon threads.
@@ -95,13 +93,13 @@ geo-traits = "0.3"
 geo-types = "0.7"
 wkb = "0.9"
 wkt = "0.15"
-object_store = { version = "0.13", features = ["aws", "http", "azure", "gcp"] }
+object_store = { version = "0.14.2", features = ["aws", "http", "azure", "gcp"] }
 
 # Iceberg — apache/iceberg-rust main @ 119fad92c, with RisingWave
 # dev_rebase_main_20260807 merged on top for the row-level write stack apache
 # lacks (ReplaceFilesAction for rewrite/overwrite, position-delete and
 # deletion-vector writers, rewrite manifests), then SQE's patch families.
-# Arrow / Parquet 59.2, no DataFusion dependency in core.
+# Arrow / Parquet 60, no DataFusion dependency in core.
 # Vendored in vendor/iceberg-rust/ — see vendor/iceberg-rust/README.md
 iceberg = { path = "vendor/iceberg-rust/crates/iceberg" }
 # Object storage moved out of iceberg core into this crate (OpenDAL-backed
@@ -141,13 +139,13 @@ sqlx = { version = "0.9.0", default-features = false }
 
 # SQL parser — SQE pins this directly for the `visitor` feature (VisitMut derive
 # used by sqe-sql for AST rewrites like Trino-compat CAST(v AS JSON) -> to_json(v)).
-# Kept aligned with the version DataFusion 54 pulls transitively (0.62) so a single
+# Kept aligned with the version DataFusion 56 pulls transitively (0.63) so a single
 # sqlparser ships and SQE's pre-parser shares DataFusion's exact grammar. Re-align
 # this pin whenever the DataFusion bump moves its sqlparser requirement.
-sqlparser = { version = "0.62", features = ["visitor"] }
+sqlparser = { version = "0.63", features = ["visitor"] }
 
 # JSON functions for DataFusion (Trino json_extract compat)
-datafusion-functions-json = "0.55.3"
+datafusion-functions-json = "0.55.6"
 
 # Async — use only what is needed; avoid ["full"] which includes fs/process/io-std
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs"] }
@@ -284,35 +282,21 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # Gzip (de)compression for read_json(compression => 'gzip') buffer path.
 flate2 = { version = "1" }
 
-# object_store 0.13.2 as published, with quick-xml raised from ^0.39 to ^0.41
-# for RUSTSEC-2026-0194/0195 (object_store 0.14 makes the same move with the
-# same call sites). The only other edit is the license field: the crate is
-# dual MIT or Apache-2.0, published as "MIT/Apache-2.0", which the SBOM
-# license gate cannot parse for a path dependency, so the vendored copy
-# declares Apache-2.0, the one of the two SQE takes it under. DataFusion 55 is
-# on the 0.13 trait line, so SQE cannot take 0.14 alone. Drop this patch and
-# vendor/object_store when DataFusion moves to object_store 0.14 (!1133).
-#
 # zstd 0.14.3 as published, relabeled 0.13.4 with its examples, tests and
-# dev-dependencies left out. arrow/parquet 59, DataFusion 55 and apache-avro
+# dev-dependencies left out. The vendored iceberg-rust and apache-avro still
 # require zstd ^0.13, whose zstd-safe 7.3.0 carries RUSTSEC-2026-0395..0406
 # (fixed in zstd-safe 8.2.0) and which itself carries RUSTSEC-2026-0391
 # (fixed in 0.14.3). 0.14 only adds API over 0.13, so the 0.13 callers build
-# unchanged against it. Drop this patch and vendor/zstd when DataFusion moves
-# to arrow 60 (zstd 0.14, DataFusion 56).
+# unchanged against it. Drop this patch and vendor/zstd when iceberg-rust and
+# apache-avro move to zstd 0.14 (`cargo tree -i zstd@0.13.4` shows who holds it).
 #
-# datafusion-physical-plan 55.2.0 as published plus apache/datafusion#24422
-# (src/aggregates/mod.rs only): a grouping-set aggregate (ROLLUP, CUBE,
-# GROUPING SETS) no longer inherits its input's equivalence properties.
-# Without it, `WHERE s_state = 'TN' GROUP BY ROLLUP (i_item_id, s_state)`
-# kept s_state constant through the ROLLUP, which NULLs it: the final
-# aggregate ran PartiallySorted on it and emitted duplicate groups, and
-# ORDER BY dropped it as a sort key (TPC-DS q27). Drop this patch and
-# vendor/datafusion-physical-plan when DataFusion ships #24422 (DF 56).
+# datafusion-functions-json 0.55.6 plus
+# datafusion-contrib/datafusion-functions-json#152: DataFusion 56 support. See
+# vendor/datafusion-functions-json/README.md. Drop this patch and the vendored
+# copy when a release for DataFusion 56 is published.
 [patch.crates-io]
-object_store = { path = "vendor/object_store" }
 zstd = { path = "vendor/zstd" }
-datafusion-physical-plan = { path = "vendor/datafusion-physical-plan" }
+datafusion-functions-json = { path = "vendor/datafusion-functions-json" }
 
 # ── Dev profile: fast rebuilds, minimal artifacts ──────────────
 [profile.dev]

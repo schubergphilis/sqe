@@ -61,7 +61,7 @@ impl IcebergTableScan {
         table: Table,
         snapshot_id: Option<i64>,
         schema: ArrowSchemaRef,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Self {
@@ -246,7 +246,7 @@ async fn get_batch_stream(
 
 fn get_column_names(
     schema: ArrowSchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> Option<Vec<String>> {
     projection.map(|v| {
         v.iter()

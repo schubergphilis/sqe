@@ -20,11 +20,12 @@ publish = false
 ### BEGIN HAKARI SECTION
 [dependencies]
 ahash = { version = "0.8", features = ["serde"] }
-arrow = { version = "59", features = ["canonical_extension_types", "chrono-tz", "ipc_compression", "prettyprint"] }
-arrow-array = { version = "59", default-features = false, features = ["chrono-tz"] }
-arrow-cast = { version = "59", default-features = false, features = ["prettyprint"] }
-arrow-ipc = { version = "59", features = ["lz4", "zstd"] }
-arrow-schema = { version = "59", default-features = false, features = ["canonical_extension_types", "serde"] }
+arrow = { version = "60", features = ["canonical_extension_types", "chrono-tz", "ipc_compression", "prettyprint"] }
+arrow-array = { version = "60", default-features = false, features = ["chrono-tz"] }
+arrow-cast = { version = "60", default-features = false, features = ["prettyprint"] }
+arrow-ipc = { version = "60", features = ["lz4", "zstd"] }
+arrow-schema = { version = "60", default-features = false, features = ["canonical_extension_types", "serde"] }
+aws-lc-rs = { version = "1" }
 aws-smithy-types = { version = "1", default-features = false, features = ["byte-stream-poll-next", "rt-tokio", "test-util"] }
 axum = { version = "0.8" }
 axum-core = { version = "0.5", default-features = false, features = ["tracing"] }
@@ -33,18 +34,19 @@ bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 crc32fast = { version = "1" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
-datafusion-common = { version = "55", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql"] }
-datafusion-datasource = { version = "55", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-arrow = { version = "55", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { version = "55", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { version = "55", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { version = "55", default-features = false, features = ["proto"] }
-datafusion-expr = { version = "55", features = ["proto", "recursive_protection"] }
-datafusion-functions = { version = "55", features = ["crypto_expressions"] }
-datafusion-physical-expr = { version = "55", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { version = "55", default-features = false, features = ["proto"] }
-datafusion-physical-plan = { path = "../../vendor/datafusion-physical-plan", default-features = false, features = ["proto"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+datafusion-common = { version = "56", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql"] }
+datafusion-datasource = { version = "56", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-arrow = { version = "56", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { version = "56", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { version = "56", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { version = "56", default-features = false, features = ["proto"] }
+datafusion-expr = { version = "56", features = ["proto", "recursive_protection"] }
+datafusion-functions = { version = "56", features = ["crypto_expressions"] }
+datafusion-functions-table = { version = "56", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { version = "56", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { version = "56", default-features = false, features = ["proto"] }
+datafusion-physical-plan = { version = "56", default-features = false, features = ["proto"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["use_std"] }
 event-listener-strategy = { version = "0.5" }
@@ -76,12 +78,12 @@ memchr = { version = "2" }
 moka = { version = "0.12", features = ["future", "sync"] }
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
-object_store = { path = "../../vendor/object_store", features = ["aws", "azure", "gcp", "http"] }
+object_store = { version = "0.14", features = ["aws", "azure", "gcp", "http"] }
 once_cell = { version = "1" }
 opentelemetry = { version = "0.33", features = ["testing"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "testing"] }
 ordered-float = { version = "4", features = ["serde"] }
-parquet = { version = "59", features = ["arrow_canonical_extension_types", "encryption", "geospatial", "object_store", "variant_experimental"] }
+parquet = { version = "60", features = ["arrow_canonical_extension_types", "encryption", "geospatial", "object_store", "variant_experimental"] }
 percent-encoding = { version = "2" }
 portable-atomic = { version = "1", features = ["require-cas"] }
 prometheus = { version = "0.14", features = ["process"] }
@@ -93,7 +95,7 @@ regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-lite = { version = "0.1" }
 regex-syntax = { version = "0.8" }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "gzip", "http2", "json", "query", "rustls-no-provider", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "gzip", "http2", "json", "query", "rustls", "rustls-no-provider", "stream"] }
 ring = { version = "0.17", features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 scopeguard = { version = "1" }
@@ -104,7 +106,7 @@ simd-adler32 = { version = "0.3", default-features = false, features = ["std"] }
 simdutf8 = { version = "0.1", features = ["aarch64_neon"] }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
-sqlparser = { version = "0.62", features = ["visitor"] }
+sqlparser = { version = "0.63", features = ["visitor"] }
 subtle = { version = "2" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }

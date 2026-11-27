@@ -1,15 +1,14 @@
 //! Query-aware requests for Iceberg/Puffin distinct-count statistics.
 //!
-//! DataFusion 55 threads [`StatisticsRequest`] values from logical table scans
+//! DataFusion threads [`StatisticsRequest`] values from logical table scans
 //! into [`datafusion::catalog::ScanArgs`], but deliberately does not decide
 //! which statistics an external provider should load. This opt-in optimizer
 //! rule asks for NDV on projected scan columns. `SqeTableProvider` answers the
 //! requests from the snapshot's Iceberg `StatisticsFile` metadata and leaves
 //! unsupported or absent values unknown.
 //!
-//! Register this rule together with
-//! `datafusion.optimizer.use_statistics_registry = true`. Both are disabled by
-//! default through SQE's `query.puffin_statistics` experiment flag.
+//! Disabled by default through SQE's `query.puffin_statistics` experiment
+//! flag.
 
 use std::sync::Arc;
 
@@ -38,10 +37,6 @@ impl OptimizerRule for PuffinStatisticsRequestRule {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(

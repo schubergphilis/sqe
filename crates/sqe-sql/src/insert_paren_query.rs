@@ -2,9 +2,9 @@
 //!
 //! A query in parentheses is a query, so `INSERT INTO t (SELECT 1)` and
 //! `INSERT INTO t (WITH x AS (...) SELECT * FROM x)` mean the same as the
-//! forms without the parentheses. sqlparser 0.62 only recognises `(SELECT`
-//! after the table name (`peek_subquery_start`); `(WITH`, `(VALUES` and
-//! `((SELECT` are read as a column list and fail with "Expected: ), found:
+//! forms without the parentheses. sqlparser only recognises `(SELECT` and
+//! (since 0.63) `((SELECT` after the table name; `(WITH` and `(VALUES` are
+//! read as a column list and fail with "Expected: ), found:
 //! x". dbt's append strategy emits `INSERT INTO t (<compiled model>)`, so
 //! every model that starts with a CTE failed (#889).
 //!
@@ -107,7 +107,7 @@ fn unwrap_source_query(sql: &str) -> Option<String> {
     let mut out = String::with_capacity(sql.len());
     for (i, t) in tokens.iter().enumerate() {
         if i != skip_open && i != skip_close {
-            out.push_str(&t.to_string());
+            crate::token_scan::push_token(&mut out, t);
         }
     }
     Some(out)
@@ -132,7 +132,6 @@ mod tests {
                 "INSERT INTO t (VALUES (1), (2))",
                 "INSERT INTO t VALUES (1), (2)",
             ),
-            ("INSERT INTO t ((SELECT 1))", "INSERT INTO t (SELECT 1)"),
             (
                 "INSERT OVERWRITE TABLE t (WITH x AS (SELECT 1) SELECT * FROM x)",
                 "INSERT OVERWRITE TABLE t WITH x AS (SELECT 1) SELECT * FROM x",
@@ -145,8 +144,10 @@ mod tests {
     #[test]
     fn column_lists_and_sql_that_parses_are_left_alone() {
         for sql in [
-            // Already parses: sqlparser takes `(SELECT` as a subquery.
+            // Already parses: sqlparser takes `(SELECT` as a subquery, and
+            // since 0.63 `((SELECT` too.
             "INSERT INTO t (SELECT 1)",
+            "INSERT INTO t ((SELECT 1))",
             // A real column list, as dbt's seed emits.
             "INSERT INTO t (a, b) VALUES (1, 2)",
             "INSERT INTO t (a, b) SELECT 1, 2",
@@ -159,5 +160,18 @@ mod tests {
         ] {
             assert_eq!(rewrite_insert_paren_query(sql), sql, "{sql}");
         }
+    }
+
+    /// `((SELECT 1))` parses as the source query, not as a column list.
+    #[test]
+    fn double_parenthesised_select_is_the_source_query() {
+        let parsed = Parser::parse_sql(&GenericDialect {}, "INSERT INTO t ((SELECT 1))")
+            .expect("parses")
+            .remove(0);
+        let sqlparser::ast::Statement::Insert(insert) = parsed else {
+            panic!("not an INSERT: {parsed:?}");
+        };
+        assert!(insert.columns.is_empty(), "{:?}", insert.columns);
+        assert!(insert.source.is_some());
     }
 }

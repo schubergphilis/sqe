@@ -603,13 +603,12 @@ pub struct QueryConfig {
     /// DataFusion's pluggable statistics registry.
     #[serde(default)]
     pub puffin_statistics: bool,
-    /// Experimental: enable DataFusion's `StatisticsRegistry`
-    /// (`datafusion.optimizer.use_statistics_registry`) so join selection
-    /// estimates cardinalities through the built-in provider chain instead of
-    /// each operator's `partition_statistics`. Kept separate from
-    /// `puffin_statistics` because the 2026-09-04 SF1 A/B showed the registry,
-    /// not the NDV values, flipping TPC-H build sides onto the fact table
-    /// (q17 +40%). Default false.
+    /// Ignored since DataFusion 56, which deprecated
+    /// `datafusion.optimizer.use_statistics_registry` and always consults the
+    /// session's statistics registry. SQE registers no providers there, so
+    /// every operator reports its own statistics. Setting it logs a warning;
+    /// the field stays so existing config files still load. In the 2026-09-04
+    /// SF1 A/B it flipped TPC-H build sides onto the fact table (q17 +40%).
     #[serde(default)]
     pub statistics_registry: bool,
     /// Cap on concurrently open partition writers per partitioned write (the

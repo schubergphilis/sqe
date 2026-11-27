@@ -13,10 +13,10 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::Column;
+use datafusion::logical_expr::expr::Placeholder;
 use datafusion::logical_expr::{Expr, LogicalPlan};
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::metrics::MetricValue;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{displayable, execute_stream, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 
@@ -488,11 +488,14 @@ fn redact_policy_exprs(
             if keep {
                 return Ok(Transformed::no(e));
             }
-            let hidden = Expr::Column(Column::from_name(if is_filter {
-                "<row filter>"
-            } else {
-                "<mask>"
-            }));
+            // A placeholder, not a column: DataFusion 56 re-derives a
+            // projection's schema from its rewritten expressions, and a
+            // placeholder without a type resolves (as NULL) against any
+            // input. It prints as its id.
+            let hidden = Expr::Placeholder(Placeholder::new_with_field(
+                if is_filter { "<row filter>" } else { "<mask>" }.to_string(),
+                None,
+            ));
             Ok(Transformed::yes(match e {
                 Expr::Alias(a) => hidden.alias_qualified(a.relation, a.name),
                 _ => hidden,

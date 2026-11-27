@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 # `compression` is left off: it pulls liblzma/bzip2 for CSV/JSON codecs we
 # do not need. Parquet's own codecs (snappy, zstd, brotli, lz4, flate2) come
 # in through the `parquet` feature and all build for wasm32.
-datafusion = { version = "55", default-features = false, features = [
+datafusion = { version = "56", default-features = false, features = [
     "parquet",
     "sql",
     "nested_expressions",
@@ -25,7 +25,7 @@ datafusion = { version = "55", default-features = false, features = [
     "unicode_expressions",
     "recursive_protection",
 ] }
-object_store = { version = "0.13", features = ["http", "aws"] }
+object_store = { version = "0.14.2", features = ["http", "aws"] }
 
 # Named directly, and only for its feature. Without `wasmbind`, chrono's
 # `Utc::now()` falls through to `std::time::SystemTime::now()`, which panics
@@ -44,7 +44,7 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] 
 # Manifest lists and manifests are Avro. Pinned to the version the repo's
 # vendored iceberg-rust uses, so the two read the same files.
 apache-avro = "0.23"
-arrow = "59"
+arrow = "60.1"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -64,10 +64,3 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# The root workspace patches object_store to vendor/object_store, whose
-# quick-xml 0.41 clears RUSTSEC-2026-0194/0195. This crate keeps its own
-# lockfile, so it needs the same patch or the advisory comes back here. Drop it
-# with the root one when DataFusion moves to object_store 0.14 (!1133).
-[patch.crates-io]
-object_store = { path = "../vendor/object_store" }

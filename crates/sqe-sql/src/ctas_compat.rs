@@ -1,13 +1,13 @@
 //! Trino-compat rewrites for `CREATE TABLE ... AS SELECT` modifiers that
 //! sqlparser-rs rejects.
 //!
-//! Two Trino CTAS forms fail to parse and are normalized here before the SQL
-//! reaches the parser:
+//! Two Trino CTAS forms are normalized here before the SQL reaches the
+//! parser:
 //!
 //! - **`WITH [NO] DATA` suffix (#322).** Trino accepts a trailing `WITH DATA`
 //!   (materialize rows, the default) or `WITH NO DATA` (create the table
-//!   structure with no rows). sqlparser stops at the `WITH` with
-//!   `Expected: end of statement, found: WITH`. `WITH DATA` is stripped;
+//!   structure with no rows). sqlparser parses the clause into
+//!   `CreateTable::with_data`, which the planner ignores. `WITH DATA` is stripped;
 //!   `WITH NO DATA` is turned into an empty result by wrapping the query and
 //!   appending `LIMIT 0`, which yields the correct output schema with zero
 //!   rows.
@@ -22,7 +22,7 @@
 //!   (SELECT, VALUES, set operations).
 //!
 //! Both are parse-gated like [`crate::paren_less_values`]: SQL that already
-//! parses is returned untouched, and a rewrite is only adopted when it makes
+//! parses without a `WITH [NO] DATA` clause is returned untouched, and a rewrite is only adopted when it makes
 //! the SQL parse. A query broken for an unrelated reason keeps its original
 //! error.
 
@@ -44,15 +44,26 @@ pub fn rewrite_ctas_compat(sql: &str) -> String {
         return sql.to_string();
     }
     let dialect = GenericDialect {};
-    if Parser::parse_sql(&dialect, sql).is_ok() {
-        return sql.to_string();
+    // sqlparser parses `WITH [NO] DATA` itself (into `CreateTable::with_data`),
+    // but nothing downstream reads that field, so a parsed suffix is still
+    // rewritten: otherwise `WITH NO DATA` would quietly materialize rows.
+    if let Ok(statements) = Parser::parse_sql(&dialect, sql) {
+        if !statements.iter().any(has_with_data) {
+            return sql.to_string();
+        }
     }
     match rewrite_ctas(sql) {
-        Some(candidate) if candidate != sql && Parser::parse_sql(&dialect, &candidate).is_ok() => {
-            candidate
-        }
+        Some(candidate) if candidate != sql => match Parser::parse_sql(&dialect, &candidate) {
+            Ok(statements) if !statements.iter().any(has_with_data) => candidate,
+            _ => sql.to_string(),
+        },
         _ => sql.to_string(),
     }
+}
+
+/// True for a `CREATE TABLE` that carries a `WITH [NO] DATA` clause.
+fn has_with_data(statement: &sqlparser::ast::Statement) -> bool {
+    matches!(statement, sqlparser::ast::Statement::CreateTable(ct) if ct.with_data.is_some())
 }
 
 /// Is this word a meaningful (non-whitespace) token? Helper for the scan.
@@ -62,7 +73,11 @@ fn is_word(token: &Token, kw: Keyword) -> bool {
 
 /// Render a contiguous token slice back to source text.
 fn render(tokens: &[Token]) -> String {
-    tokens.iter().map(Token::to_string).collect()
+    let mut out = String::new();
+    for t in tokens {
+        crate::token_scan::push_token(&mut out, t);
+    }
+    out
 }
 
 fn rewrite_ctas(sql: &str) -> Option<String> {

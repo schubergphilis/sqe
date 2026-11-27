@@ -178,7 +178,6 @@ pub fn extract_default_literal(expr: &Expr) -> Result<DefaultLiteral, DefaultErr
             data_type: _,
             format: _,
             kind: _,
-            array: _,
         } => {
             // Typed casts such as `CAST(1 AS BIGINT)` are allowed. The
             // target data type is already known from the column, so we

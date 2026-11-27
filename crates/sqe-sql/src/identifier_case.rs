@@ -40,8 +40,9 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     AssignmentTarget, Expr, Ident, JoinConstraint, JoinOperator, MergeAction, MergeClause,
-    ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    Statement, TableAlias, TableFactor, TableObject, Use, VisitMut, VisitorMut,
+    MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, Statement, TableAlias, TableFactor, TableObject, Use,
+    VisitMut, VisitorMut,
 };
 
 /// The catalogs whose unquoted identifiers fold to upper case, by the name
@@ -517,7 +518,10 @@ impl Folder<'_> {
                 }
             }
             MergeAction::Update(update) => {
-                for assignment in &mut update.assignments {
+                let MergeUpdateKind::Set(assignments) = &mut update.kind else {
+                    return;
+                };
+                for assignment in assignments {
                     match &mut assignment.target {
                         AssignmentTarget::ColumnName(name) => self.fold_column_path(name),
                         AssignmentTarget::Tuple(names) => {
@@ -528,7 +532,7 @@ impl Folder<'_> {
                     }
                 }
             }
-            MergeAction::Delete { .. } => {}
+            MergeAction::Delete { .. } | MergeAction::DoNothing { .. } => {}
         }
     }
 }

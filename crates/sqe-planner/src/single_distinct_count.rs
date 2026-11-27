@@ -22,6 +22,11 @@
 //!   grouped aggregate has at least one inner partial — but the guard is
 //!   uniform and free.
 //!
+//! DataFusion 56 extended the built-in rule to `count` companions
+//! (apache/datafusion#24859), but only when the distinct argument has no
+//! `GroupsAccumulator` (strings, as in bank q03). A distinct numeric argument
+//! with a `count` companion is still left alone upstream and rewritten here.
+//!
 //! The rule only fires on plans the built-in rule rejects (at least one
 //! `count` companion present); everything the built-in rule already handles
 //! is left to it, so the two rules are strictly complementary. It is
@@ -34,8 +39,8 @@
 //! datafusion-optimizer 54.0.0 (Apache-2.0, Apache Software Foundation) —
 //! the alias scheme (`alias1` for the distinct argument, `alias{N}` for
 //! companions, `group_alias_{i}` for complex group expressions) is kept
-//! identical so rewritten plans read the same in EXPLAIN. Upstreaming the
-//! `count` extension is tracked as follow-up.
+//! identical so rewritten plans read the same in EXPLAIN. Upstream took the
+//! string case in DataFusion 56; the numeric case is a follow-up.
 
 use std::sync::Arc;
 
@@ -139,10 +144,6 @@ impl OptimizerRule for SingleDistinctCountCompanionRule {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -407,18 +408,13 @@ mod tests {
 
     /// The core plan-shape assertion: with the rule, the mixed
     /// COUNT(DISTINCT)+COUNT(*)+SUM aggregation becomes a two-level
-    /// aggregate with no distinct accumulator left in the plan. Fails
-    /// without the fix (the default optimizer keeps `count(DISTINCT ..)`).
+    /// aggregate with no distinct accumulator left in the plan. Since
+    /// DataFusion 56 the built-in rule rewrites this string-keyed shape too
+    /// (see the module documentation), and this rule then has nothing left
+    /// to do; the result is the same plan.
     #[tokio::test]
     async fn mixed_count_distinct_rewrites_to_two_phase() {
         let rows = sample_rows();
-        let without = ctx_with_table(&rows, false);
-        let plan = logical_plan(&without, MIXED_SQL).await;
-        assert!(
-            plan.contains("DISTINCT"),
-            "precondition: default optimizer must NOT rewrite this shape, got:\n{plan}"
-        );
-
         let with = ctx_with_table(&rows, true);
         let plan = logical_plan(&with, MIXED_SQL).await;
         assert!(
@@ -430,6 +426,30 @@ mod tests {
             2,
             "expected the two-phase aggregate shape, got:\n{plan}"
         );
+    }
+
+    /// A numeric distinct argument has a `GroupsAccumulator`, so DataFusion
+    /// 56's built-in rule still keeps `count(DISTINCT ..)` beside a `count`
+    /// companion. This rule rewrites it; when the precondition fails,
+    /// upstream covers the shape and the rule can go.
+    #[tokio::test]
+    async fn numeric_count_distinct_is_left_to_this_rule() {
+        let sql = "SELECT account, COUNT(DISTINCT amount) AS d, COUNT(*) AS n \
+             FROM t GROUP BY account ORDER BY account";
+        let rows = sample_rows();
+        let without = ctx_with_table(&rows, false);
+        let plan = logical_plan(&without, sql).await;
+        assert!(
+            plan.contains("DISTINCT"),
+            "precondition: the built-in rule must leave this shape, got:\n{plan}"
+        );
+        let with = ctx_with_table(&rows, true);
+        let plan = logical_plan(&with, sql).await;
+        assert!(
+            !plan.contains("DISTINCT"),
+            "rule must remove the distinct aggregate, got:\n{plan}"
+        );
+        assert_eq!(results(&without, sql).await, results(&with, sql).await);
     }
 
     /// NULLs in the distinct column: COUNT(*) includes those rows, the

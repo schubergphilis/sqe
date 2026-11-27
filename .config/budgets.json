@@ -37,7 +37,7 @@
       ]
     },
     "sqe-catalog": {
-      "lines": 70900,
+      "lines": 71100,
       "deps": [
         "sqe-core",
         "sqe-geo",

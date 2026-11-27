@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::Result;
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -27,6 +26,7 @@ mod integer_literals;
 mod sorted_row_number;
 mod top_row_number;
 mod trino_decimal_types;
+mod utc_timestamp_comparison;
 
 pub use decimal_arithmetic::{DecimalArithUdf, DecimalArithmeticRule, TrinoSum, DECIMAL_ARITH};
 pub use decimal_rounding::{
@@ -37,6 +37,7 @@ pub use float_decimal_comparison::FloatOverDecimalRule;
 pub use integer_literals::{CheckedIntegerArithmeticRule, IntegerLiteralRule};
 pub use sorted_row_number::{SortedRowNumberExec, SortedRowNumberRule};
 pub use top_row_number::TopRowNumberRule;
+pub use utc_timestamp_comparison::UtcTimestampComparisonRule;
 
 /// A context for user SQL: `config` and `runtime`, planned by
 /// [`EngineQueryPlanner`], with SQE's [`EliminateCrossJoin`] in place of
@@ -85,8 +86,10 @@ fn engine_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
 
 /// DataFusion's default logical rules, with `eliminate_cross_join` swapped
 /// for SQE's copy that keeps unplaced `ON` keys (apache/datafusion#26058),
-/// and [`TopRowNumberRule`] last, after projections are pruned, so the
-/// aggregate it builds carries only the columns the query reads.
+/// [`UtcTimestampComparisonRule`] before the first expression simplifier, so
+/// the simplifier unwraps the cast it leaves, and [`TopRowNumberRule`] last,
+/// after projections are pruned, so the aggregate it builds carries only the
+/// columns the query reads.
 fn engine_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
     for rule in rules.iter_mut() {
@@ -94,16 +97,17 @@ fn engine_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             *rule = Arc::new(EliminateCrossJoin::new());
         }
     }
+    let at = rules
+        .iter()
+        .position(|r| r.name() == "simplify_expressions")
+        .unwrap_or(0);
+    rules.insert(at, Arc::new(UtcTimestampComparisonRule));
     rules.push(Arc::new(TopRowNumberRule));
     rules
 }
 
-/// DataFusion's planner, except that a plan holding `WITH RECURSIVE` is
-/// planned without the aggregate dynamic filter. `RecursiveQueryExec` resets
-/// the recursive term between iterations, but `AggregateExec` keeps the
-/// MIN/MAX bound the first iteration pushed into its scan, so later
-/// iterations scan with a stale bound and return wrong rows
-/// (apache/datafusion#26054). Drop this once the upstream fix lands.
+/// DataFusion's planner, except that a plan reading shredded variant fields
+/// is planned with a session that carries the fields it reads (sqe#870).
 #[derive(Debug)]
 pub struct EngineQueryPlanner;
 
@@ -139,48 +143,20 @@ impl QueryPlanner for EngineQueryPlanner {
 
 impl EngineQueryPlanner {
     /// The session to plan with when it differs from the caller's, `None`
-    /// when `session` is planned as it is (not a `SessionState`, or neither
-    /// tuning applies).
+    /// when `session` is planned as it is (not a `SessionState`, or the plan
+    /// reads no shredded variant field).
     fn tuned_state(plan: &LogicalPlan, session: &dyn Session) -> Option<SessionState> {
         let state = session.as_any().downcast_ref::<SessionState>()?;
-        let no_aggregate_filters = state
-            .config_options()
-            .optimizer
-            .enable_aggregate_dynamic_filter_pushdown
-            && has_recursive_query(plan);
         // The table scans read only the shredded variant fields the plan
         // reads (sqe#870); they find the hints in the session config.
         let variant_hints = VariantReadHints::of(plan);
-        if !no_aggregate_filters && variant_hints.is_empty() {
+        if variant_hints.is_empty() {
             return None;
         }
         let mut state = state.clone();
-        if no_aggregate_filters {
-            state
-                .config_mut()
-                .options_mut()
-                .optimizer
-                .enable_aggregate_dynamic_filter_pushdown = false;
-        }
-        if !variant_hints.is_empty() {
-            state.config_mut().set_extension(Arc::new(variant_hints));
-        }
+        state.config_mut().set_extension(Arc::new(variant_hints));
         Some(state)
     }
-}
-
-fn has_recursive_query(plan: &LogicalPlan) -> bool {
-    let mut found = false;
-    // The closure never fails; a traversal error is treated as recursive.
-    let walked = plan.apply_with_subqueries(|node| {
-        found = matches!(node, LogicalPlan::RecursiveQuery(_));
-        Ok(if found {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    });
-    found || walked.is_err()
 }
 
 /// The session zone of every SQE session. Without one DataFusion types
@@ -249,7 +225,7 @@ pub fn view_planning_context(catalog: &str, schema: &str) -> Result<SessionConte
 
 /// SQE sends ROLLUP / CUBE / GROUPING SETS to DataFusion as written; these
 /// pin the empty-input semantics that SQE used to patch with a rewrite
-/// (apache/datafusion#21570). Run on the engine config with several input
+/// (apache/datafusion#21570, still open at DataFusion 56.0.0). Run on the engine config with several input
 /// partitions so the partial and final aggregate stages both see empty
 /// input: the grand-total row must come out once, not once per partition.
 #[cfg(test)]
@@ -456,8 +432,9 @@ mod grouping_sets_constant_key {
     }
 }
 
-/// apache/datafusion#26054: a MIN/MAX in the recursive term of a recursive
-/// CTE must give the same value on every iteration.
+/// apache/datafusion#26054 (fixed in DataFusion 56): a MIN/MAX in the
+/// recursive term of a recursive CTE must give the same value on every
+/// iteration, with the aggregate dynamic filter on.
 #[cfg(test)]
 mod recursive_aggregate_dynamic_filter {
     use std::sync::Arc;
@@ -499,13 +476,11 @@ mod recursive_aggregate_dynamic_filter {
         assert_eq!(non_null_iterations(&ctx, dir.path()).await, 3);
     }
 
-    /// Tripwire: when this fails, DataFusion has fixed #26054 and
-    /// `EngineQueryPlanner` can go.
     #[tokio::test]
-    async fn plain_datafusion_still_loses_later_iterations() {
+    async fn plain_datafusion_sees_the_maximum_on_every_iteration() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = SessionContext::new_with_config(super::engine_session_config());
-        assert_eq!(non_null_iterations(&ctx, dir.path()).await, 1);
+        assert_eq!(non_null_iterations(&ctx, dir.path()).await, 3);
     }
 }
 

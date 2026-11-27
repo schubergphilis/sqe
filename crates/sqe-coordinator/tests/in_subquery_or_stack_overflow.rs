@@ -58,8 +58,11 @@ use datafusion::prelude::SessionContext;
 /// inflates every recursive-visitor frame several-fold, so the same chain both
 /// overflows 8 MiB AND plans far slower in debug: a single 32k size took ~31
 /// minutes and still overflowed a 64 MiB stack. CI runs the suite in debug, so
-/// the big sizes run only in release builds; the cheap 1k smoke runs in debug
-/// to catch a gross unbounded-recursion regression. Run the full ladder with
+/// the big sizes run only in release builds; the cheap 500 smoke runs in debug
+/// to catch a gross unbounded-recursion regression. DataFusion 56 grew the
+/// per-level frames by about 15%: in debug at 8 MiB, 900 disjuncts plan and
+/// 1000 overflow. In release, 4k needs 7 MiB where DataFusion 55.2 needed
+/// 6 MiB, and 8k needs 16 MiB on both. Run the full ladder with
 /// `cargo test --release -p sqe-coordinator --test in_subquery_or_stack_overflow`.
 fn prod_runtime() -> tokio::runtime::Runtime {
     const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -132,8 +135,8 @@ fn run_on_prod_worker(n: usize) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn prod_stack_1k() {
-    run_on_prod_worker(1_000);
+fn prod_stack_500() {
+    run_on_prod_worker(500);
 }
 
 #[test]

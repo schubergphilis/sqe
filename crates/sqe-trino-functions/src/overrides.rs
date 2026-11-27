@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::{ExprSchema, Result as DFResult, ScalarValue};
+use datafusion::common::{Result as DFResult, ScalarValue};
 use datafusion::execution::session_state::SessionState;
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::preimage::PreimageResult;
@@ -75,11 +75,6 @@ impl ScalarUDFImpl for WithoutAliases {
         self.imp().name()
     }
 
-    fn display_name(&self, args: &[Expr]) -> DFResult<String> {
-        #[expect(deprecated)]
-        self.imp().display_name(args)
-    }
-
     fn schema_name(&self, args: &[Expr]) -> DFResult<String> {
         self.imp().schema_name(args)
     }
@@ -94,11 +89,6 @@ impl ScalarUDFImpl for WithoutAliases {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
         self.imp().return_field_from_args(args)
-    }
-
-    fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
-        #[expect(deprecated)]
-        self.imp().is_nullable(args, schema)
     }
 
     fn is_strict(&self) -> bool {
@@ -149,6 +139,19 @@ impl ScalarUDFImpl for WithoutAliases {
 
     fn short_circuits(&self) -> bool {
         self.imp().short_circuits()
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        self.imp().should_evaluate_const(args)
+    }
+
+    fn supports_range_key_locality_analysis(
+        &self,
+        argument_types: &[DataType],
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        self.imp()
+            .supports_range_key_locality_analysis(argument_types, literal_arguments)
     }
 
     fn evaluate_bounds(&self, input: &[&Interval]) -> DFResult<Interval> {
@@ -332,7 +335,8 @@ mod tests {
                 &ctx,
                 "SELECT arrow_typeof(now()), arrow_typeof(current_timestamp), \
                  date_format(TIMESTAMP '2024-01-02 03:04:05', '%Y-%m-%d'), \
-                 arrow_typeof(element_at(MAP {'a': 1}, 'a'))",
+                 arrow_typeof(trino_element_at(MAP {'a': 1}, 'a')), \
+                 element_at([10, 20], 1)",
             )
             .await;
             assert_eq!(
@@ -341,7 +345,8 @@ mod tests {
                     "Timestamp(ms, \"UTC\")",
                     "Timestamp(ms, \"UTC\")",
                     "2024-01-02",
-                    "Int64"
+                    "Int64",
+                    "10"
                 ]
             );
         }

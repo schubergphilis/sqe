@@ -40,8 +40,7 @@
 //! body. `SqeTableProvider::scan_with_args` applies them as
 //! `Precision::Inexact` distinct counts; the request producer is
 //! `PuffinStatisticsRequestRule` in `crates/sqe-planner/src/stats.rs`. Both
-//! sit behind `query.puffin_statistics` (default false), which also enables
-//! `datafusion.optimizer.use_statistics_registry`.
+//! sit behind `query.puffin_statistics` (default false).
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

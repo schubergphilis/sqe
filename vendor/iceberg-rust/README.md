@@ -13,6 +13,10 @@ Built from these layers, in this order:
    Parquet 59), merged into that tree in one merge commit. Every apache backport the old
    README listed (rounds 1 to 3, and #3277, #3516, #3454, #3145, #3354, #3107, #3267,
    #3341, #3342) is part of this base, so the backports are gone.
+   On top of it, apache **`6c9739191`** (#3257, Bump to Arrow 60) is merged for the
+   DataFusion 56 / Arrow 60 upgrade: the dependency versions and the page-index reader
+   port (`arrow/reader/row_filter.rs`, `expr/visitors/page_index_evaluator.rs`). The
+   commits between `b879b9626` and `6c9739191` are not taken.
 3. **Open apache PRs, applied at a pinned PR tip** until they merge upstream:
 
    | PR | Tip | What |

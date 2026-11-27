@@ -144,6 +144,13 @@ impl ResultCache {
             Some(scope) => format!("{context}:scope={}", scope.digest()),
             None => context,
         };
+        // `element_at` on a map answers differently per protocol, so Trino
+        // and Flight results never share an entry.
+        let context = if session.is_trino_protocol() {
+            format!("{context}:trino")
+        } else {
+            context
+        };
         Self::cache_key(&context, session.access_token().expose())
     }
 

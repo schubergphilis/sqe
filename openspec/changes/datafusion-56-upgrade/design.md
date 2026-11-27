@@ -96,15 +96,32 @@ session builders (`session_tuning.rs`, `session_context.rs`, the CLI's
   `[]` for an absent key, `[NULL]` for a present key with a NULL value.
 - Trino HTTP sessions keep the override and get NULL for an absent key.
 
-The session needs to know its protocol at function resolution. Preferred: the
-Trino frontend sets a session option (an SQE config extension, for example
-`sqe.function_dialect = 'trino'`) and the override dispatches on it, so the
-cached `SessionContext` stays shared and no second function registry is built
-per protocol. Alternative: register the override only when building a Trino
-session; simpler, but it forks the session cache by protocol. The array form
-of `element_at` (1-based index, which DataFusion's map function rejects) is
-kept on both protocols, since DataFusion has no array `element_at` to defer
-to.
+The session option does not work: the two forms return different types (the
+value against a list of the value), and DataFusion resolves a function's
+return type without the session config. So there are two functions, both
+registered in every session:
+
+- `element_at` returns DataFusion's `map_extract` shape on a map.
+- `trino_element_at` returns the value, NULL for an absent key.
+
+The Trino front door (`WireDialect::Trino`) renames an unqualified
+`element_at` call to `trino_element_at`, after the `_colN` aliasing so column
+names stay the same on every protocol. The Trino adapter marks its requests
+on a per-request clone of the session (`Session::with_trino_protocol`), and
+the engine's front door picks the Trino dialect for a marked session, so the
+rename also reaches the time-travel text the Trino server passes on raw. The
+result cache keys on the marker, so a Trino and a Flight result for the same
+text never share an entry. Hive and Athena view bodies are Presto SQL and go
+through the Trino door, so they keep Trino semantics on every protocol, as
+does a view created over Trino, which stores the renamed call.
+
+The array form of `element_at` (1-based index, negative from the end, which
+DataFusion's map function rejects) is the same in both functions, since
+DataFusion has no array `element_at` to defer to. Both cast the probe key to
+the map's key type, as `map_extract`'s coercion does.
+
+Policy expressions are parsed by a plain DataFusion context and keep
+DataFusion's `element_at`, as they already did on 55.
 
 This is a user-visible change for Flight SQL clients that call `element_at`
 on maps today, and it goes in the changelog.
@@ -159,8 +176,13 @@ log line that it is ignored.
 
 - Does any crate besides DataFusion and arrow still pin zstd 0.13
   (apache-avro 0.21 through iceberg)? Answered by the first task.
+  Yes: with Arrow 60 in, `cargo tree -i zstd@0.13.4` still lists
+  apache-avro 0.22 and the vendored iceberg crate, so `vendor/zstd` stays.
 - Has upstream datafusion-iceberg moved to DataFusion 56, or do we bump it in
-  place?
+  place? Bumped in place; the only source change is the `scan` projection
+  type. The vendored iceberg-rust takes apache `6c9739191` (Bump to Arrow 60)
+  on top of `b879b9626`.
 - Where does the protocol marker for `element_at` live: a session config
   extension set by the Trino frontend, or protocol-specific registration?
-  Settled before task 6.1.
+  Neither: a front-door rename to `trino_element_at` on a session the Trino
+  adapter marks (see "`element_at` semantics follow the protocol").
