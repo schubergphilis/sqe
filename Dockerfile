@@ -100,7 +100,7 @@ RUN --mount=type=cache,id=sqe-cargo-registry-${TARGETARCH},sharing=locked,target
 
 # Digest-pinned; Renovate bumps the runtime independently of builder tooling.
 # Keep this digest in lockstep with Dockerfile.ci.
-FROM cgr.dev/chainguard/glibc-dynamic@sha256:ae815f889199ee018b0072f05939ecef65b1b3a831d1c768fa82d1860f889942 AS runtime-base
+FROM cgr.dev/chainguard/glibc-dynamic@sha256:a96ba3c8d5ffc646e1092c03d72000b5e2ccd9f6cda695d6342a0e31ce4d52ee AS runtime-base
 
 USER 65532
 
