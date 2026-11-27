@@ -146,6 +146,7 @@ pub async fn run_comparison(
             status,
             sqe_result.as_deref().ok(),
             trino_result.as_deref().ok(),
+            values::values_are_comparable(&raw_sql),
         );
         if let Some(diff) = &value_diff {
             info!("  {} value diff: {}", query_name, diff);

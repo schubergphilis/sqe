@@ -26,6 +26,12 @@ FROM
     JOIN district d
         ON d.d_w_id = c.c_w_id
         AND d.d_id = c.c_d_id
+-- Every customer starts at the TPC-C initial balance of -10.00, so the
+-- customer key breaks the tie: without it each engine may return a
+-- different 100 customers.
 ORDER BY
-    c.c_balance ASC
+    c.c_balance ASC,
+    c.c_w_id,
+    c.c_d_id,
+    c.c_id
 LIMIT 100;

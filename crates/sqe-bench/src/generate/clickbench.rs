@@ -220,12 +220,11 @@ const SEEDED_USER_ID_STRIDE: usize = 199;
 /// a non-empty "SearchPhrase").
 const GOOGLE_TITLE_STRIDE: usize = 211;
 
-/// q27 needs a CounterID with COUNT(*) > 100000 (reachable at full
-/// 100M-row dataset scale with a ~1% hot counter) and q42 needs a CounterID
-/// with more than 10 distinct UserIDs. 62 is the busiest counter in the
-/// real dataset.
+/// q27 needs a CounterID with COUNT(*) > 100000 and q42 one with more than
+/// 10 distinct UserIDs. 62, the busiest counter in the real dataset, is the
+/// top-ranked hot counter (see [`HotDim::Counter`]): ~1.7% of rows, so q27
+/// finds it from about SF 60 (6M rows) up and is empty below that.
 const HOT_COUNTER_ID: i32 = 62;
-const HOT_COUNTER_STRIDE: usize = 100;
 
 /// q28 groups referers by host with HAVING COUNT(*) > 100000; concentrate
 /// ~1% of referers on a single dedicated host so one hot host group exists.
@@ -235,6 +234,99 @@ const HOT_REFERER_STRIDE: usize = 101;
 /// q39 probes "UTMSource" <> ''; ~1% of rows carry a UTM tag.
 const UTM_SOURCES: &[&str] = &["google_ads", "yandex_direct", "newsletter", "partner_blog"];
 const UTM_SOURCE_STRIDE: usize = 103;
+
+// ---------------------------------------------------------------------------
+// Ranked heavy hitters
+// ---------------------------------------------------------------------------
+//
+// The ranked queries (q08-q38: GROUP BY ... ORDER BY <metric> DESC LIMIT 10)
+// have one correct answer only when rank 10 and rank 11 differ. On uniform
+// data every group is about the same size, rank 10 ties with rank 11, and two
+// correct engines return different groups, which the Trino comparison reports
+// as a value diff. Real ClickBench data is heavily skewed, so each grouped
+// dimension gets twelve heavy hitters with distinct, well-separated sizes.
+//
+// Rank `k` takes exactly `hot_weight(k)` rows of every `HOT_BLOCK` rows; a
+// row's slot in the block comes from a per-dimension permutation, so the
+// dimensions are independent of each other and of the strided seeds above.
+
+const HOT_RANKS: usize = 12;
+const HOT_BLOCK: usize = 10_000;
+
+/// Rows per [`HOT_BLOCK`] for rank `k`: 168, 156, ... 36; 1,224 in all
+/// (~12% of rows). Neighbouring ranks differ by 120 rows at SF1.
+const fn hot_weight(k: usize) -> usize {
+    12 * (14 - k)
+}
+
+/// A grouped dimension that gets heavy hitters, and the columns its hot rows
+/// pin so that every ranked query over it has a clear cut-off.
+#[derive(Clone, Copy)]
+enum HotDim {
+    /// q15/q16/q18: UserID, with the SearchPhrase and the EventTime minute
+    /// fixed per rank so (UserID, SearchPhrase[, minute]) stays one group.
+    User,
+    /// q08/q09/q37: RegionID; hot rows are downloads (q37 filters on it).
+    Region,
+    /// q31/q36/q42: CounterID; hot rows have SendTiming > 0 (q36).
+    Counter,
+    /// q10/q11/q32: mobile rows with a fixed MobilePhone, model and OS.
+    Mobile,
+    /// q38: (Age, Sex) with Age > 0.
+    Age,
+    /// q30: UserAgent, on rows with ResolutionWidth >= 1024.
+    Agent,
+}
+
+impl HotDim {
+    /// `(multiplier, offset)` of the slot permutation. Each multiplier is
+    /// coprime with [`HOT_BLOCK`], so every aligned block of `HOT_BLOCK` rows
+    /// visits every slot once.
+    const fn permutation(self) -> (usize, usize) {
+        match self {
+            HotDim::User => (1, 0),
+            HotDim::Region => (3, 1_111),
+            HotDim::Counter => (7, 2_222),
+            HotDim::Mobile => (9, 3_333),
+            HotDim::Age => (11, 4_444),
+            HotDim::Agent => (13, 5_555),
+        }
+    }
+}
+
+/// The heavy-hitter rank of row `global` in `dim`, or `None` for an ordinary
+/// row.
+fn hot_rank(global: usize, dim: HotDim) -> Option<usize> {
+    let (mult, offset) = dim.permutation();
+    let mut slot = (global % HOT_BLOCK * mult + offset) % HOT_BLOCK;
+    for k in 0..HOT_RANKS {
+        if slot < hot_weight(k) {
+            return Some(k);
+        }
+        slot -= hot_weight(k);
+    }
+    None
+}
+
+/// UserID of hot rank `k`. Random UserIDs are uniform over i64, so these
+/// never collide with one in practice.
+fn hot_user_id(k: usize) -> i64 {
+    1_000_000_000_000_000_000 + k as i64
+}
+
+/// q22 groups the Google-title rows by SearchPhrase. Those rows get phrase
+/// `1 + k` with weight `13 - k` out of 91, so the 13 phrases have distinct
+/// sizes there too.
+fn google_phrase(global: usize) -> &'static str {
+    let mut slot = (global / GOOGLE_TITLE_STRIDE) % 91;
+    for k in 0..13 {
+        if slot < 13 - k {
+            return SEARCH_PHRASES[1 + k];
+        }
+        slot -= 13 - k;
+    }
+    unreachable!("weights 13..=1 sum to 91")
+}
 
 // ---------------------------------------------------------------------------
 // Seed derivation (consistent with other generators)
@@ -420,31 +512,53 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
         for i in 0..n {
             let global = offset + i;
             let row_id = global as i64;
-            let et = EVENT_TIME_BASE + rng.random_range(0..EVENT_TIME_RANGE);
+            let mut et = EVENT_TIME_BASE + rng.random_range(0..EVENT_TIME_RANGE);
             let ed = EVENT_DATE_BASE + rng.random_range(0..EVENT_DATE_RANGE);
-            // q19: seed the probed UserID into ~0.5% of rows.
-            let uid: i64 = if global % SEEDED_USER_ID_STRIDE == 7 {
-                SEEDED_USER_ID
-            } else {
-                rng.random()
-            };
+            let seeded_user = global % SEEDED_USER_ID_STRIDE == 7;
             // q22: seeded rows get a Google title, a URL without '.google.',
             // and a non-empty SearchPhrase so all three predicates can hold.
             let google_title = global % GOOGLE_TITLE_STRIDE == 11;
+            // The q19 and q22 seeds keep their rows; heavy hitters take the rest.
+            let hot_user = if seeded_user || google_title {
+                None
+            } else {
+                hot_rank(global, HotDim::User)
+            };
+            let hot_region = hot_rank(global, HotDim::Region);
+            let hot_counter = hot_rank(global, HotDim::Counter);
+            let hot_mobile = hot_rank(global, HotDim::Mobile);
+            let hot_age = hot_rank(global, HotDim::Age);
+            let hot_agent = hot_rank(global, HotDim::Agent);
+            // q19: seed the probed UserID into ~0.5% of rows.
+            let uid: i64 = if seeded_user {
+                SEEDED_USER_ID
+            } else {
+                let random = rng.random();
+                hot_user.map_or(random, hot_user_id)
+            };
             let mut search = random_opt_string(&mut rng, SEARCH_PHRASES).to_string();
-            if google_title && search.is_empty() {
-                search = "google search".to_string();
+            if google_title {
+                search = google_phrase(global).to_string();
+            }
+            if let Some(k) = hot_user {
+                search = SEARCH_PHRASES[1 + k % (SEARCH_PHRASES.len() - 1)].to_string();
+                // Minute `k` of the same hour: q18 groups by the minute.
+                et = et - et % 3_600 + k as i64 * 60 + et % 60;
             }
             let adv_eng: i32 = if search.is_empty() {
                 0
             } else {
                 rng.random_range(1..20)
             };
-            let is_mob: i32 = rng.random_range(0..2);
-            let mob_model = if is_mob == 1 {
-                random_opt_string(&mut rng, MOBILE_MODELS).to_string()
+            let is_mob: i32 = if hot_mobile.is_some() {
+                1
             } else {
-                String::new()
+                rng.random_range(0..2)
+            };
+            let mob_model = match hot_mobile {
+                Some(k) => MOBILE_MODELS[1 + k % (MOBILE_MODELS.len() - 1)].to_string(),
+                None if is_mob == 1 => random_opt_string(&mut rng, MOBILE_MODELS).to_string(),
+                None => String::new(),
             };
 
             watch_id.push(row_id.wrapping_add(rng.random::<i32>() as i64));
@@ -457,18 +571,18 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
             good_event.push(1);
             event_time.push(et);
             event_date.push(ed);
-            // q27/q42: a hot counter takes ~1% of rows.
-            counter_id.push(if global.is_multiple_of(HOT_COUNTER_STRIDE) {
-                HOT_COUNTER_ID
-            } else {
-                rng.random_range(1..100_000)
-            });
+            // q27/q42 and the ranked CounterID queries: 62 is rank 0.
+            let counter: i32 = rng.random_range(1..100_000);
+            counter_id.push(hot_counter.map_or(counter, |k| HOT_COUNTER_ID + 1_000 * k as i32));
             client_ip.push(rng.random());
-            region_id.push(rng.random_range(1..10_000));
+            let region: i32 = rng.random_range(1..10_000);
+            region_id.push(hot_region.map_or(region, |k| 229 + k as i32));
             user_id.push(uid);
             counter_class.push(rng.random_range(0..10));
-            os.push(rng.random_range(0..100));
-            user_agent.push(rng.random_range(0..1000));
+            let os_id: i32 = rng.random_range(0..100);
+            os.push(hot_mobile.map_or(os_id, |k| 7 * k as i32));
+            let agent: i32 = rng.random_range(0..1000);
+            user_agent.push(hot_agent.map_or(agent, |k| 1_000 + k as i32));
             url.push(if google_title {
                 // q22 requires "URL" NOT LIKE '%.google.%' on these rows.
                 format!(
@@ -489,7 +603,12 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
             referer_region_id.push(rng.random_range(0..10_000));
             url_category_id.push(rng.random_range(0..1000));
             url_region_id.push(rng.random_range(0..10_000));
-            resolution_width.push(rng.random_range(640..2560));
+            let width: i32 = rng.random_range(640..2560);
+            resolution_width.push(if hot_agent.is_some() {
+                width.max(1024)
+            } else {
+                width
+            });
             resolution_height.push(rng.random_range(480..1440));
             resolution_depth.push(rng.random_range(16..32));
             flash_major.push(rng.random_range(0..32));
@@ -502,10 +621,10 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
             cookie_enable.push(rng.random_range(0..2));
             javascript_enable.push(rng.random_range(0..2));
             is_mobile.push(is_mob);
-            mobile_phone.push(if is_mob == 1 {
-                rng.random_range(1..200)
-            } else {
-                0
+            mobile_phone.push(match hot_mobile {
+                Some(k) => 1 + k as i32,
+                None if is_mob == 1 => rng.random_range(1..200),
+                None => 0,
             });
             mobile_phone_model.push(mob_model);
             params.push(String::new());
@@ -526,7 +645,8 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
             page_charset.push(random_opt_string(&mut rng, PAGE_CHARSETS).to_string());
             code_version.push(rng.random_range(0..100_000_000));
             is_link.push(rng.random_range(0..2));
-            is_download.push(rng.random_range(0..2));
+            let download: i32 = rng.random_range(0..2);
+            is_download.push(if hot_region.is_some() { 1 } else { download });
             is_not_bounce.push(rng.random_range(0..2));
             f_uniq_id.push(rng.random());
             original_url.push(random_url(&mut rng));
@@ -538,8 +658,9 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
             with_hash.push(rng.random_range(0..2));
             hit_color.push(random_opt_string(&mut rng, HIT_COLORS).to_string());
             local_event_time.push(et);
-            age.push(rng.random_range(0..100));
-            sex.push(rng.random_range(0..2));
+            let (row_age, row_sex): (i32, i32) = (rng.random_range(0..100), rng.random_range(0..2));
+            age.push(hot_age.map_or(row_age, |k| 18 + 3 * k as i32));
+            sex.push(hot_age.map_or(row_sex, |k| (k % 2) as i32));
             income.push(rng.random_range(0..8));
             interests.push(rng.random_range(0..1000));
             robotness.push(rng.random_range(0..10));
@@ -552,7 +673,12 @@ fn generate_hits(scale: f64) -> (SchemaRef, super::BatchIterator) {
             social_network.push(random_opt_string(&mut rng, SOCIAL_NETWORKS).to_string());
             social_action.push(random_opt_string(&mut rng, SOCIAL_ACTIONS).to_string());
             http_error.push(0);
-            send_timing.push(rng.random_range(0..5000));
+            let send: i32 = rng.random_range(0..5000);
+            send_timing.push(if hot_counter.is_some() {
+                send.max(1)
+            } else {
+                send
+            });
             dns_timing.push(rng.random_range(0..1000));
             connect_timing.push(rng.random_range(0..1000));
             response_start_timing.push(rng.random_range(0..2000));
@@ -866,6 +992,173 @@ mod tests {
         }
     }
 
+    /// Every ranked `GROUP BY ... ORDER BY <metric> DESC LIMIT n` query in
+    /// the suite has one correct answer only when the metric at rank `n`
+    /// differs from the metric at rank `n + 1`. A tie there lets two correct
+    /// engines return different groups, and the Trino comparison reads that
+    /// as a value diff. Ties inside the top `n` are harmless: the comparison
+    /// ignores row order. Checked at SF1, the scale the comparison runs.
+    #[test]
+    fn ranked_queries_have_one_answer_at_sf1() {
+        use arrow::compute::cast;
+        use std::collections::{HashMap, HashSet};
+
+        let (schema, batches) = generate_hits(1.0);
+        let batches: Vec<RecordBatch> = batches.collect();
+        let int = |name: &str| -> Vec<i64> {
+            let idx = schema.index_of(name).unwrap();
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let c = cast(b.column(idx), &DataType::Int64).unwrap();
+                    let c = c.as_any().downcast_ref::<Int64Array>().unwrap();
+                    c.values().to_vec()
+                })
+                .collect()
+        };
+        let text = |name: &str| -> Vec<String> {
+            let idx = schema.index_of(name).unwrap();
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let c = b
+                        .column(idx)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    c.iter()
+                        .map(|v| v.unwrap_or_default().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let uid = int("UserID");
+        let region = int("RegionID");
+        let counter = int("CounterID");
+        let phone = int("MobilePhone");
+        let is_mobile = int("IsMobile");
+        let os = int("OS");
+        let agent = int("UserAgent");
+        let width = int("ResolutionWidth");
+        let engine = int("SearchEngineID");
+        let download = int("IsDownload");
+        let send = int("SendTiming");
+        let age = int("Age");
+        let sex = int("Sex");
+        let interests = int("Interests");
+        let minute: Vec<i64> = int("EventTime").iter().map(|t| t / 60 % 60).collect();
+        let model = text("MobilePhoneModel");
+        let phrase = text("SearchPhrase");
+        let url = text("URL");
+        let title = text("Title");
+        let language = text("BrowserLanguage");
+        let country = text("BrowserCountry");
+        let network = text("SocialNetwork");
+        let action = text("SocialAction");
+        let utm = text("UTMSource");
+
+        #[derive(Clone, Copy)]
+        enum Metric {
+            Count,
+            Users,
+        }
+        let mut ties = Vec::new();
+        let mut check = |query: &str,
+                         metric: Metric,
+                         having_users: usize,
+                         key: &dyn Fn(usize) -> Option<String>| {
+            let mut groups: HashMap<String, (usize, HashSet<i64>)> = HashMap::new();
+            for (row, user) in uid.iter().enumerate() {
+                if let Some(k) = key(row) {
+                    let g = groups.entry(k).or_default();
+                    g.0 += 1;
+                    g.1.insert(*user);
+                }
+            }
+            let mut metrics: Vec<usize> = groups
+                .values()
+                .filter(|g| g.1.len() > having_users)
+                .map(|g| match metric {
+                    Metric::Count => g.0,
+                    Metric::Users => g.1.len(),
+                })
+                .collect();
+            metrics.sort_unstable_by(|a, b| b.cmp(a));
+            if metrics.len() > 10 && metrics[9] == metrics[10] {
+                ties.push(format!(
+                    "{query}: ranks 10 and 11 tie at {} ({} groups)",
+                    metrics[9],
+                    metrics.len()
+                ));
+            }
+        };
+        use Metric::{Count, Users};
+        let any = |k: String| Some(k);
+        check("q08", Users, 0, &|r| any(region[r].to_string()));
+        check("q09", Count, 0, &|r| any(region[r].to_string()));
+        check("q10", Users, 0, &|r| {
+            (!model[r].is_empty()).then(|| model[r].clone())
+        });
+        check("q11", Users, 0, &|r| {
+            (!model[r].is_empty()).then(|| format!("{}|{}", phone[r], model[r]))
+        });
+        check("q12", Count, 0, &|r| {
+            (!phrase[r].is_empty()).then(|| phrase[r].clone())
+        });
+        check("q13", Users, 0, &|r| {
+            (!phrase[r].is_empty()).then(|| phrase[r].clone())
+        });
+        check("q14", Count, 0, &|r| {
+            (!phrase[r].is_empty()).then(|| format!("{}|{}", engine[r], phrase[r]))
+        });
+        check("q15", Count, 0, &|r| any(uid[r].to_string()));
+        check("q16", Count, 0, &|r| {
+            any(format!("{}|{}", uid[r], phrase[r]))
+        });
+        check("q18", Count, 0, &|r| {
+            any(format!("{}|{}|{}", uid[r], minute[r], phrase[r]))
+        });
+        check("q21", Count, 0, &|r| {
+            (url[r].contains("google") && !phrase[r].is_empty()).then(|| phrase[r].clone())
+        });
+        check("q22", Count, 0, &|r| {
+            (title[r].contains("Google") && !url[r].contains(".google.") && !phrase[r].is_empty())
+                .then(|| phrase[r].clone())
+        });
+        check("q30", Users, 0, &|r| {
+            (width[r] >= 1024).then(|| agent[r].to_string())
+        });
+        check("q31", Count, 0, &|r| any(counter[r].to_string()));
+        check("q32", Count, 0, &|r| {
+            (is_mobile[r] == 1).then(|| os[r].to_string())
+        });
+        check("q33", Users, 0, &|r| any(language[r].clone()));
+        check("q34", Users, 0, &|r| any(country[r].clone()));
+        check("q35", Count, 0, &|r| {
+            (!network[r].is_empty()).then(|| format!("{}|{}", network[r], action[r]))
+        });
+        check("q36", Count, 0, &|r| {
+            (send[r] > 0).then(|| counter[r].to_string())
+        });
+        check("q37", Count, 0, &|r| {
+            (download[r] == 1).then(|| region[r].to_string())
+        });
+        check("q38", Count, 0, &|r| {
+            (age[r] > 0).then(|| format!("{}|{}", age[r], sex[r]))
+        });
+        check("q39", Count, 0, &|r| {
+            (!utm[r].is_empty()).then(|| utm[r].clone())
+        });
+        check("q42", Users, 10, &|r| {
+            (interests[r] > 0).then(|| counter[r].to_string())
+        });
+        assert!(
+            ties.is_empty(),
+            "ranked queries without one answer:\n{}",
+            ties.join("\n")
+        );
+    }
+
     #[test]
     fn seeded_literals_match_all_six_probed_query_patterns() {
         use arrow_array::Array as _;
@@ -969,7 +1262,7 @@ mod tests {
         //      AND SearchPhrase <> ''
         assert!(q22_rows > 0, "no row satisfies all three q22 predicates");
         // q27: a hot CounterID concentrates rows so HAVING COUNT(*) > 100000
-        // is reachable at full dataset scale (~1% of all rows)
+        // is reachable at large scale (~1.7% of all rows, from about SF 60)
         assert!(
             hot_counter_rows >= total / 200,
             "hot CounterID holds {hot_counter_rows} rows, expected >= 0.5%"

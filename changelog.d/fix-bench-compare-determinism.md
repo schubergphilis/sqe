@@ -1,0 +1,5 @@
+### Fixed
+
+- Benchmarks: the Trino value comparison no longer reports differences between two correct answers
+
+    Several ranked queries had more than one correct result, so SQE and Trino could both be right and still differ. TPC-C `customer_balance` and `payment` and TPC-E `trade_result` now order on every projected column the sort key leaves open. The ClickBench generator gives every ranked dimension twelve heavy hitters with distinct sizes, so rank 10 and rank 11 always differ; a unit test checks the cut-off for every ranked query at SF1. ClickBench q17 (LIMIT without ORDER BY) is compared on row count only, through a `-- compare: row-count` header. The Trino client sends `X-Trino-Client-Capabilities: PARAMETRIC_DATETIME`, so Trino returns `timestamp(6)` values with all six digits instead of rounding them to milliseconds. q27 and q28 are recorded as expected-empty at SF1, where no group can pass `HAVING COUNT(*) > 100000`. The ClickBench data changes, so ClickBench timings from before this change are not comparable with timings after it.

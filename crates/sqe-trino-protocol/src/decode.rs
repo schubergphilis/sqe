@@ -509,6 +509,21 @@ mod tests {
         assert!(matches!(err, DecodeError::Value { .. }), "{err}");
     }
 
+    /// With `PARAMETRIC_DATETIME` Trino renders `timestamp(6)` with all six
+    /// fractional digits; none may be lost on the way to Arrow.
+    #[test]
+    fn microsecond_timestamps_keep_every_digit() {
+        let cols = [col("ts", "timestamp(6)")];
+        let rows = vec![vec![json!("2026-06-10 01:20:56.371200")]];
+        let batch = rows_to_record_batch(&cols, &rows).unwrap();
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(ts.value(0) % 1_000_000, 371_200);
+    }
+
     #[test]
     fn timestamps_and_dates_decode_to_arrow_temporal_types() {
         let cols = [
