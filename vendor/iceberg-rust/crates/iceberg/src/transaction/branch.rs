@@ -24,13 +24,12 @@
 //! Both create and drop operations are exposed as `TransactionAction` implementations,
 //! so they participate in the standard commit-with-retry pipeline.
 
-use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::table::Table;
-use crate::transaction::action::{ActionCommit, TransactionAction};
+use crate::transaction::action::{ActionCommit, StatelessAction};
 use crate::transaction::Transaction;
 use crate::{Error, ErrorKind, Result, TableRequirement, TableUpdate};
 
@@ -41,6 +40,7 @@ use crate::{Error, ErrorKind, Result, TableRequirement, TableUpdate};
 ///
 /// `retention` defaults to `SnapshotRetention::Branch` with all fields `None`,
 /// which means the engine falls back to table-level expire properties.
+#[derive(Clone)]
 pub struct CreateBranchAction {
     name: String,
     snapshot_id: Option<i64>,
@@ -80,8 +80,8 @@ impl CreateBranchAction {
 }
 
 #[async_trait]
-impl TransactionAction for CreateBranchAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+impl StatelessAction for CreateBranchAction {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         // Reject tag-style retention: branches must carry Branch retention.
         if let Some(SnapshotRetention::Tag { .. }) = &self.retention {
             return Err(Error::new(
@@ -145,6 +145,7 @@ impl TransactionAction for CreateBranchAction {
 ///
 /// Tags are immutable labels on a single snapshot. Repeated commits to the
 /// same tag name with `create_or_replace = true` overwrite the previous tag.
+#[derive(Clone)]
 pub struct CreateTagAction {
     name: String,
     snapshot_id: Option<i64>,
@@ -183,8 +184,8 @@ impl CreateTagAction {
 }
 
 #[async_trait]
-impl TransactionAction for CreateTagAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+impl StatelessAction for CreateTagAction {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         let existing = table.metadata().snapshot_for_ref(&self.name);
         if existing.is_some() && !self.create_or_replace {
             return Err(Error::new(
@@ -240,6 +241,7 @@ impl TransactionAction for CreateTagAction {
 ///
 /// Removing the `main` branch is not allowed; the engine rejects it before
 /// the catalog round-trip.
+#[derive(Clone)]
 pub struct RemoveRefAction {
     name: String,
     if_exists: bool,
@@ -262,8 +264,8 @@ impl RemoveRefAction {
 }
 
 #[async_trait]
-impl TransactionAction for RemoveRefAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+impl StatelessAction for RemoveRefAction {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         if self.name == MAIN_BRANCH {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
@@ -297,6 +299,7 @@ impl TransactionAction for RemoveRefAction {
 /// table, so the rebase in `Transaction::do_commit` cannot turn a concurrent
 /// change to `main` into a silent overwrite: a moved `main` is a
 /// `PreconditionFailed` error, never a retry onto the new head.
+#[derive(Clone)]
 pub struct PublishBranchAction {
     branch: String,
     expected_main: Option<i64>,
@@ -314,8 +317,8 @@ impl PublishBranchAction {
 }
 
 #[async_trait]
-impl TransactionAction for PublishBranchAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+impl StatelessAction for PublishBranchAction {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         if self.branch == MAIN_BRANCH {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
@@ -426,7 +429,8 @@ mod tests {
         CreateBranchAction, CreateTagAction, PublishBranchAction, RemoveRefAction,
     };
     use crate::transaction::tests::make_v2_table;
-    use crate::transaction::{Transaction, TransactionAction};
+    use crate::transaction::action::test_commit::CommitOnce;
+    use crate::transaction::Transaction;
     use crate::{ErrorKind, TableRequirement};
 
     #[test]

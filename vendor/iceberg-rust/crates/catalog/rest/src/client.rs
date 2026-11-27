@@ -17,32 +17,17 @@
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
 
 use iceberg::{Error, ErrorKind, Result};
 use opentelemetry::propagation::Injector;
 use reqwest::header::HeaderMap;
-use reqwest::{Client, IntoUrl, Method, Request, RequestBuilder};
+use reqwest::{Client, IntoUrl, Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use tracing::{Instrument, info_span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::RestCatalogConfig;
-
-/// Writes W3C trace-context headers into an outgoing request.
-struct HeaderInjector<'a>(&'a mut HeaderMap);
-
-impl Injector for HeaderInjector<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-            reqwest::header::HeaderValue::from_str(&value),
-        ) {
-            self.0.insert(name, value);
-        }
-    }
-}
-use crate::auth::{AuthSession, NoopSession};
+use crate::auth::{AuthSession, UnauthorizedAction};
 use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 
@@ -58,12 +43,6 @@ pub struct HttpClient {
     extra_headers: HeaderMap,
     /// Whether to disable header redaction in error logs (defaults to false for security).
     disable_header_redaction: bool,
-    /// Authenticates everything this client sends. A client handed to an
-    /// [`AuthManager`] carries no authentication, since that is what the
-    /// manager is about to create.
-    ///
-    /// [`AuthManager`]: crate::auth::AuthManager
-    auth_session: Arc<dyn AuthSession>,
 }
 
 impl Debug for HttpClient {
@@ -81,30 +60,13 @@ impl Debug for HttpClient {
 }
 
 impl HttpClient {
-    /// The same client authenticating with `auth_session` instead: a derived
-    /// auth session reuses the connection pool and headers of the client it
-    /// came from, carrying its own authentication.
-    pub fn with_auth_session(&self, auth_session: Arc<dyn AuthSession>) -> Self {
-        Self {
-            auth_session,
-            ..self.clone()
-        }
-    }
-
-    /// The same client with no authentication, for the requests that must not
-    /// carry it — a session refreshing its own token over the client it
-    /// authenticates would otherwise recurse.
-    pub fn without_auth_session(&self) -> Self {
-        self.with_auth_session(Arc::new(NoopSession))
-    }
-
-    /// Sends a form-encoded POST and returns the response status and body,
+    /// Sends an unauthenticated form-encoded POST and returns the response,
     /// which is what an [`AuthManager`] needs to exchange a credential for a
-    /// token. Only `headers` are sent; the catalog's own extra headers are
-    /// not merged in.
+    /// token.
     ///
-    /// Like every request, it carries this client's session; call
-    /// [`Self::without_auth_session`] first to send it unauthenticated.
+    /// Only `headers` are sent: neither the catalog's extra headers nor
+    /// any session's authentication is applied, so a token request carries
+    /// exactly the credentials its caller puts into `headers` or `form`.
     ///
     /// [`AuthManager`]: crate::auth::AuthManager
     pub async fn post_form(
@@ -125,7 +87,7 @@ impl HttpClient {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        self.auth_session.authenticate(&mut request).await?;
+
         let response = self.client.execute(request.into_inner()).await?;
         HttpResponse::read(response).await
     }
@@ -136,7 +98,6 @@ impl HttpClient {
             client: cfg.client(),
             extra_headers: cfg.extra_headers()?,
             disable_header_redaction: cfg.disable_header_redaction(),
-            auth_session: Arc::new(NoopSession),
         })
     }
 
@@ -154,33 +115,29 @@ impl HttpClient {
             client: cfg.client(),
             extra_headers,
             disable_header_redaction: cfg.disable_header_redaction(),
-            auth_session: self.auth_session,
         })
     }
 
-    /// Testing only: the session authenticating this client's requests.
+    /// Testing only: the bearer token `session` would attach.
     #[cfg(test)]
-    pub(crate) fn auth_session(&self) -> &Arc<dyn AuthSession> {
-        &self.auth_session
+    pub(crate) async fn token(&self, auth_session: &dyn AuthSession) -> Option<String> {
+        self.bearer_token(auth_session).await.ok().flatten()
     }
 
-    /// Testing only: the bearer token `session` would attach.
+    /// SQE PATCH (embedded OAuth2 views): the bearer token `auth_session`
+    /// would attach, with authentication errors (a failed exchange) passed on.
     ///
     /// Authenticates a throwaway request (never sent) and reads the header
     /// back, so it works for any [`AuthSession`].
-    #[cfg(test)]
-    pub(crate) async fn token(&self) -> Option<String> {
-        self.bearer_token().await.ok().flatten()
-    }
-
-    /// SQE PATCH (embedded OAuth2 views): the bearer token `session` would
-    /// attach, with authentication errors (a failed exchange) passed on.
-    pub(crate) async fn bearer_token(&self) -> Result<Option<String>> {
+    pub(crate) async fn bearer_token(
+        &self,
+        auth_session: &dyn AuthSession,
+    ) -> Result<Option<String>> {
         let mut request = HttpRequest::build(
             self.client
                 .request(Method::GET, "http://localhost/token-probe"),
         )?;
-        self.auth_session.authenticate(&mut request).await?;
+        auth_session.authenticate(&mut request).await?;
         let request = request.into_inner();
         Ok(request
             .headers()
@@ -190,15 +147,25 @@ impl HttpClient {
             .map(str::to_string))
     }
 
-    /// SQE PATCH (embedded OAuth2 views): `token` drew a 401; let the session
-    /// drop it. `true` when a retry with a fresh token can succeed.
-    pub(crate) async fn bearer_token_rejected(&self, token: &str) -> Result<bool> {
+    /// SQE PATCH (embedded OAuth2 views): `token` drew a 401 on a request
+    /// sent outside this client; let `auth_session` drop it. `true` when a
+    /// retry with a fresh token can succeed.
+    pub(crate) async fn bearer_token_rejected(
+        &self,
+        auth_session: &dyn AuthSession,
+        token: &str,
+    ) -> Result<bool> {
         let request = HttpRequest::build(
             self.client
                 .request(Method::GET, "http://localhost/token-probe")
                 .bearer_auth(token),
         )?;
-        self.auth_session.on_unauthorized(&request).await
+        let response =
+            HttpResponse::new(http::StatusCode::UNAUTHORIZED, HeaderMap::new(), Vec::new());
+        Ok(matches!(
+            auth_session.on_unauthorized(&request, &response).await?,
+            UnauthorizedAction::Retry
+        ))
     }
 
     #[inline]
@@ -208,63 +175,101 @@ impl HttpClient {
             .headers(self.extra_headers.clone())
     }
 
-    /// Sends `request` to the Iceberg REST catalog, authenticated by this
-    /// client's session.
-    pub(crate) async fn query_catalog(&self, request: HttpRequest) -> Result<HttpResponse> {
-        // A request with a streaming body cannot be replayed; it gets no retry.
-        let retry = request.try_clone();
-        let (response, sent) = self.send_throttled(request).await?;
-        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+    /// Sends `request` to the Iceberg REST catalog, authenticated by
+    /// `auth_session`.
+    ///
+    /// When the catalog answers `401` or `419`, the session's
+    /// [`AuthSession::on_unauthorized`] decides whether the request is
+    /// authenticated again and sent once more.
+    pub(crate) async fn query_catalog(
+        &self,
+        auth_session: &dyn AuthSession,
+        request: HttpRequest,
+    ) -> Result<HttpResponse> {
+        // Sending consumes the request, so the copies a rejection needs are
+        // made up front. A copy shares the body's buffer and copies only the
+        // URL and headers. `None` for a streaming body, which cannot be sent
+        // twice.
+        let unauthenticated = request.try_clone();
+        // SQE PATCH (catalog-429): each attempt is throttle-aware; `sent` is
+        // the last request that went out, paired for the session to inspect.
+        let (response, sent) = self.send_throttled(auth_session, request).await?;
+        let retryable = unauthenticated.zip(sent);
+
+        let Some((unauthenticated, sent)) = retryable else {
+            return Ok(response);
+        };
+        if !rejects_authentication(response.status()) {
             return Ok(response);
         }
-        match retry {
-            Some(retry) if self.auth_session.on_unauthorized(&sent).await? => {
-                Ok(self.send_throttled(retry).await?.0)
+        let action = auth_session
+            .on_unauthorized(&sent, &response)
+            .await
+            .map_err(|err| err.with_context("status", response.status().to_string()))?;
+        match action {
+            UnauthorizedAction::Fail => Ok(response),
+            UnauthorizedAction::Retry => {
+                Ok(self.send_throttled(auth_session, unauthenticated).await?.0)
             }
-            _ => Ok(response),
         }
     }
 
-    /// SQE PATCH (catalog-429): sends `request`, replaying it while the
-    /// catalog answers 429 Too Many Requests. Snowflake Horizon throttles a
-    /// burst of `loadTable` calls (ATTACH loads a namespace concurrently) and
-    /// a throttled table used to vanish from the attach. A 429 means the
-    /// server did not process the request, so a replay is safe even for a
-    /// commit. Waits `Retry-After` seconds when given (capped), else backs off
-    /// exponentially; gives up after `MAX_429_RETRIES` and returns the 429.
-    async fn send_throttled(&self, request: HttpRequest) -> Result<(HttpResponse, HttpRequest)> {
+    /// SQE PATCH (catalog-429): authenticates and sends `request`, replaying
+    /// it while the catalog answers 429 Too Many Requests. Snowflake Horizon
+    /// throttles a burst of `loadTable` calls (ATTACH loads a namespace
+    /// concurrently) and a throttled table used to vanish from the attach. A
+    /// 429 means the server did not process the request, so a replay is safe
+    /// even for a commit. Every replay is authenticated again (a fresh token
+    /// or signature). Waits `Retry-After` seconds when given (capped), else
+    /// backs off exponentially; gives up after `MAX_429_RETRIES` and returns
+    /// the 429. Also returns a copy of the request as last sent, `None` for a
+    /// streaming body.
+    async fn send_throttled(
+        &self,
+        auth_session: &dyn AuthSession,
+        request: HttpRequest,
+    ) -> Result<(HttpResponse, Option<HttpRequest>)> {
         let mut next = request.try_clone();
-        let (mut response, mut sent) = self.send_authenticated(request).await?;
+        let request = self.authenticate(auth_session, request).await?;
+        let mut sent = request.try_clone();
+        let mut response = self.send(request).await?;
         let mut attempt = 0u32;
-        while response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && attempt < MAX_429_RETRIES
+        while response.status() == http::StatusCode::TOO_MANY_REQUESTS && attempt < MAX_429_RETRIES
         {
             let Some(request) = next else { break };
             next = request.try_clone();
             tokio::time::sleep(throttle_delay(response.headers(), attempt)).await;
             attempt += 1;
-            (response, sent) = self.send_authenticated(request).await?;
+            let request = self.authenticate(auth_session, request).await?;
+            sent = request.try_clone();
+            response = self.send(request).await?;
         }
         Ok((response, sent))
     }
 
-    /// Authenticates and sends `request`, returning the response together
-    /// with the headers that went out, so a 401 can be matched to its token.
-    async fn send_authenticated(&self, mut request: HttpRequest) -> Result<(HttpResponse, HttpRequest)> {
+    /// Authenticates `request` with `auth_session` and applies the extra
+    /// headers.
+    async fn authenticate(
+        &self,
+        auth_session: &dyn AuthSession,
+        mut request: HttpRequest,
+    ) -> Result<HttpRequest> {
         // Authenticate first, then apply extra headers, so a configured
-        // `header.authorization` keeps overriding a token (unchanged behavior).
-        self.auth_session.authenticate(&mut request).await?;
-        let mut request = request.into_inner();
+        // `header.authorization` keeps overriding a token.
+        auth_session.authenticate(&mut request).await?;
         request.headers_mut().extend(self.extra_headers.clone());
-        let mut sent = Request::new(request.method().clone(), request.url().clone());
-        *sent.headers_mut() = request.headers().clone();
+        Ok(request)
+    }
+
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let mut request = request.into_inner();
         // SQE PATCH (sqe#803): read by the 401 warning below.
         let authorization_sent = request
             .headers()
             .contains_key(reqwest::header::AUTHORIZATION);
 
         // SQE PATCH (observability): one client span per catalog call, and
-        // the W3C `traceparent` of the current trace on the wire, so Polaris
+        // the W3C `traceparent` of the current trace on the wire, so catalog
         // requests correlate with the SQE query that caused them.
         let span = info_span!(
             "iceberg.rest.request",
@@ -276,7 +281,7 @@ impl HttpClient {
             error.type = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-        let response = async move {
+        async move {
             let context = tracing::Span::current().context();
             opentelemetry::global::get_text_map_propagator(|propagator| {
                 propagator.inject_context(&context, &mut HeaderInjector(request.headers_mut()));
@@ -322,14 +327,35 @@ impl HttpClient {
             }
         }
         .instrument(span)
-        .await?;
-        Ok((response, HttpRequest::new(sent)))
+        .await
     }
 
     /// Returns whether header redaction is disabled for this client.
     pub(crate) fn disable_header_redaction(&self) -> bool {
         self.disable_header_redaction
     }
+}
+
+/// SQE PATCH (observability): writes W3C trace-context headers into an
+/// outgoing request.
+struct HeaderInjector<'a>(&'a mut HeaderMap);
+
+impl Injector for HeaderInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&value),
+        ) {
+            self.0.insert(name, value);
+        }
+    }
+}
+
+/// Whether `status` rejects a request's authentication: `401`, or `419`, which
+/// the Iceberg REST spec allows for an expired token (`http` names no constant
+/// for it).
+fn rejects_authentication(status: http::StatusCode) -> bool {
+    status == http::StatusCode::UNAUTHORIZED || status.as_u16() == 419
 }
 
 /// Deserializes a catalog response into the given [`DeserializeOwned`] type.
@@ -447,19 +473,226 @@ fn throttle_delay(headers: &HeaderMap, attempt: u32) -> std::time::Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
     use super::*;
 
+    /// Appends `x-attempt: <n>` on its n-th authentication and answers each
+    /// rejection with `answer`, recording the `x-attempt` values of the
+    /// requests it is handed.
     #[derive(Debug)]
-    struct StaticSession;
+    struct RecordingSession {
+        attempts: AtomicUsize,
+        answer: fn() -> Result<UnauthorizedAction>,
+        rejected: Mutex<Vec<Vec<String>>>,
+    }
 
-    #[async_trait::async_trait]
-    impl AuthSession for StaticSession {
+    impl RecordingSession {
+        fn answering(answer: fn() -> Result<UnauthorizedAction>) -> Self {
+            Self {
+                attempts: AtomicUsize::new(0),
+                answer,
+                rejected: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AuthSession for RecordingSession {
         async fn authenticate(&self, request: &mut HttpRequest) -> Result<()> {
-            request
-                .headers_mut()
-                .insert("authorization", "Bearer tok".parse().unwrap());
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            request.headers_mut().append("x-attempt", attempt.into());
             Ok(())
         }
+
+        async fn on_unauthorized(
+            &self,
+            request: &HttpRequest,
+            _response: &HttpResponse,
+        ) -> Result<UnauthorizedAction> {
+            self.rejected.lock().unwrap().push(
+                request
+                    .headers()
+                    .get_all("x-attempt")
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect(),
+            );
+            (self.answer)()
+        }
+    }
+
+    fn test_client(server: &mockito::ServerGuard) -> HttpClient {
+        HttpClient::new(&RestCatalogConfig::builder().uri(server.url()).build()).unwrap()
+    }
+
+    /// `GET /v1/namespaces` answering with `status`, expecting `hits` requests.
+    async fn rejecting_mock(
+        server: &mut mockito::ServerGuard,
+        status: usize,
+        hits: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", "/v1/namespaces")
+            .with_status(status)
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    fn list_namespaces(client: &HttpClient, server: &mockito::ServerGuard) -> HttpRequest {
+        HttpRequest::build(client.request(Method::GET, format!("{}/v1/namespaces", server.url())))
+            .unwrap()
+    }
+
+    /// The catalog rejects the first attempt with `status`: the session is
+    /// asked, and the request is authenticated again and sent once more.
+    async fn assert_rejected_request_is_sent_once_more(status: usize) {
+        let mut server = mockito::Server::new_async().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_server = seen.clone();
+        let mock = server
+            .mock("POST", "/v1/namespaces")
+            .match_body(r#"{"namespace": ["ns"]}"#)
+            .with_status_code_from_request(move |request| {
+                let attempts: Vec<String> = request
+                    .header("x-attempt")
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect();
+                let status = if attempts == ["2"] { 200 } else { status };
+                seen_by_server.lock().unwrap().push(attempts);
+                status
+            })
+            .expect(2)
+            .create_async()
+            .await;
+        let client = test_client(&server);
+        let session = RecordingSession::answering(|| Ok(UnauthorizedAction::Retry));
+
+        let request = HttpRequest::build(
+            client
+                .request(Method::POST, format!("{}/v1/namespaces", server.url()))
+                .body(r#"{"namespace": ["ns"]}"#),
+        )
+        .unwrap();
+        let response = client.query_catalog(&session, request).await.unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        // The second attempt is authenticated from the request as it was
+        // before the first authentication.
+        assert_eq!(*seen.lock().unwrap(), vec![vec!["1"], vec!["2"]]);
+        assert_eq!(*session.rejected.lock().unwrap(), vec![vec!["1"]]);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_unauthorized_request_is_authenticated_again_and_sent_once_more() {
+        assert_rejected_request_is_sent_once_more(401).await;
+    }
+
+    #[tokio::test]
+    async fn test_authentication_timeout_request_is_authenticated_again_and_sent_once_more() {
+        assert_rejected_request_is_sent_once_more(419).await;
+    }
+
+    #[tokio::test]
+    async fn test_second_rejection_is_returned_without_asking_again() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 401, 2).await;
+        let client = test_client(&server);
+        let session = RecordingSession::answering(|| Ok(UnauthorizedAction::Retry));
+
+        let response = client
+            .query_catalog(&session, list_namespaces(&client, &server))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+        assert_eq!(*session.rejected.lock().unwrap(), vec![vec!["1"]]);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_rejected_request_is_returned_by_a_session_without_hook() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 401, 1).await;
+        let client = test_client(&server);
+
+        let response = client
+            .query_catalog(&crate::auth::NoopSession, list_namespaces(&client, &server))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_forbidden_request_is_returned_without_hook() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 403, 1).await;
+        let client = test_client(&server);
+        let session = RecordingSession::answering(|| Ok(UnauthorizedAction::Retry));
+
+        let response = client
+            .query_catalog(&session, list_namespaces(&client, &server))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+        assert_eq!(*session.rejected.lock().unwrap(), Vec::<Vec<String>>::new());
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_hook_error_is_returned_in_place_of_the_response() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = rejecting_mock(&mut server, 401, 1).await;
+        let client = test_client(&server);
+        let session =
+            RecordingSession::answering(|| Err(Error::new(ErrorKind::Unexpected, "hook failed")));
+
+        let err = client
+            .query_catalog(&session, list_namespaces(&client, &server))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Unexpected, context: { status: 401 Unauthorized } => hook failed"
+        );
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_rejected_streaming_request_is_returned_without_hook() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/namespaces")
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = test_client(&server);
+        let session = RecordingSession::answering(|| Ok(UnauthorizedAction::Retry));
+
+        let request = HttpRequest::build(
+            client
+                .request(Method::POST, format!("{}/v1/namespaces", server.url()))
+                .body(reqwest::Body::wrap_stream(futures::stream::once(async {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{}"))
+                }))),
+        )
+        .unwrap();
+        let response = client.query_catalog(&session, request).await.unwrap();
+
+        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+        assert_eq!(*session.rejected.lock().unwrap(), Vec::<Vec<String>>::new());
+        mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -515,7 +748,10 @@ mod tests {
             HttpClient::new(&RestCatalogConfig::builder().uri(url.clone()).build()).unwrap();
         let request = HttpRequest::build(client.request(Method::GET, &url)).unwrap();
 
-        let response = client.query_catalog(request).await.unwrap();
+        let response = client
+            .query_catalog(&crate::auth::NoopSession, request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.body(), b"{}");
         server.join().unwrap();
@@ -536,7 +772,10 @@ mod tests {
         let url = format!("{}/v1/config", server.url());
         let request = HttpRequest::build(client.request(Method::GET, &url)).unwrap();
 
-        let response = client.query_catalog(request).await.unwrap();
+        let response = client
+            .query_catalog(&crate::auth::NoopSession, request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), 429);
         throttled.assert_async().await;
     }
@@ -614,40 +853,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_post_form_carries_the_session_until_it_is_removed() {
-        // Every request a client sends carries its session; a caller that
-        // needs an unauthenticated one removes the session first.
+    async fn test_post_form_is_never_authenticated() {
+        // A token request carries no authentication, not even a
+        // user-configured `header.authorization` meant for the catalog.
         let mut server = mockito::Server::new_async().await;
-        let signed = server
-            .mock("POST", "/token")
-            .match_header("authorization", "Bearer tok")
-            .with_status(200)
-            .create_async()
-            .await;
-        let unsigned = server
+        let mock = server
             .mock("POST", "/token")
             .match_header("authorization", mockito::Matcher::Missing)
             .with_status(200)
             .create_async()
             .await;
 
-        let client = HttpClient::new(&RestCatalogConfig::builder().uri(server.url()).build())
-            .unwrap()
-            .with_auth_session(Arc::new(StaticSession));
-        let url = format!("{}/token", server.url());
+        HttpClient::new(
+            &RestCatalogConfig::builder()
+                .uri(server.url())
+                .props(HashMap::from([(
+                    "header.authorization".to_string(),
+                    "Basic xyz".to_string(),
+                )]))
+                .build(),
+        )
+        .unwrap()
+        .post_form(
+            &format!("{}/token", server.url()),
+            &HeaderMap::new(),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
 
-        client
-            .post_form(&url, &HeaderMap::new(), &HashMap::new())
-            .await
-            .unwrap();
-        signed.assert_async().await;
-
-        client
-            .without_auth_session()
-            .post_form(&url, &HeaderMap::new(), &HashMap::new())
-            .await
-            .unwrap();
-        unsigned.assert_async().await;
+        mock.assert_async().await;
     }
 
     #[test]

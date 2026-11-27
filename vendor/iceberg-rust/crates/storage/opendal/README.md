@@ -32,11 +32,13 @@ OpenDAL-based storage backend implementations for [Apache Iceberg Rust](https://
 | Hugging Face         | `opendal-hf`     | ✅ Stable       | Hugging Face buckets and repositories         |
 | Alibaba Cloud OSS    | `opendal-oss`    | 🧪 Experimental | Alibaba Cloud Object Storage Service          |
 | Azure Datalake       | `opendal-azdls`  | 🧪 Experimental | Azure Datalake Storage v2                     |
-| Azure Blob Storage   | `opendal-azblob` | 🧪 Experimental | Azure Blob Storage                            |
+| HDFS                 | `opendal-hdfs-native` | 🧪 Experimental | HDFS via the native Rust client (`hdfs-native`) |
 
 You can enable all stable storage backends at once using the `opendal-all` feature flag.
 
-> Note that `opendal-oss`, `opendal-azdls`, and `opendal-azblob` are currently experimental.
+> Note that `opendal-oss` and `opendal-azdls` are currently experimental and not included in `opendal-all`.
+
+> `opendal-hdfs-native` is experimental and not included in `opendal-all`. A portless path authority such as `hdfs://nameservice1/warehouse` must be declared in properties, e.g. `hdfs.name-node.nameservice1 = nn1:8020,nn2:8020`: unlike Hadoop, nameservices defined only in `$HADOOP_CONF_DIR` are not resolved, and a portless host is not dialed on the default port 8020.
 
 ## Usage
 
@@ -62,7 +64,9 @@ use iceberg_storage_opendal::OpenDalStorageFactory;
 #[tokio::main]
 async fn main() -> iceberg::Result<()> {
     let catalog = RestCatalogBuilder::default()
-        .with_storage_factory(Arc::new(OpenDalStorageFactory::s3()))
+        .with_storage_factory(Arc::new(OpenDalStorageFactory::S3 {
+            customized_credential_load: None,
+        }))
         .load(
             "my_catalog",
             HashMap::from([

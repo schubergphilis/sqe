@@ -23,14 +23,15 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use uuid::Uuid;
 
-use super::snapshot::{DefaultManifestProcess, SnapshotProducer, data_file_identity};
+use super::legacy_snapshot::{DefaultManifestProcess, SnapshotProducer, data_file_identity};
 use crate::error::Result;
 use crate::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile,
     ManifestStatus, Operation, UNASSIGNED_SEQUENCE_NUMBER, is_computed_summary_property,
 };
 use crate::table::Table;
-use crate::transaction::snapshot::SnapshotProduceOperation;
+use crate::transaction::legacy_snapshot::SnapshotProduceOperation;
+use crate::transaction::action::CommitStatus;
 use crate::transaction::{ActionCommit, TransactionAction};
 
 const DEFAULT_MANIFEST_LOAD_CONCURRENCY: usize = 16;
@@ -38,16 +39,18 @@ const DEFAULT_MANIFEST_LOAD_CONCURRENCY: usize = 16;
 /// Which snapshot [`Operation`] a file replacement records.
 ///
 /// `rewrite_files` and `overwrite_files` differ only in this value
-pub(crate) trait ReplaceFilesMode: Send + Sync + 'static {
+pub(crate) trait ReplaceFilesMode: Clone + Send + Sync + 'static {
     const OPERATION: Operation;
     const ENABLE_APPEND_RETRY_REUSE: bool;
 }
 
 /// Files were added and removed without changing table data (compaction,
 /// changing file format, relocating files).
+#[derive(Clone)]
 pub struct Rewrite;
 
 /// Files were added and removed in a logical overwrite.
+#[derive(Clone)]
 pub struct Overwrite;
 
 impl ReplaceFilesMode for Rewrite {
@@ -322,7 +325,7 @@ struct PreparedRewriteFiles {
     last_sequence_number: i64,
 }
 
-struct RewriteFilesState {
+pub(crate) struct RewriteFilesState {
     /// Identity and output artifacts shared by transaction retry attempts.
     commit_uuid: Option<Uuid>,
     proposed_snapshot_id: Option<i64>,
@@ -349,6 +352,7 @@ impl Default for RewriteFilesState {
 /// [`OverwriteFilesAction`] type aliases below; `ReplaceFilesMode` itself stays
 /// `pub(crate)` so no other type can be substituted for `M`.
 #[allow(private_bounds)]
+#[derive(Clone)]
 pub struct ReplaceFilesAction<M: ReplaceFilesMode> {
     // below are properties used to create SnapshotProducer when commit
     commit_uuid: Option<Uuid>,
@@ -368,8 +372,6 @@ pub struct ReplaceFilesAction<M: ReplaceFilesMode> {
     // SQE PATCH (fix/compaction-concurrent-delete-conflict): plan baseline for
     // the new-position-delete conflict check; see `set_validate_from_snapshot_id`.
     validate_from_snapshot_id: Option<i64>,
-
-    state: Mutex<RewriteFilesState>,
 
     _mode: PhantomData<M>,
 }
@@ -401,7 +403,6 @@ impl<M: ReplaceFilesMode> ReplaceFilesAction<M> {
             check_file_existence: false,
             manifest_load_concurrency: DEFAULT_MANIFEST_LOAD_CONCURRENCY,
             validate_from_snapshot_id: None,
-            state: Mutex::new(RewriteFilesState::default()),
             _mode: PhantomData,
         }
     }
@@ -731,7 +732,16 @@ impl ReplaceFilesAction<Rewrite> {
 
 #[async_trait::async_trait]
 impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+    // SQE PATCH(legacy-producer): retry state lives in the execution state, not the action.
+    type State = Arc<Mutex<RewriteFilesState>>;
+
+    fn new_state(&self) -> Self::State {
+        Arc::new(Mutex::new(RewriteFilesState::default()))
+    }
+
+    async fn cleanup(self, _state: Self::State, _table: &Table, _status: CommitStatus) {}
+
+    async fn commit(&self, state_cell: &mut Self::State, table: &Table) -> Result<ActionCommit> {
         if let Some(snapshot_id) = self.snapshot_id
             && table.metadata().snapshot_by_id(snapshot_id).is_some()
         {
@@ -824,7 +834,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
         }
 
         let (commit_uuid, proposed_snapshot_id, manifest_counter, prepared, manifest_list_attempt) = {
-            let mut state = self.state.lock().expect("rewrite-files state poisoned");
+            let mut state = state_cell.lock().expect("rewrite-files state poisoned");
             let commit_uuid = self
                 .commit_uuid
                 .or(state.commit_uuid)
@@ -848,7 +858,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
             Some(manifest_counter),
         )?;
         {
-            let mut state = self.state.lock().expect("rewrite-files state poisoned");
+            let mut state = state_cell.lock().expect("rewrite-files state poisoned");
             state.proposed_snapshot_id = Some(snapshot_producer.snapshot_id());
         }
 
@@ -882,7 +892,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
             let mut output_manifests = prepared.output_manifests;
             output_manifests.extend(delta);
             {
-                let mut state = self.state.lock().expect("rewrite-files state poisoned");
+                let mut state = state_cell.lock().expect("rewrite-files state poisoned");
                 state.prepared = Some(PreparedRewriteFiles {
                     source_manifests: current_manifests,
                     output_manifests: output_manifests.clone(),
@@ -944,7 +954,7 @@ impl<M: ReplaceFilesMode> TransactionAction for ReplaceFilesAction<M> {
             .build_summary(&operation, summary_collector, &filtered_delete_files)
             .map_err(summary_error)?;
         {
-            let mut state = self.state.lock().expect("rewrite-files state poisoned");
+            let mut state = state_cell.lock().expect("rewrite-files state poisoned");
             state.prepared = Some(PreparedRewriteFiles {
                 source_manifests: current_manifests,
                 output_manifests: output_manifests.clone(),
@@ -1069,13 +1079,14 @@ mod tests {
     };
     use crate::table::Table;
     use crate::test_utils::make_encrypted_table;
-    use crate::transaction::snapshot::{SnapshotProduceOperation, SnapshotProducer};
+    use crate::transaction::legacy_snapshot::{SnapshotProduceOperation, SnapshotProducer};
     use crate::transaction::tests::{
         PARENT_SEQUENCE_NUMBER, PARENT_SNAPSHOT_ID, REMOVED_DELETE_FILE, RETAINED_DELETE_FILE,
         make_v2_minimal_table, make_v2_table_with_delete_manifest, make_v3_minimal_table,
         make_v3_minimal_table_in_catalog, position_delete_file,
     };
-    use crate::transaction::{ApplyTransactionAction, Transaction, TransactionAction};
+    use crate::transaction::action::test_commit::{CommitOnce, Retrying};
+    use crate::transaction::{ApplyTransactionAction, Transaction};
     use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
     fn retry_test_table() -> Table {
@@ -1388,7 +1399,7 @@ mod tests {
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
 
         // The first action invocation prepares and caches all replacement manifests.
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .set_check_file_existence(true)
@@ -1605,7 +1616,7 @@ mod tests {
             "rewrite.job".to_string(),
             "j1".to_string(),
         )]));
-        let action = Arc::new(action);
+        let action = Retrying::new(action);
 
         let first = committed_snapshot(Arc::clone(&action).commit(&table_v1).await.unwrap());
         let properties = &first.summary().additional_properties;
@@ -1677,7 +1688,7 @@ mod tests {
         )
         .await;
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .set_check_file_existence(true)
@@ -2020,7 +2031,7 @@ mod tests {
         let table_v2 = retry_test_table_at_snapshot(&table_v1, snapshot);
 
         // Keep the action handle so both attempts' prepared output can be compared.
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .set_check_file_existence(true)
@@ -2085,7 +2096,7 @@ mod tests {
 
         // Run the transaction through both attempts using the same stateful action.
         let mut tx = Transaction::new(&table_v1);
-        tx.actions.push(action.clone());
+        tx.actions.push(action.entry());
         tx.commit(&catalog).await.unwrap();
 
         let first_output_paths = first_output_paths.lock().unwrap().take().unwrap();
@@ -2130,7 +2141,7 @@ mod tests {
         )
         .await;
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .set_check_file_existence(true)
@@ -2210,7 +2221,7 @@ mod tests {
         )
         .await;
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .delete_files([removed])
@@ -2275,7 +2286,7 @@ mod tests {
         )
         .await;
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .set_new_data_file_sequence_number(1)
@@ -2485,7 +2496,7 @@ mod tests {
         )
         .await;
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .delete_files([removed])
@@ -2585,7 +2596,7 @@ mod tests {
         )
         .await;
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .delete_files([removed.clone()])
@@ -3123,7 +3134,7 @@ mod tests {
         let table_v1 = retry_test_table_at_snapshot(&base, snapshot);
 
         // Removing the data file leaves the position delete that references it dangling.
-        let action = Arc::new(
+        let action = Retrying::new(
             Transaction::new(&table_v1)
                 .rewrite_files()
                 .set_new_data_file_sequence_number(1)

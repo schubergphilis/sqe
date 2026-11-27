@@ -1,0 +1,1138 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Snapshot production for transaction actions.
+//!
+//! Producers (see [`simple`]) own retry-persistent state: identity, reusable
+//! artifacts, and the action's intent. The functions in this module are the
+//! stateless building blocks they share: they translate explicit inputs into
+//! Iceberg metadata and files, never select operation policy, and never cache
+//! across calls.
+
+// TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
+// producer.
+#[allow(dead_code)]
+pub(crate) mod manifest_filter;
+#[allow(dead_code)]
+pub(crate) mod merging;
+pub(crate) mod simple;
+
+use std::collections::{HashMap, HashSet};
+
+use futures::TryStreamExt;
+use futures::stream::FuturesUnordered;
+use uuid::Uuid;
+
+use crate::error::{Result, invalid_data};
+use crate::spec::{
+    DataFile, DataFileFormat, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile,
+    ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder, Operation,
+    PartitionSpecRef, SchemaRef, Snapshot, SnapshotRef, SnapshotReference, SnapshotRetention,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableMetadata, TableProperties,
+    set_iceberg_version, update_snapshot_summaries,
+};
+use crate::table::Table;
+use crate::transaction::ActionCommit;
+use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
+
+/// Generates a positive snapshot id not already present in `table`.
+pub(crate) fn generate_snapshot_id(table: &Table) -> i64 {
+    loop {
+        let (lhs, rhs) = Uuid::new_v4().as_u64_pair();
+        let snapshot_id = (lhs ^ rhs) as i64 & i64::MAX;
+        if table.metadata().snapshot_by_id(snapshot_id).is_none() {
+            return snapshot_id;
+        }
+    }
+}
+
+/// Returns the metadata path for a producer-owned manifest.
+///
+/// `counter` must be unique per `commit_uuid` for the lifetime of the producer,
+/// so that no attempt overwrites a manifest written by an earlier one.
+pub(crate) fn manifest_path(table: &Table, commit_uuid: Uuid, counter: u64) -> Result<String> {
+    Ok(format!(
+        "{}/{}-m{}.{}",
+        table.metadata().metadata_location()?,
+        commit_uuid,
+        counter,
+        DataFileFormat::Avro
+    ))
+}
+
+/// Returns the metadata path for one attempt's manifest list.
+///
+/// Each attempt gets a distinct `attempt` number so the path is write-once.
+pub(crate) fn manifest_list_path(
+    table: &Table,
+    snapshot_id: i64,
+    attempt: u64,
+    commit_uuid: Uuid,
+) -> Result<String> {
+    Ok(format!(
+        "{}/snap-{}-{}-{}.{}",
+        table.metadata().metadata_location()?,
+        snapshot_id,
+        attempt,
+        commit_uuid,
+        DataFileFormat::Avro
+    ))
+}
+
+/// Creates a manifest writer at `path`, honoring the table's format version and
+/// encryption configuration, under the given schema and partition spec.
+pub(crate) fn new_manifest_writer(
+    table: &Table,
+    path: String,
+    snapshot_id: i64,
+    content: ManifestContentType,
+    schema: SchemaRef,
+    partition_spec: PartitionSpecRef,
+) -> Result<ManifestWriter> {
+    let output_file = table.file_io().new_output(path)?;
+    let partition_spec = partition_spec.as_ref().clone();
+
+    let builder = if let Some(em) = table.encryption_manager() {
+        ManifestWriterBuilder::new_from_encrypted(
+            em.encrypt(output_file),
+            Some(snapshot_id),
+            schema,
+            partition_spec,
+        )?
+    } else {
+        ManifestWriterBuilder::new(output_file, Some(snapshot_id), schema, partition_spec)
+    };
+
+    match table.metadata().format_version() {
+        FormatVersion::V1 => Ok(builder.build_v1()),
+        FormatVersion::V2 => match content {
+            ManifestContentType::Data => Ok(builder.build_v2_data()),
+            ManifestContentType::Deletes => Ok(builder.build_v2_deletes()),
+        },
+        FormatVersion::V3 => match content {
+            ManifestContentType::Data => Ok(builder.build_v3_data()),
+            ManifestContentType::Deletes => Ok(builder.build_v3_deletes()),
+        },
+    }
+}
+
+// SQE PATCH(unknown-transform): "Writers must not commit data using a partition
+// spec that contains a field with an unknown transform" (spec, Partition
+// Transforms). Such a spec loads so the table stays readable, but its partition
+// values cannot be computed here.
+pub(crate) fn validate_known_transforms(
+    metadata: &TableMetadata,
+    data_file: &DataFile,
+) -> Result<()> {
+    if metadata.default_partition_spec().has_unknown_transform() {
+        return Err(Error::new(
+            ErrorKind::FeatureUnsupported,
+            "Cannot commit data under a partition spec with an unknown transform",
+        )
+        .with_context("partition spec id", data_file.partition_spec_id.to_string())
+        .with_context("file path", data_file.file_path()));
+    }
+    Ok(())
+}
+
+/// Checks that a partition value is compatible with the partition type.
+pub(crate) fn validate_partition_value(
+    partition_value: &Struct,
+    partition_type: &StructType,
+) -> Result<()> {
+    if partition_value.fields().len() != partition_type.fields().len() {
+        return Err(invalid_data!(
+            "Partition value is not compatible with partition type"
+        ));
+    }
+
+    for (value, field) in partition_value.fields().iter().zip(partition_type.fields()) {
+        let field = field.field_type.as_primitive_type().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unexpected,
+                "Partition field should only be primitive type.",
+            )
+        })?;
+        if let Some(value) = value
+            && !field.compatible(&value.as_primitive_literal().unwrap())
+        {
+            return Err(invalid_data!(
+                "Partition value is not compatible partition type"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the current snapshot's manifests that a new snapshot carries forward.
+///
+/// Delete-only manifests are kept too: they record which files were removed and
+/// must persist across snapshots until `expire_snapshots` cleans them up.
+/// Dropping them lets the removed files reappear as live data (see #2148).
+pub(crate) async fn current_manifests(table: &Table, branch: &str) -> Result<Vec<ManifestFile>> {
+    let Some(snapshot) = branch_head(table.metadata(), branch) else {
+        return Ok(vec![]);
+    };
+
+    let manifest_list = table.manifest_list_reader(snapshot).load().await?;
+
+    Ok(manifest_list
+        .consume_entries()
+        .into_iter()
+        .filter(|entry| {
+            entry.has_added_files() || entry.has_existing_files() || entry.has_deleted_files()
+        })
+        .collect())
+}
+
+/// The manifests a producer wrote for one execution's added files.
+///
+/// Reusable while the table's format version is unchanged. Per spec, sequence
+/// number inheritance does not apply to v1 manifests, so one written before a
+/// concurrent upgrade cannot carry the v2 sequence number a retry assigns and
+/// must be rewritten. The schema is not a guard: the manifest's embedded schema
+/// describes the files it was written for, which do not change. Nor is the
+/// default partition spec: the files name their own spec, which stays valid.
+pub(crate) struct AddedManifests {
+    /// One per content type today. Several once added files are grouped by
+    /// partition spec (#3500) or rolled over at a target size (#3499).
+    pub manifests: Vec<ManifestFile>,
+    pub format_version: FormatVersion,
+}
+
+/// Writes one manifest at `path` holding `files` as `Added` entries, all of
+/// which must belong to `partition_spec_id`, and returns its manifest-list entry.
+pub(crate) async fn write_added_manifest(
+    table: &Table,
+    path: String,
+    snapshot_id: i64,
+    content: ManifestContentType,
+    partition_spec_id: i32,
+    files: &[DataFile],
+) -> Result<ManifestFile> {
+    let metadata = table.metadata();
+    let partition_spec = metadata
+        .partition_spec_by_id(partition_spec_id)
+        .ok_or_else(|| invalid_data!("Unknown partition spec id {partition_spec_id}"))?;
+
+    let mut writer = new_manifest_writer(
+        table,
+        path,
+        snapshot_id,
+        content,
+        metadata.current_schema().clone(),
+        partition_spec.clone(),
+    )?;
+    let format_version = metadata.format_version();
+    for file in files {
+        let builder = ManifestEntry::builder()
+            .status(ManifestStatus::Added)
+            .data_file(file.clone());
+        let entry = if format_version == FormatVersion::V1 {
+            builder.snapshot_id(snapshot_id).build()
+        } else {
+            // For format version > 1, the snapshot id is inherited from the
+            // manifest list, so a rebase does not require rewriting the manifest.
+            builder.build()
+        };
+        writer.add_entry(entry)?;
+    }
+    writer.write_manifest_file().await
+}
+
+/// Fails if any of `data_files` is already live in `branch`'s head snapshot.
+///
+/// Must run against each attempt's base, since a concurrent commit may have
+/// added one of these files. Manifest reads go through the table's object
+/// cache, so manifests unchanged by a rebase are not re-read.
+pub(crate) async fn validate_files_not_live(
+    table: &Table,
+    branch: &str,
+    data_files: &[DataFile],
+) -> Result<()> {
+    let Some(current_snapshot) = branch_head(table.metadata(), branch) else {
+        return Ok(());
+    };
+
+    let new_files: HashSet<&str> = data_files.iter().map(|df| df.file_path()).collect();
+    if new_files.is_empty() {
+        return Ok(());
+    }
+
+    let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
+    let runtime = table.runtime();
+    let object_cache = table.object_cache();
+
+    let new_files_ref = &new_files;
+    let referenced_files: Vec<String> = manifest_list
+        .consume_entries()
+        .into_iter()
+        .map(|entry| {
+            let object_cache = object_cache.clone();
+            runtime
+                .io()
+                .spawn(async move { object_cache.get_manifest(&entry).await })
+        })
+        .collect::<FuturesUnordered<_>>()
+        .try_fold(Vec::new(), |mut acc, manifest| async move {
+            acc.extend(
+                manifest?
+                    .entries()
+                    .iter()
+                    .filter(|e| new_files_ref.contains(e.file_path()) && e.is_alive())
+                    .map(|e| e.file_path().to_string()),
+            );
+            Ok(acc)
+        })
+        .await?;
+
+    if !referenced_files.is_empty() {
+        return Err(invalid_data!(
+            "Cannot add files that are already referenced by table, files: {}",
+            referenced_files.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+/// Builds a snapshot summary from an explicit set of file changes.
+///
+/// User-supplied `properties` are applied first, then the computed metrics
+/// overwrite any colliding keys. This matches iceberg-java
+/// (`SnapshotProducer.summary`), where computed `added-*`/`total-*` values are
+/// written after user properties so a user cannot shadow them with a bad (or
+/// merely wrong) value that would corrupt the snapshot summary.
+// SQE PATCH(target-branch): `branch` is the eighth argument; kept flat so the
+// diff against upstream stays one parameter.
+#[allow(clippy::too_many_arguments)]
+fn build_summary(
+    table: &Table,
+    branch: &str,
+    operation: Operation,
+    mut properties: HashMap<String, String>,
+    added_files: &[DataFile],
+    removed_files: &[DataFile],
+    removed_delete_files: &[DataFile],
+    truncate_full_table: bool,
+) -> Result<Summary> {
+    let metadata = table.metadata();
+    let mut collector = SnapshotSummaryCollector::default();
+
+    collector.set_partition_summary_limit(
+        metadata
+            .properties()
+            .get(TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT)
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT_DEFAULT),
+    );
+
+    for data_file in added_files {
+        collector.add_file(
+            data_file,
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().clone(),
+        );
+    }
+
+    let mut schemas_by_spec = HashMap::new();
+    for data_file in removed_files.iter().chain(removed_delete_files) {
+        let partition_spec = metadata
+            .partition_spec_by_id(data_file.partition_spec_id)
+            .ok_or_else(|| {
+                invalid_data!("Unknown partition spec id {}", data_file.partition_spec_id)
+            })?;
+        // A dropped source column keeps its type, such as a decimal's scale, only in an
+        // older schema.
+        let schema = schemas_by_spec
+            .entry(data_file.partition_spec_id)
+            .or_insert_with(|| {
+                metadata
+                    .schemas_iter()
+                    .filter(|schema| {
+                        let mut source_ids = partition_spec.fields().iter().map(|f| f.source_id);
+                        source_ids.all(|id| schema.field_by_id(id).is_some())
+                    })
+                    .max_by_key(|schema| schema.schema_id())
+                    .unwrap_or(metadata.current_schema())
+                    .clone()
+            });
+        collector.remove_file(data_file, schema.clone(), partition_spec.clone());
+    }
+
+    properties.extend(collector.build());
+
+    let mut summary = update_snapshot_summaries(
+        Summary {
+            operation,
+            additional_properties: properties,
+        },
+        branch_head(metadata, branch).map(|s| s.summary()),
+        truncate_full_table,
+    )?;
+    // Recorded last so it also overrides a user-supplied `iceberg-version`.
+    set_iceberg_version(&mut summary.additional_properties);
+    Ok(summary)
+}
+
+/// Everything one attempt needs to turn a resulting manifest set into a snapshot.
+///
+/// The producer resolves identity (`snapshot_id`, `manifest_list_path`) and the
+/// manifest set; the attempt-sensitive values (parent, sequence number, row-id
+/// allocation) are read from `table` by [`write_snapshot_commit`].
+pub(crate) struct SnapshotCommitInput<'a> {
+    pub snapshot_id: i64,
+    /// The branch the snapshot is committed to; its head is the parent.
+    pub branch: &'a str,
+    pub manifest_list_path: String,
+    pub operation: Operation,
+    pub properties: HashMap<String, String>,
+    /// Data and delete files added by this commit.
+    pub added_files: &'a [DataFile],
+    /// Must match the data files marked Deleted by this commit, including their metrics.
+    pub removed_files: &'a [DataFile],
+    /// Must match the delete files marked Deleted by this commit, including their metrics.
+    pub removed_delete_files: &'a [DataFile],
+    pub manifests: Vec<ManifestFile>,
+    /// Whether the summary resets table totals (a full-table overwrite).
+    pub truncate_full_table: bool,
+}
+
+/// Writes the attempt's manifest list, assembles the snapshot, and returns the
+/// resulting updates and requirements as an [`ActionCommit`].
+pub(crate) async fn write_snapshot_commit(
+    table: &Table,
+    input: SnapshotCommitInput<'_>,
+) -> Result<ActionCommit> {
+    let SnapshotCommitInput {
+        snapshot_id,
+        branch,
+        manifest_list_path,
+        operation,
+        properties,
+        added_files,
+        removed_files,
+        removed_delete_files,
+        manifests,
+        truncate_full_table,
+    } = input;
+
+    let deleted_count = |content: ManifestContentType| {
+        manifests
+            .iter()
+            .filter(|m| m.added_snapshot_id == snapshot_id && m.content == content)
+            .filter_map(|m| m.deleted_files_count)
+            .map(u64::from)
+            .sum::<u64>()
+    };
+    debug_assert_eq!(
+        deleted_count(ManifestContentType::Data),
+        removed_files.len() as u64,
+        "deleted files must match this commit's manifest entries"
+    );
+    debug_assert_eq!(
+        deleted_count(ManifestContentType::Deletes),
+        removed_delete_files.len() as u64,
+        "deleted delete files must match this commit's manifest entries"
+    );
+
+    let metadata = table.metadata();
+    let retention = branch_retention(metadata, branch)?;
+    let parent_snapshot_id = branch_head(metadata, branch).map(|snapshot| snapshot.snapshot_id());
+    let next_seq_num = metadata.next_sequence_number();
+    let first_row_id = metadata.next_row_id();
+
+    let summary = build_summary(
+        table,
+        branch,
+        operation,
+        properties,
+        added_files,
+        removed_files,
+        removed_delete_files,
+        truncate_full_table,
+    )
+    .map_err(|err| {
+        Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
+    })?;
+
+    let raw_output = table.file_io().new_output(manifest_list_path.clone())?;
+    let (writer, encrypted_output) = match table.encryption_manager() {
+        Some(em) => {
+            let encrypted_output = em.encrypt(raw_output);
+            (
+                encrypted_output.writer().await?,
+                Some((em.clone(), encrypted_output)),
+            )
+        }
+        None => (raw_output.writer().await?, None),
+    };
+
+    let mut manifest_list_writer = match metadata.format_version() {
+        FormatVersion::V1 => ManifestListWriter::v1(writer, snapshot_id, parent_snapshot_id),
+        FormatVersion::V2 => {
+            ManifestListWriter::v2(writer, snapshot_id, parent_snapshot_id, next_seq_num)
+        }
+        FormatVersion::V3 => ManifestListWriter::v3(
+            writer,
+            snapshot_id,
+            parent_snapshot_id,
+            next_seq_num,
+            Some(first_row_id),
+        ),
+    };
+
+    manifest_list_writer.add_manifests(manifests.into_iter())?;
+    let writer_next_row_id = manifest_list_writer.next_row_id();
+    let file_metadata = manifest_list_writer.close().await?;
+
+    let encryption_key_id = match encrypted_output {
+        Some((em, encrypted_output)) => Some(
+            em.encrypt_manifest_list_key_metadata(
+                &encrypted_output.key_metadata_with_saved_file_metadata(&file_metadata),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+
+    let snapshot = Snapshot::builder()
+        .with_manifest_list(manifest_list_path)
+        .with_snapshot_id(snapshot_id)
+        .with_parent_snapshot_id(parent_snapshot_id)
+        .with_sequence_number(next_seq_num)
+        .with_summary(summary)
+        .with_schema_id(metadata.current_schema_id())
+        .with_encryption_key_id(encryption_key_id)
+        .with_timestamp_ms(chrono::Utc::now().timestamp_millis());
+
+    let snapshot = match writer_next_row_id {
+        Some(next_row_id) => snapshot
+            .with_row_range(first_row_id, next_row_id - first_row_id)
+            .build(),
+        None => snapshot.build(),
+    };
+
+    let mut updates: Vec<TableUpdate> = table
+        .encryption_manager()
+        .map(|em| {
+            em.with_encryption_keys(|keys| {
+                keys.values()
+                    .filter(|k| metadata.encryption_key(k.key_id()).is_none())
+                    .map(|k| TableUpdate::AddEncryptionKey {
+                        encryption_key: k.clone(),
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+
+    updates.extend([
+        TableUpdate::AddSnapshot { snapshot },
+        TableUpdate::SetSnapshotRef {
+            ref_name: branch.to_string(),
+            reference: SnapshotReference::new(snapshot_id, retention),
+        },
+    ]);
+
+    let requirements = vec![
+        TableRequirement::UuidMatch {
+            uuid: metadata.uuid(),
+        },
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: branch.to_string(),
+            snapshot_id: metadata.reference_by_name(branch).map(|r| r.snapshot_id),
+        },
+    ];
+
+    Ok(ActionCommit::new(updates, requirements))
+}
+
+/// SQE PATCH(target-branch): the snapshot a commit to `branch` builds on. A
+/// branch that does not exist yet starts from the current snapshot, as Java's
+/// `SnapshotUtil.latestSnapshot` does.
+pub(crate) fn branch_head<'a>(
+    metadata: &'a TableMetadata,
+    branch: &str,
+) -> Option<&'a SnapshotRef> {
+    match metadata.reference_by_name(branch) {
+        Some(reference) => metadata.snapshot_by_id(reference.snapshot_id),
+        None => metadata.current_snapshot(),
+    }
+}
+
+/// SQE PATCH(target-branch): a commit moves `branch`, which must be a branch
+/// if it exists, and keeps its retention; a missing one is created with none.
+/// A ref whose snapshot is gone is refused: building on it would start the
+/// branch over with none of its data.
+pub(crate) fn branch_retention(
+    metadata: &TableMetadata,
+    branch: &str,
+) -> Result<SnapshotRetention> {
+    match metadata.reference_by_name(branch) {
+        Some(reference) if !reference.is_branch() => Err(invalid_data!(
+            "Cannot commit to {branch}: it is a tag, not a branch"
+        )),
+        Some(reference) if metadata.snapshot_by_id(reference.snapshot_id).is_none() => {
+            Err(invalid_data!(
+                "Cannot commit to {branch}: its snapshot {} does not exist",
+                reference.snapshot_id
+            ))
+        }
+        Some(reference) => Ok(reference.retention.clone()),
+        None => Ok(SnapshotRetention::branch(None, None, None)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use uuid::Uuid;
+
+    use super::simple::{AppendIntent, SimpleSnapshotProducer};
+    use super::*;
+    use crate::spec::{
+        DataContentType, DataFileBuilder, Literal, MAIN_BRANCH, Manifest, NestedField,
+        PartitionSpec, PrimitiveType, Schema, SnapshotRef, SortOrder, TableMetadataBuilder,
+        Transform, Type,
+    };
+    use crate::transaction::tests::make_v2_minimal_table;
+    use crate::{ErrorKind, TableUpdate};
+
+    pub(super) fn data_file(table: &Table, path: &str, record_count: u64) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(record_count)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap()
+    }
+
+    fn deleted_file(table: &Table) -> DataFile {
+        data_file(table, "test/deleted.parquet", 2)
+    }
+
+    /// Commits `data_files` to `table` through a fresh producer, returning the
+    /// table with that snapshot as current.
+    pub(super) async fn append_to(table: &Table, data_files: Vec<DataFile>) -> Table {
+        let mut producer = SimpleSnapshotProducer::new(AppendIntent {
+            commit_uuid: None,
+            snapshot_properties: HashMap::new(),
+            data_files,
+            target_branch: None,
+        });
+        let commit = producer.apply(table).await.unwrap();
+        with_snapshot(table, added_snapshot(commit))
+    }
+
+    /// Extracts the snapshot an `ActionCommit` adds.
+    pub(super) fn added_snapshot(mut commit: ActionCommit) -> SnapshotRef {
+        commit
+            .take_updates()
+            .into_iter()
+            .find_map(|u| match u {
+                TableUpdate::AddSnapshot { snapshot } => Some(SnapshotRef::new(snapshot)),
+                _ => None,
+            })
+            .expect("commit should add a snapshot")
+    }
+
+    /// Returns `table` with `snapshot` added and set as current, as a local
+    /// `TableCommit::apply` would.
+    pub(super) fn with_snapshot(table: &Table, snapshot: SnapshotRef) -> Table {
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_snapshot(snapshot.as_ref().clone())
+            .unwrap()
+            .set_ref(
+                MAIN_BRANCH,
+                SnapshotReference::new(
+                    snapshot.snapshot_id(),
+                    SnapshotRetention::branch(None, None, None),
+                ),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    #[tokio::test]
+    async fn test_validate_files_not_live_sees_files_added_by_rebase() {
+        // No current snapshot: nothing is live, so nothing is a duplicate.
+        let table = make_v2_minimal_table();
+        let files = vec![data_file(&table, "test/dup.parquet", 1)];
+        validate_files_not_live(&table, MAIN_BRANCH, &files)
+            .await
+            .unwrap();
+
+        // A concurrent writer commits the same file; validating against that
+        // base must detect it.
+        let rebased = append_to(&table, files.clone()).await;
+        let err = validate_files_not_live(&rebased, MAIN_BRANCH, &files)
+            .await
+            .expect_err("file committed concurrently must be detected");
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("test/dup.parquet"));
+
+        // A different file is not flagged.
+        validate_files_not_live(&rebased, MAIN_BRANCH, &[data_file(
+            &table,
+            "test/other.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn test_metadata_paths_carry_identity_and_attempt() {
+        let table = make_v2_minimal_table();
+        let uuid = Uuid::nil();
+
+        assert!(
+            manifest_path(&table, uuid, 3)
+                .unwrap()
+                .ends_with("00000000-0000-0000-0000-000000000000-m3.avro")
+        );
+        assert!(
+            manifest_list_path(&table, 7, 2, uuid)
+                .unwrap()
+                .ends_with("snap-7-2-00000000-0000-0000-0000-000000000000.avro")
+        );
+    }
+
+    #[test]
+    fn test_summary_counts_deleted_data_files() {
+        let table = make_v2_minimal_table();
+        let deleted = deleted_file(&table);
+
+        let summary = build_summary(
+            &table,
+            MAIN_BRANCH,
+            Operation::Delete,
+            HashMap::new(),
+            &[],
+            &[deleted],
+            &[],
+            false,
+        )
+        .unwrap();
+        let properties = &summary.additional_properties;
+
+        assert_eq!(properties.get("deleted-data-files").unwrap(), "1");
+        assert_eq!(properties.get("deleted-records").unwrap(), "2");
+        assert_eq!(properties.get("removed-files-size").unwrap(), "100");
+    }
+
+    #[test]
+    fn test_summary_keeps_decimal_scale_of_dropped_partition_source() {
+        let decimal = PrimitiveType::Decimal {
+            precision: 9,
+            scale: 2,
+        };
+        let d = Arc::new(NestedField::required(1, "d", Type::Primitive(decimal)));
+        let x = |ty| Arc::new(NestedField::required(2, "x", Type::Primitive(ty)));
+        let schema = |fields: Vec<_>| Schema::builder().with_fields(fields).build().unwrap();
+        let base = schema(vec![d.clone(), x(PrimitiveType::Int)]);
+        let spec = PartitionSpec::builder(base.clone())
+            .add_partition_field("d", "d", Transform::Identity)
+            .unwrap()
+            .add_partition_field("x", "x", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let table = make_v2_minimal_table();
+        let metadata = TableMetadataBuilder::new(
+            base,
+            spec,
+            SortOrder::unsorted_order(),
+            table.metadata().location().to_string(),
+            FormatVersion::V2,
+            HashMap::from([(
+                TableProperties::PROPERTY_WRITE_PARTITION_SUMMARY_LIMIT.to_string(),
+                "10".to_string(),
+            )]),
+        )
+        .unwrap()
+        .add_current_schema(schema(vec![d, x(PrimitiveType::Long)]))
+        .unwrap()
+        .add_default_partition_spec(Default::default())
+        .unwrap()
+        .add_current_schema(schema(vec![x(PrimitiveType::Long)]))
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let deleted = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/deleted.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(2)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([
+                Some(Literal::decimal(123)),
+                Some(Literal::int(5)),
+            ]))
+            .build()
+            .unwrap();
+
+        let summary = build_summary(
+            &table,
+            MAIN_BRANCH,
+            Operation::Delete,
+            HashMap::new(),
+            &[],
+            &[deleted],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            summary
+                .additional_properties
+                .contains_key("partitions.d=1.23/x=5")
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "deleted files must match this commit's manifest entries")]
+    async fn test_commit_rejects_unrecorded_deletions() {
+        let table = make_v2_minimal_table();
+        let deleted = deleted_file(&table);
+        let snapshot_id = generate_snapshot_id(&table);
+
+        write_snapshot_commit(&table, SnapshotCommitInput {
+            branch: MAIN_BRANCH,
+            snapshot_id,
+            manifest_list_path: manifest_list_path(&table, snapshot_id, 0, Uuid::now_v7()).unwrap(),
+            operation: Operation::Delete,
+            properties: HashMap::new(),
+            added_files: &[],
+            removed_files: &[deleted],
+            removed_delete_files: &[],
+            manifests: vec![],
+            truncate_full_table: false,
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_new_manifest_writer_uses_the_given_schema_and_spec() {
+        let table = make_v2_minimal_table();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(7)
+                .with_fields(vec![
+                    NestedField::required(1, "a", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = Arc::new(
+            PartitionSpec::builder(schema.clone())
+                .with_spec_id(3)
+                .add_partition_field("a", "a", Transform::Identity)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+
+        let commit_uuid = Uuid::now_v7();
+        let snapshot_id = generate_snapshot_id(&table);
+        let first = new_manifest_writer(
+            &table,
+            manifest_path(&table, commit_uuid, 0).unwrap(),
+            snapshot_id,
+            ManifestContentType::Data,
+            schema.clone(),
+            partition_spec.clone(),
+        )
+        .unwrap()
+        .write_manifest_file()
+        .await
+        .unwrap();
+        let second = new_manifest_writer(
+            &table,
+            manifest_path(&table, commit_uuid, 1).unwrap(),
+            snapshot_id,
+            ManifestContentType::Data,
+            schema.clone(),
+            partition_spec,
+        )
+        .unwrap()
+        .write_manifest_file()
+        .await
+        .unwrap();
+
+        assert_ne!(first.manifest_path, second.manifest_path);
+
+        let bytes = table
+            .file_io()
+            .new_input(&first.manifest_path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        let metadata = Manifest::parse_avro(&bytes).unwrap().into_parts().1;
+
+        // Not the table's defaults, which are schema 0 and spec 0.
+        assert_eq!(metadata.schema_id(), 7);
+        assert_eq!(metadata.schema().as_ref(), schema.as_ref());
+        assert_eq!(metadata.partition_spec().spec_id(), 3);
+        assert_eq!(first.partition_spec_id, 3);
+    }
+
+    // SQE PATCH(target-branch): commits to a branch other than main.
+
+    /// Commits `data_files` to `branch` through a fresh producer.
+    pub(super) async fn append_on_branch(
+        table: &Table,
+        branch: &str,
+        data_files: Vec<DataFile>,
+    ) -> Result<ActionCommit> {
+        let mut producer = SimpleSnapshotProducer::new(AppendIntent {
+            commit_uuid: None,
+            snapshot_properties: HashMap::new(),
+            data_files,
+            target_branch: Some(branch.to_string()),
+        });
+        producer.apply(table).await
+    }
+
+    /// Applies every update of `commit` to `table`, as a local commit would.
+    pub(super) fn apply_updates(table: &Table, mut commit: ActionCommit) -> Table {
+        let mut builder = table.metadata().clone().into_builder(None);
+        for update in commit.take_updates() {
+            builder = update.apply(builder).unwrap();
+        }
+        let metadata = builder.build().unwrap().metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    pub(super) fn with_ref(table: &Table, name: &str, reference: SnapshotReference) -> Table {
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_ref(name, reference)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    fn ref_requirement(commit: &mut ActionCommit) -> (String, Option<i64>) {
+        commit
+            .take_requirements()
+            .into_iter()
+            .find_map(|r| match r {
+                TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id } => {
+                    Some((r#ref, snapshot_id))
+                }
+                _ => None,
+            })
+            .expect("commit should assert its ref")
+    }
+
+    #[tokio::test]
+    async fn test_new_branch_forks_from_main_head() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/main-1.parquet", 1)]).await;
+        let main_id = table.metadata().current_snapshot_id().unwrap();
+
+        let mut commit = append_on_branch(&table, "audit", vec![data_file(
+            &table,
+            "test/audit-1.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
+        assert_eq!(ref_requirement(&mut commit), ("audit".to_string(), None));
+        let updates = commit.take_updates();
+        let snapshot = updates
+            .iter()
+            .find_map(|u| match u {
+                TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(snapshot.parent_snapshot_id(), Some(main_id));
+        let refs: Vec<&str> = updates
+            .iter()
+            .filter_map(|u| match u {
+                TableUpdate::SetSnapshotRef { ref_name, .. } => Some(ref_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs, vec!["audit"], "main must not move");
+
+        let mut forked = table.metadata().clone().into_builder(None);
+        for update in updates {
+            forked = update.apply(forked).unwrap();
+        }
+        let forked = table
+            .clone()
+            .with_metadata(Arc::new(forked.build().unwrap().metadata));
+        assert_eq!(forked.metadata().current_snapshot_id(), Some(main_id));
+        assert_eq!(current_manifests(&forked, "audit").await.unwrap().len(), 2);
+        assert_eq!(
+            current_manifests(&forked, MAIN_BRANCH).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_existing_branch_builds_on_its_own_head() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/main-1.parquet", 1)]).await;
+        let commit = append_on_branch(&table, "audit", vec![data_file(
+            &table,
+            "test/audit-1.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
+        let table = apply_updates(&table, commit);
+        let audit_id = table
+            .metadata()
+            .snapshot_for_ref("audit")
+            .unwrap()
+            .snapshot_id();
+
+        // main moves on independently.
+        let table = append_to(&table, vec![data_file(&table, "test/main-2.parquet", 1)]).await;
+        let main_id = table.metadata().current_snapshot_id().unwrap();
+
+        let mut commit = append_on_branch(&table, "audit", vec![data_file(
+            &table,
+            "test/audit-2.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
+        assert_eq!(
+            ref_requirement(&mut commit),
+            ("audit".to_string(), Some(audit_id))
+        );
+        let table = apply_updates(&table, commit);
+        let head = table.metadata().snapshot_for_ref("audit").unwrap();
+        assert_eq!(head.parent_snapshot_id(), Some(audit_id));
+        assert_eq!(table.metadata().current_snapshot_id(), Some(main_id));
+        // audit sees its own two files only, not main's second file.
+        assert_eq!(current_manifests(&table, "audit").await.unwrap().len(), 3);
+        assert_eq!(
+            current_manifests(&table, MAIN_BRANCH).await.unwrap().len(),
+            2
+        );
+
+        // A file live on the branch is a duplicate there, but not on main.
+        let dup = [data_file(&table, "test/audit-1.parquet", 1)];
+        assert!(
+            validate_files_not_live(&table, "audit", &dup)
+                .await
+                .is_err()
+        );
+        validate_files_not_live(&table, MAIN_BRANCH, &dup)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_commit_to_tag_is_refused() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/main-1.parquet", 1)]).await;
+        let main_id = table.metadata().current_snapshot_id().unwrap();
+        let table = with_ref(
+            &table,
+            "v1",
+            SnapshotReference::new(main_id, SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }),
+        );
+        let Err(err) =
+            append_on_branch(&table, "v1", vec![data_file(&table, "test/x.parquet", 1)]).await
+        else {
+            panic!("a tag is not a branch");
+        };
+        assert!(err.message().contains("tag"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_branch_commit_keeps_retention() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/main-1.parquet", 1)]).await;
+        let main_id = table.metadata().current_snapshot_id().unwrap();
+        let retention = SnapshotRetention::branch(Some(5), Some(60_000), None);
+        let table = with_ref(
+            &table,
+            "audit",
+            SnapshotReference::new(main_id, retention.clone()),
+        );
+
+        let commit = append_on_branch(&table, "audit", vec![data_file(
+            &table,
+            "test/a.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
+        let table = apply_updates(&table, commit);
+        let reference = table.metadata().reference_by_name("audit").unwrap();
+        assert_eq!(reference.retention, retention);
+        assert_ne!(reference.snapshot_id, main_id);
+    }
+
+    #[tokio::test]
+    async fn test_commit_to_dangling_branch_is_refused() {
+        let base = make_v2_minimal_table();
+        let table = append_to(&base, vec![data_file(&base, "test/main-1.parquet", 1)]).await;
+        // Metadata holding a ref to an expired snapshot can arrive from a catalog;
+        // build it directly, the builder refuses it.
+        let mut metadata = table.metadata().clone();
+        metadata.refs.insert(
+            "audit".to_string(),
+            SnapshotReference::new(4242, SnapshotRetention::branch(None, None, None)),
+        );
+        let table = table.clone().with_metadata(Arc::new(metadata));
+        let Err(err) = append_on_branch(&table, "audit", vec![data_file(
+            &table,
+            "test/x.parquet",
+            1,
+        )])
+        .await
+        else {
+            panic!("a branch whose snapshot is gone must not start over empty");
+        };
+        assert!(err.message().contains("does not exist"), "{err}");
+    }
+}

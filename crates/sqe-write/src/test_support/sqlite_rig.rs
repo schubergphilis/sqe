@@ -384,8 +384,14 @@ pub fn identity_spec(schema: &ArrowSchema, columns: &[&str]) -> UnboundPartition
             .index_of(col)
             .unwrap_or_else(|_| panic!("column {col} not in schema"));
         let source_id = i32::try_from(idx + 1).expect("field id fits i32");
+        let field = crate::write_handler::unbound_partition_field(
+            source_id,
+            None,
+            col.to_string(),
+            Transform::Identity,
+        );
         builder = builder
-            .add_partition_field(source_id, *col, Transform::Identity)
+            .add_partition_field(field.expect("identity partition field"))
             .expect("add identity partition field");
     }
     builder.build()

@@ -24,7 +24,9 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
 
-use super::{build_partition_spec, create_table_at_location};
+use super::{
+    build_partition_spec, create_table_at_location, invalid_partition, unbound_partition_field,
+};
 use crate::ident::fold_unquoted_ident;
 
 /// The Trino properties SQE honours.
@@ -202,48 +204,43 @@ impl TrinoTableOptions {
                 .iter()
                 .map(|f| key(f.source_id, f.transform))
                 .collect();
-            if live
-                != wanted
-                    .iter()
-                    .map(|f| key(f.source_id, f.transform))
-                    .collect::<Vec<_>>()
-            {
+            // `partitioning` names one column per field, so every wanted
+            // field has a single source id.
+            let wanted_keys = wanted
+                .iter()
+                .map(|f| Ok(key(f.source_id()?, f.transform())))
+                .collect::<iceberg::Result<Vec<_>>>()
+                .map_err(invalid_partition)?;
+            if live != wanted_keys {
                 // A field some spec already had keeps its id and name, as
                 // Iceberg's own spec evolution does; a new one takes the next
                 // id after the last assigned (1000 on a table never partitioned).
                 let mut next_id = (meta.last_partition_id() + 1).max(1000);
                 let mut fields = Vec::with_capacity(wanted.len());
-                for mut field in wanted {
-                    let earlier = meta
-                        .partition_specs_iter()
-                        .flat_map(|s| s.fields())
-                        .find(|f| f.source_id == field.source_id && f.transform == field.transform);
-                    match earlier {
-                        Some(f) => {
-                            field.field_id = Some(f.field_id);
-                            field.name = f.name.clone();
+                let known = || meta.partition_specs_iter().flat_map(|s| s.fields());
+                for (field, (source_id, transform)) in wanted.iter().zip(wanted_keys) {
+                    let earlier =
+                        known().find(|f| f.source_id == source_id && f.transform == transform);
+                    let (field_id, name) = if let Some(f) = earlier {
+                        (f.field_id, f.name.clone())
+                    } else {
+                        // `bucket(id, 8)` after `bucket(id, 4)` would reuse
+                        // the name `id_bucket` for another field; Iceberg
+                        // names it `id_bucket_8`.
+                        let mut name = field.name().to_string();
+                        if known().any(|f| f.name == name) {
+                            name = match transform {
+                                Transform::Bucket(n) | Transform::Truncate(n) => {
+                                    format!("{name}_{n}")
+                                }
+                                _ => format!("{name}_{next_id}"),
+                            };
                         }
-                        None => {
-                            // `bucket(id, 8)` after `bucket(id, 4)` would reuse
-                            // the name `id_bucket` for another field; Iceberg
-                            // names it `id_bucket_8`.
-                            let taken = meta
-                                .partition_specs_iter()
-                                .flat_map(|s| s.fields())
-                                .any(|f| f.name == field.name);
-                            if taken {
-                                field.name = match field.transform {
-                                    Transform::Bucket(n) | Transform::Truncate(n) => {
-                                        format!("{}_{n}", field.name)
-                                    }
-                                    _ => format!("{}_{next_id}", field.name),
-                                };
-                            }
-                            field.field_id = Some(next_id);
-                            next_id += 1;
-                        }
-                    }
-                    fields.push(field);
+                        next_id += 1;
+                        (next_id - 1, name)
+                    };
+                    let field = unbound_partition_field(source_id, Some(field_id), name, transform);
+                    fields.push(field?);
                 }
                 requirements.push(TableRequirement::DefaultSpecIdMatch {
                     default_spec_id: meta.default_partition_spec_id(),
@@ -254,10 +251,10 @@ impl TrinoTableOptions {
                 let same = |s: &iceberg::spec::PartitionSpec| {
                     s.fields().len() == fields.len()
                         && s.fields().iter().zip(&fields).all(|(a, b)| {
-                            Some(a.field_id) == b.field_id
-                                && a.source_id == b.source_id
-                                && a.transform == b.transform
-                                && a.name == b.name
+                            Some(a.field_id) == b.field_id()
+                                && b.source_ids() == [a.source_id]
+                                && a.transform == b.transform()
+                                && a.name == b.name()
                         })
                 };
                 if let Some(spec) = meta.partition_specs_iter().find(|s| same(s)) {
@@ -911,7 +908,7 @@ mod tests {
         let got: Vec<_> = spec
             .fields()
             .iter()
-            .map(|f| (f.source_id, f.transform))
+            .map(|f| (f.source_id().unwrap(), f.transform()))
             .collect();
         assert_eq!(
             got,

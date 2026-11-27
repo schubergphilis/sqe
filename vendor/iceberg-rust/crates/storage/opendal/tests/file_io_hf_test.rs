@@ -56,7 +56,7 @@ mod tests {
 
     fn get_file_io(token: &str) -> FileIO {
         set_up();
-        FileIOBuilder::new(Arc::new(OpenDalStorageFactory::hf()))
+        FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Hf))
             .with_props(vec![(HF_TOKEN, token.to_string())])
             .build()
     }
@@ -296,7 +296,7 @@ mod tests {
         set_up();
 
         // Build FileIO with HF_REVISION set in config — paths without @revision use it.
-        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::hf()))
+        let file_io = FileIOBuilder::new(Arc::new(OpenDalStorageFactory::Hf))
             .with_props(vec![
                 (HF_TOKEN, token.to_string()),
                 (HF_REVISION, "main".to_string()),

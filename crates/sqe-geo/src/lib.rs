@@ -156,8 +156,10 @@ fn earth_model(name: &str, fields: &[FieldRef]) -> Result<Option<Earth>> {
 }
 
 /// The CRS and edge model a `geoarrow.wkb` field carries; `None` for any
-/// other field. An absent CRS is `OGC:CRS84`, the Iceberg default; a PROJJSON
-/// object CRS is kept as its JSON text.
+/// other field. An absent CRS is `SRID:0`, unknown, as GeoArrow defines it:
+/// iceberg-rust tags the Iceberg default `OGC:CRS84` explicitly and leaves
+/// the CRS out only for `srid:0`. A PROJJSON object CRS is kept as its JSON
+/// text.
 fn wkb_crs_and_edges(field: &Field) -> Option<(String, Option<String>)> {
     if field.metadata().get(EXTENSION_NAME).map(String::as_str) != Some(GEOARROW_WKB) {
         return None;
@@ -169,7 +171,7 @@ fn wkb_crs_and_edges(field: &Field) -> Option<(String, Option<String>)> {
     let crs = match meta.as_ref().and_then(|m| m.get("crs")) {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(other) if !other.is_null() => other.to_string(),
-        _ => "OGC:CRS84".to_string(),
+        _ => "SRID:0".to_string(),
     };
     let edges = meta
         .as_ref()
@@ -1448,7 +1450,7 @@ mod tests {
     fn ddl_type_and_srid_from_field_metadata() {
         let cases = [
             (Some(r#"{"crs":"OGC:CRS84"}"#), "geometry(4326)", 4326),
-            (None, "geometry(4326)", 4326),
+            (None, "geometry(0)", 0),
             (Some(r#"{"crs":"EPSG:3857"}"#), "geometry(3857)", 3857),
             (Some(r#"{"crs":"SRID:0"}"#), "geometry(0)", 0),
             (

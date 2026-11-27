@@ -48,11 +48,16 @@ unused_qualifications = "deny"
 [workspace.dependencies]
 aes-gcm = "0.10"
 anyhow = "1.0.72"
-apache-avro = { version = "0.21", features = ["snappy", "zstandard"] }
+apache-avro = { version = "0.22", features = ["snappy", "zstandard"] }
 array-init = "2"
 arrow = "59.2"
 arrow-arith = "59.2"
 arrow-array = "59.2"
+arrow-avro = { version = "59.2", default-features = false, features = [
+  "deflate",
+  "snappy",
+  "zstd",
+] }
 arrow-buffer = "59.2"
 arrow-cast = "59.2"
 arrow-ord = "59.2"
@@ -79,8 +84,13 @@ aws-sdk-glue = { version = "1.85", default-features = false, features = [
 aws-sdk-s3tables = { version = "1.28", default-features = false, features = [
   "rt-tokio",
 ] }
+aws-credential-types = "1.2"
 aws-smithy-http-client = { version = "1.1.12", default-features = false, features = [
   "rustls-ring",
+] }
+aws-sigv4 = { version = "1.4", default-features = false, features = [
+  "sign-http",
+  "http1",
 ] }
 backon = "1.5.1"
 base64 = "0.22.1"
@@ -119,6 +129,7 @@ metainfo = "0.7.14"
 minijinja = "2.12.0"
 mockall = "0.13.1"
 mockito = "1"
+moka = "0.12.10"
 motore-macros = "0.4.3"
 murmur3 = "0.5.2"
 once_cell = "1.20"
@@ -145,7 +156,7 @@ pyo3 = "0.29"
 quote = "1"
 rand = "0.9.3"
 regex = "1.11.3"
-reqwest = { version = "0.12.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 roaring = { version = "0.11" }
 rstest = "0.26"
 serde = { version = "1.0.219", features = ["rc"] }
@@ -154,6 +165,7 @@ serde_derive = "1.0.219"
 serde_json = "1.0.142"
 serde_repr = "0.1.16"
 serde_with = "3.4"
+sha2 = "0.10"
 sqlx = { version = "0.9.0", default-features = false }
 strum = "0.27.2"
 syn = "2"
@@ -172,4 +184,4 @@ uuid = { version = "1.18", features = ["v7"] }
 volo = "0.10.6"
 volo-thrift = "0.10.8"
 zeroize = "1.7"
-zstd = "0.13.3"
+zstd = { version = "0.13.3", default-features = false }

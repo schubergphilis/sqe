@@ -34,6 +34,7 @@
 mod azblob;
 mod azdls;
 mod gcs;
+mod hdfs_native;
 mod hf;
 mod oss;
 mod s3;
@@ -43,6 +44,7 @@ use std::collections::HashMap;
 pub use azblob::*;
 pub use azdls::*;
 pub use gcs::*;
+pub use hdfs_native::*;
 pub use hf::*;
 pub use oss::*;
 pub use s3::*;

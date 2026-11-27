@@ -361,27 +361,164 @@ impl PartitionKey {
 /// Reference to [`UnboundPartitionSpec`].
 pub type UnboundPartitionSpecRef = Arc<UnboundPartitionSpec>;
 /// Unbound partition field can be built without a schema and later bound to a schema.
+///
+/// The fields are private so that an instance is always well formed: in particular
+/// `source_ids` holds at least one id, which [`UnboundPartitionField::builder`] checks when the
+/// field is built.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, TypedBuilder)]
-#[serde(rename_all = "kebab-case", try_from = "UnboundPartitionFieldSerde")]
+#[serde(
+    try_from = "self::_serde::UnboundPartitionFieldSerde",
+    into = "self::_serde::UnboundPartitionFieldSerde"
+)]
+#[builder(build_method(into = Result<UnboundPartitionField>))]
 pub struct UnboundPartitionField {
-    /// A source column id from the table’s schema
-    pub source_id: i32,
+    /// The source column ids from the table’s schema. A single-argument transform reads one
+    /// id; a v3 multi-argument transform reads several.
+    source_ids: Vec<i32>,
     /// A partition field id that is used to identify a partition field and is unique within a partition spec.
     /// In v2 table metadata, it is unique across all partition specs.
     #[builder(default, setter(strip_option(fallback = field_id_opt)))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub field_id: Option<i32>,
+    field_id: Option<i32>,
     /// A partition name.
-    pub name: String,
+    #[builder(setter(into))]
+    name: String,
     /// A transform that is applied to the source column to produce a partition value.
-    pub transform: Transform,
+    transform: Transform,
+}
+
+impl UnboundPartitionField {
+    /// The single source column id this field reads.
+    ///
+    /// Returns an error for a multi-argument field, which reads several columns and therefore
+    /// has no single source id. Use [`Self::source_ids`] to handle both shapes.
+    pub fn source_id(&self) -> Result<i32> {
+        match self.source_ids.as_slice() {
+            [source_id] => Ok(*source_id),
+            source_ids => Err(invalid_data!(
+                "Partition field '{}' reads {} source columns and has no single source id",
+                self.name,
+                source_ids.len()
+            )),
+        }
+    }
+
+    /// The source column ids this field reads, in order. Never empty.
+    pub fn source_ids(&self) -> &[i32] {
+        &self.source_ids
+    }
+
+    /// The partition field id, when one was assigned.
+    pub fn field_id(&self) -> Option<i32> {
+        self.field_id
+    }
+
+    /// The partition name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The transform applied to the source columns to produce a partition value.
+    pub fn transform(&self) -> Transform {
+        self.transform
+    }
+
+    /// Return this field with the given partition field id assigned.
+    pub fn with_field_id(self, field_id: i32) -> Self {
+        Self {
+            field_id: Some(field_id),
+            ..self
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.source_ids.is_empty() {
+            return Err(invalid_data!("Empty source-ids is not allowed"));
+        }
+        Ok(())
+    }
+}
+
+impl From<UnboundPartitionField> for Result<UnboundPartitionField> {
+    fn from(field: UnboundPartitionField) -> Self {
+        field.validate()?;
+        Ok(field)
+    }
+}
+
+mod _serde {
+    use serde::{Deserialize, Serialize};
+
+    use super::UnboundPartitionField;
+    use crate::Error;
+    use crate::error::invalid_data;
+    use crate::spec::Transform;
+
+    /// Per the spec a single-argument field carries `source-id` and a multi-argument field
+    /// carries `source-ids`. Either spelling is read, but not both at once; the one that
+    /// matches the field is written.
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub(super) struct UnboundPartitionFieldSerde {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_ids: Option<Vec<i32>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_id: Option<i32>,
+        name: String,
+        transform: Transform,
+    }
+
+    impl TryFrom<UnboundPartitionFieldSerde> for UnboundPartitionField {
+        type Error = Error;
+
+        fn try_from(value: UnboundPartitionFieldSerde) -> Result<Self, Error> {
+            let source_ids = match (value.source_id, value.source_ids) {
+                (Some(source_id), None) => vec![source_id],
+                (None, Some(source_ids)) => source_ids,
+                (Some(_), Some(_)) => {
+                    return Err(invalid_data!(
+                        "source-id and source-ids are mutually exclusive"
+                    ));
+                }
+                (None, None) => {
+                    return Err(invalid_data!(
+                        "Either `source-id` or `source-ids` must be present"
+                    ));
+                }
+            };
+
+            UnboundPartitionField::builder()
+                .source_ids(source_ids)
+                .field_id_opt(value.field_id)
+                .name(value.name)
+                .transform(value.transform)
+                .build()
+        }
+    }
+
+    impl From<UnboundPartitionField> for UnboundPartitionFieldSerde {
+        fn from(value: UnboundPartitionField) -> Self {
+            let (source_id, source_ids) = match value.source_ids.as_slice() {
+                [source_id] => (Some(*source_id), None),
+                _ => (None, Some(value.source_ids)),
+            };
+            Self {
+                source_id,
+                source_ids,
+                field_id: value.field_id,
+                name: value.name,
+                transform: value.transform,
+            }
+        }
+    }
 }
 
 // SQE PATCH (sqe#864): the V3 spec lets a partition field name its sources
 // as `source-ids` instead of `source-id`. iceberg-java writes `source-ids`
 // only for a multi-argument field, but a one-element list is legal and means
 // the same as `source-id`. A lone field with several sources cannot be held
-// by the single `source_id` below, so it is refused with an error naming the
+// by the single `source_id` of a bound `PartitionField`, so it is refused with an error naming the
 // field rather than read through its first id, which would prune on the
 // wrong column and drop the other ids on the next commit. Serialization is
 // unchanged: `source-id` is always written. A whole `PartitionSpec` (table
@@ -397,34 +534,11 @@ struct PartitionFieldSerde {
     transform: Transform,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct UnboundPartitionFieldSerde {
-    source_id: Option<i32>,
-    source_ids: Option<Vec<i32>>,
-    field_id: Option<i32>,
-    name: String,
-    transform: Transform,
-}
-
 impl TryFrom<PartitionFieldSerde> for PartitionField {
     type Error = String;
 
     fn try_from(value: PartitionFieldSerde) -> std::result::Result<Self, Self::Error> {
         Ok(PartitionField {
-            source_id: single_source_id(&value.name, value.source_id, value.source_ids)?,
-            field_id: value.field_id,
-            name: value.name,
-            transform: value.transform,
-        })
-    }
-}
-
-impl TryFrom<UnboundPartitionFieldSerde> for UnboundPartitionField {
-    type Error = String;
-
-    fn try_from(value: UnboundPartitionFieldSerde) -> std::result::Result<Self, Self::Error> {
-        Ok(UnboundPartitionField {
             source_id: single_source_id(&value.name, value.source_id, value.source_ids)?,
             field_id: value.field_id,
             name: value.name,
@@ -648,7 +762,7 @@ fn has_sequential_ids(field_ids: impl Iterator<Item = i32>) -> bool {
 impl From<PartitionField> for UnboundPartitionField {
     fn from(field: PartitionField) -> Self {
         UnboundPartitionField {
-            source_id: field.source_id,
+            source_ids: vec![field.source_id],
             field_id: Some(field.field_id),
             name: field.name,
             transform: field.transform,
@@ -688,19 +802,14 @@ impl UnboundPartitionSpecBuilder {
     }
 
     /// Add a new partition field to the partition spec from an unbound partition field.
-    pub fn add_partition_field(
-        self,
-        source_id: i32,
-        target_name: impl ToString,
-        transformation: Transform,
-    ) -> Result<Self> {
-        let field = UnboundPartitionField {
-            source_id,
-            field_id: None,
-            name: target_name.to_string(),
-            transform: transformation,
-        };
-        self.add_partition_field_internal(field)
+    pub fn add_partition_field(mut self, field: UnboundPartitionField) -> Result<Self> {
+        self.check_name_set_and_unique(&field.name)?;
+        self.check_for_redundant_partitions(&field.source_ids, &field.transform)?;
+        if let Some(partition_field_id) = field.field_id {
+            self.check_partition_id_unique(partition_field_id)?;
+        }
+        self.fields.push(field);
+        Ok(self)
     }
 
     /// Add multiple partition fields to the partition spec.
@@ -710,19 +819,9 @@ impl UnboundPartitionSpecBuilder {
     ) -> Result<Self> {
         let mut builder = self;
         for field in fields {
-            builder = builder.add_partition_field_internal(field)?;
+            builder = builder.add_partition_field(field)?;
         }
         Ok(builder)
-    }
-
-    fn add_partition_field_internal(mut self, field: UnboundPartitionField) -> Result<Self> {
-        self.check_name_set_and_unique(&field.name)?;
-        self.check_for_redundant_partitions(field.source_id, &field.transform)?;
-        if let Some(partition_field_id) = field.field_id {
-            self.check_partition_id_unique(partition_field_id)?;
-        }
-        self.fields.push(field);
-        Ok(self)
     }
 
     /// Build the unbound partition spec.
@@ -818,7 +917,7 @@ impl PartitionSpecBuilder {
             })?
             .id;
         let field = UnboundPartitionField {
-            source_id,
+            source_ids: vec![source_id],
             field_id: None,
             name: target_name.into(),
             transform,
@@ -836,7 +935,7 @@ impl PartitionSpecBuilder {
     /// granularity of the same column. [`UnboundPartitionSpec::bind`] accepts such fields.
     pub fn add_unbound_field(self, field: UnboundPartitionField) -> Result<Self> {
         self.check_name_set_and_unique(&field.name)?;
-        self.check_for_redundant_partitions(field.source_id, &field.transform)?;
+        self.check_for_redundant_partitions(&field.source_ids, &field.transform)?;
         self.add_field_allowing_redundancy(field, false)
     }
 
@@ -913,7 +1012,7 @@ impl PartitionSpecBuilder {
             };
 
             bound_fields.push(PartitionField {
-                source_id: field.source_id,
+                source_id: field.source_id()?,
                 field_id: partition_field_id,
                 name: field.name,
                 transform: field.transform,
@@ -934,14 +1033,14 @@ impl PartitionSpecBuilder {
         match schema.field_by_name(field.name.as_str()) {
             Some(schema_collision) => {
                 if field.transform.may_share_name_with_source() {
-                    if schema_collision.id == field.source_id {
+                    if schema_collision.id == field.source_id()? {
                         Ok(())
                     } else {
                         Err(invalid_data!(
                             "Cannot create identity or void partition sourced from different field in schema. Field name '{}' has id `{}` in schema but partition source id is `{}`",
                             field.name,
                             schema_collision.id,
-                            field.source_id
+                            field.source_id()?
                         ))
                     }
                 } else {
@@ -962,11 +1061,11 @@ impl PartitionSpecBuilder {
         schema: &Schema,
         allow_non_primitive_void_source: bool,
     ) -> Result<()> {
-        let schema_field = schema.field_by_id(field.source_id).ok_or_else(|| {
-            invalid_data!(
-                "Cannot find partition source field with id `{}` in schema",
-                field.source_id
-            )
+        // A multi-argument field is rejected here on purpose: a bound `PartitionField` has
+        // no place for more than one source id yet.
+        let source_id = field.source_id()?;
+        let schema_field = schema.field_by_id(source_id).ok_or_else(|| {
+            invalid_data!("Cannot find partition source field with id `{source_id}` in schema")
         })?;
 
         // SQE PATCH (sqe#864): a reader cannot type-check a transform it does
@@ -1020,15 +1119,19 @@ trait CorePartitionSpecValidator {
     }
 
     /// For a single source-column transformations must be unique.
-    fn check_for_redundant_partitions(&self, source_id: i32, transform: &Transform) -> Result<()> {
+    fn check_for_redundant_partitions(
+        &self,
+        source_ids: &[i32],
+        transform: &Transform,
+    ) -> Result<()> {
         let collision = self.fields().iter().find(|f| {
-            f.source_id == source_id && f.transform.dedup_name() == transform.dedup_name()
+            f.source_ids == source_ids && f.transform.dedup_name() == transform.dedup_name()
         });
 
         if let Some(collision) = collision {
             Err(invalid_data!(
-                "Cannot add redundant partition with source id `{}` and transform `{}`. A partition with the same source id and transform already exists with name `{}`",
-                source_id,
+                "Cannot add redundant partition with source ids `{:?}` and transform `{}`. A partition with the same source ids and transform already exists with name `{}`",
+                source_ids,
                 transform.dedup_name(),
                 collision.name
             ))
@@ -1125,8 +1228,8 @@ mod tests {
         assert!(written.get("source-ids").is_none());
         let unbound: UnboundPartitionField =
             serde_json::from_str(&field(r#""source-ids": [3]"#)).unwrap();
-        assert_eq!(3, unbound.source_id);
-        assert_eq!(Some(1000), unbound.field_id);
+        assert_eq!(3, unbound.source_id().unwrap());
+        assert_eq!(Some(1000), unbound.field_id());
 
         // A multi-argument field is refused by name, never read through its
         // first id.
@@ -1141,10 +1244,15 @@ mod tests {
                 err.to_string().contains("partition field `p`"),
                 "{sources}: {err}"
             );
-            let err = serde_json::from_str::<UnboundPartitionField>(&field(sources)).unwrap_err();
+            // An unbound field may read several columns (a v3 multi-argument
+            // transform); binding it is what refuses that shape.
+            // Its own errors do not name the field.
+            if sources == r#""source-ids": [3, 4]"# {
+                continue;
+            }
             assert!(
-                err.to_string().contains("partition field `p`"),
-                "{sources}: {err}"
+                serde_json::from_str::<UnboundPartitionField>(&field(sources)).is_err(),
+                "{sources}"
             );
         }
         let err = serde_json::from_str::<PartitionField>(&field(r#""source-ids": [3, 4]"#))
@@ -1293,15 +1401,17 @@ mod tests {
         let partition_spec = PartitionSpec::builder(schema.clone())
             .add_unbound_fields(vec![
                 UnboundPartitionField::builder()
-                    .source_id(1)
+                    .source_ids(vec![1])
                     .name("id".to_string())
                     .transform(Transform::Identity)
-                    .build(),
+                    .build()
+                    .unwrap(),
                 UnboundPartitionField::builder()
-                    .source_id(2)
+                    .source_ids(vec![2])
                     .name("name_string".to_string())
                     .transform(Transform::Void)
-                    .build(),
+                    .build()
+                    .unwrap(),
             ])
             .unwrap()
             .with_spec_id(1)
@@ -1316,15 +1426,17 @@ mod tests {
             .with_spec_id(1)
             .add_unbound_fields(vec![
                 UnboundPartitionField::builder()
-                    .source_id(1)
+                    .source_ids(vec![1])
                     .name("id_void".to_string())
                     .transform(Transform::Void)
-                    .build(),
+                    .build()
+                    .unwrap(),
                 UnboundPartitionField::builder()
-                    .source_id(2)
+                    .source_ids(vec![2])
                     .name("name_void".to_string())
                     .transform(Transform::Void)
-                    .build(),
+                    .build()
+                    .unwrap(),
             ])
             .unwrap()
             .build()
@@ -1362,17 +1474,17 @@ mod tests {
         let partition_spec: UnboundPartitionSpec = serde_json::from_str(spec).unwrap();
         assert_eq!(Some(1), partition_spec.spec_id);
 
-        assert_eq!(4, partition_spec.fields[0].source_id);
+        assert_eq!(4, partition_spec.fields[0].source_id().unwrap());
         assert_eq!(Some(1000), partition_spec.fields[0].field_id);
         assert_eq!("ts_day", partition_spec.fields[0].name);
         assert_eq!(Transform::Day, partition_spec.fields[0].transform);
 
-        assert_eq!(1, partition_spec.fields[1].source_id);
+        assert_eq!(1, partition_spec.fields[1].source_id().unwrap());
         assert_eq!(Some(1001), partition_spec.fields[1].field_id);
         assert_eq!("id_bucket", partition_spec.fields[1].name);
         assert_eq!(Transform::Bucket(16), partition_spec.fields[1].transform);
 
-        assert_eq!(2, partition_spec.fields[2].source_id);
+        assert_eq!(2, partition_spec.fields[2].source_id().unwrap());
         assert_eq!(Some(1002), partition_spec.fields[2].field_id);
         assert_eq!("id_truncate", partition_spec.fields[2].name);
         assert_eq!(Transform::Truncate(4), partition_spec.fields[2].transform);
@@ -1389,7 +1501,7 @@ mod tests {
         let partition_spec: UnboundPartitionSpec = serde_json::from_str(spec).unwrap();
         assert_eq!(None, partition_spec.spec_id);
 
-        assert_eq!(4, partition_spec.fields[0].source_id);
+        assert_eq!(4, partition_spec.fields[0].source_id().unwrap());
         assert_eq!(None, partition_spec.fields[0].field_id);
         assert_eq!("ts_day", partition_spec.fields[0].name);
         assert_eq!(Transform::Day, partition_spec.fields[0].transform);
@@ -1398,7 +1510,14 @@ mod tests {
     #[test]
     fn test_unbound_partition_spec_serialization_skips_none_fields() {
         let spec = UnboundPartitionSpec::builder()
-            .add_partition_field(4, "ts_day".to_string(), Transform::Day)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![4])
+                    .name("ts_day")
+                    .transform(Transform::Day)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -1576,9 +1695,9 @@ mod tests {
         assert_eq!(
             partition_spec.partition_type(&schema).unwrap(),
             StructType::new(vec![
-                NestedField::optional(1000, "ts_day", PrimitiveType::Date.into()).into(),
-                NestedField::optional(1001, "id_bucket", PrimitiveType::Int.into()).into(),
-                NestedField::optional(1002, "id_truncate", PrimitiveType::String.into()).into(),
+                NestedField::optional(1000, "ts_day", PrimitiveType::Date).into(),
+                NestedField::optional(1001, "id_bucket", PrimitiveType::Int).into(),
+                NestedField::optional(1002, "id_truncate", PrimitiveType::String).into(),
             ])
         );
 
@@ -1587,16 +1706,16 @@ mod tests {
         assert_eq!(
             partition_spec.partition_type(&empty_schema).unwrap(),
             StructType::new(vec![
-                NestedField::optional(1000, "ts_day", PrimitiveType::Date.into()).into(),
-                NestedField::optional(1001, "id_bucket", PrimitiveType::Int.into()).into(),
-                NestedField::optional(1002, "id_truncate", PrimitiveType::Unknown.into()).into(),
+                NestedField::optional(1000, "ts_day", PrimitiveType::Date).into(),
+                NestedField::optional(1001, "id_bucket", PrimitiveType::Int).into(),
+                NestedField::optional(1002, "id_truncate", PrimitiveType::Unknown).into(),
             ])
         );
 
         // Missing sources must not suppress validation of transforms on remaining sources.
         let incompatible_schema = Schema::builder()
             .with_fields(vec![
-                NestedField::required(1, "id", PrimitiveType::Boolean.into()).into(),
+                NestedField::required(1, "id", PrimitiveType::Boolean).into(),
             ])
             .build()
             .unwrap();
@@ -1637,7 +1756,7 @@ mod tests {
             assert_eq!(
                 spec.partition_type(&schema).unwrap(),
                 StructType::new(vec![
-                    NestedField::optional(1000, "partition", expected_type.into()).into(),
+                    NestedField::optional(1000, "partition", expected_type).into(),
                 ])
             );
         }
@@ -1646,9 +1765,23 @@ mod tests {
     #[test]
     fn test_builder_disallow_duplicate_names() {
         UnboundPartitionSpec::builder()
-            .add_partition_field(1, "ts_day".to_string(), Transform::Day)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("ts_day")
+                    .transform(Transform::Day)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
-            .add_partition_field(2, "ts_day".to_string(), Transform::Day)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("ts_day")
+                    .transform(Transform::Day)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap_err();
     }
 
@@ -1663,14 +1796,14 @@ mod tests {
             .unwrap();
         PartitionSpec::builder(schema.clone())
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: Some(1000),
                 name: "id".to_string(),
                 transform: Transform::Identity,
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: Some(1000),
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -1691,14 +1824,14 @@ mod tests {
         let spec = PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 name: "id".to_string(),
                 transform: Transform::Identity,
                 field_id: Some(1012),
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 name: "name_void".to_string(),
                 transform: Transform::Void,
                 field_id: None,
@@ -1706,7 +1839,7 @@ mod tests {
             .unwrap()
             // Should keep its ID even if its lower
             .add_unbound_field(UnboundPartitionField {
-                source_id: 3,
+                source_ids: vec![3],
                 name: "year".to_string(),
                 transform: Transform::Year,
                 field_id: Some(1),
@@ -1783,7 +1916,7 @@ mod tests {
         let err = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id".to_string(),
                 transform: Transform::Bucket(16),
@@ -1810,7 +1943,7 @@ mod tests {
         PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id".to_string(),
                 transform: Transform::Identity,
@@ -1823,7 +1956,7 @@ mod tests {
         PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: None,
                 name: "id".to_string(),
                 transform: Transform::Identity,
@@ -1847,13 +1980,13 @@ mod tests {
             .with_spec_id(1)
             .add_unbound_fields(vec![
                 UnboundPartitionField {
-                    source_id: 1,
+                    source_ids: vec![1],
                     field_id: None,
                     name: "id_bucket".to_string(),
                     transform: Transform::Bucket(16),
                 },
                 UnboundPartitionField {
-                    source_id: 2,
+                    source_ids: vec![2],
                     field_id: None,
                     name: "name".to_string(),
                     transform: Transform::Identity,
@@ -1868,13 +2001,13 @@ mod tests {
             .with_spec_id(1)
             .add_unbound_fields(vec![
                 UnboundPartitionField {
-                    source_id: 1,
+                    source_ids: vec![1],
                     field_id: None,
                     name: "id_bucket".to_string(),
                     transform: Transform::Bucket(16),
                 },
                 UnboundPartitionField {
-                    source_id: 4,
+                    source_ids: vec![4],
                     field_id: None,
                     name: "name".to_string(),
                     transform: Transform::Identity,
@@ -1896,7 +2029,7 @@ mod tests {
         let err = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_fields(vec![UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: None,
                 name: "v_part".to_string(),
                 transform: Transform::Identity,
@@ -1921,12 +2054,14 @@ mod tests {
 
         let err = PartitionSpec::builder(schema)
             .with_spec_id(1)
-            .add_unbound_fields(vec![UnboundPartitionField {
-                source_id: 2,
-                field_id: None,
-                name: "v_part".to_string(),
-                transform: Transform::Void,
-            }])
+            .add_unbound_fields(vec![
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("v_part")
+                    .transform(Transform::Void)
+                    .build()
+                    .unwrap(),
+            ])
             .expect_err("void on a non-primitive source must not be allowed");
 
         assert_eq!(
@@ -1946,7 +2081,14 @@ mod tests {
             .unwrap();
         let unbound = UnboundPartitionSpec::builder()
             .with_spec_id(1)
-            .add_partition_field(2, "v_part", Transform::Void)
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![2])
+                    .name("v_part")
+                    .transform(Transform::Void)
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .build();
 
@@ -1964,12 +2106,22 @@ mod tests {
     fn test_builder_disallows_redundant() {
         let err = UnboundPartitionSpec::builder()
             .with_spec_id(1)
-            .add_partition_field(1, "id_bucket[16]".to_string(), Transform::Bucket(16))
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("id_bucket[16]")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
+            )
             .unwrap()
             .add_partition_field(
-                1,
-                "id_bucket_with_other_name".to_string(),
-                Transform::Bucket(16),
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("id_bucket_with_other_name")
+                    .transform(Transform::Bucket(16))
+                    .build()
+                    .unwrap(),
             )
             .unwrap_err();
         assert!(err.message().contains("redundant partition"));
@@ -1987,7 +2139,7 @@ mod tests {
 
     fn ts_field(field_id: i32, name: &str, transform: Transform) -> UnboundPartitionField {
         UnboundPartitionField {
-            source_id: 1,
+            source_ids: vec![1],
             field_id: Some(field_id),
             name: name.to_string(),
             transform,
@@ -2051,7 +2203,7 @@ mod tests {
     #[test]
     fn test_bind_accepts_identical_fields_with_different_names() {
         let bucket_field = |field_id: i32, name: &str| UnboundPartitionField {
-            source_id: 2,
+            source_ids: vec![2],
             field_id: Some(field_id),
             name: name.to_string(),
             transform: Transform::Bucket(16),
@@ -2131,7 +2283,7 @@ mod tests {
         PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_year".to_string(),
                 transform: Transform::Year,
@@ -2144,7 +2296,7 @@ mod tests {
         let spec = UnboundPartitionSpec::builder()
             .with_spec_id(1)
             .add_partition_fields(vec![UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket[16]".to_string(),
                 transform: Transform::Bucket(16),
@@ -2155,7 +2307,7 @@ mod tests {
         assert_eq!(spec, UnboundPartitionSpec {
             spec_id: Some(1),
             fields: vec![UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket[16]".to_string(),
                 transform: Transform::Bucket(16),
@@ -2176,7 +2328,7 @@ mod tests {
         let partition_spec_1 = PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -2188,7 +2340,7 @@ mod tests {
         let partition_spec_2 = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -2212,7 +2364,7 @@ mod tests {
         let partition_spec_1 = PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -2224,7 +2376,7 @@ mod tests {
         let partition_spec_2 = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(32),
@@ -2249,7 +2401,7 @@ mod tests {
         let partition_spec_1 = PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -2261,7 +2413,7 @@ mod tests {
         let partition_spec_2 = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -2286,14 +2438,14 @@ mod tests {
         let partition_spec_1 = PartitionSpec::builder(schema.clone())
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: None,
                 name: "name".to_string(),
                 transform: Transform::Identity,
@@ -2305,14 +2457,14 @@ mod tests {
         let partition_spec_2 = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: None,
                 name: "name".to_string(),
                 transform: Transform::Identity,
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: None,
                 name: "id_bucket".to_string(),
                 transform: Transform::Bucket(16),
@@ -2347,14 +2499,14 @@ mod tests {
         let spec = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: Some(1001),
                 name: "id".to_string(),
                 transform: Transform::Identity,
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: Some(1000),
                 name: "name".to_string(),
                 transform: Transform::Identity,
@@ -2379,14 +2531,14 @@ mod tests {
         let spec = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: Some(1000),
                 name: "id".to_string(),
                 transform: Transform::Identity,
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: Some(1001),
                 name: "name".to_string(),
                 transform: Transform::Identity,
@@ -2413,14 +2565,14 @@ mod tests {
         let spec = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: Some(999),
                 name: "id".to_string(),
                 transform: Transform::Identity,
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: Some(1000),
                 name: "name".to_string(),
                 transform: Transform::Identity,
@@ -2447,14 +2599,14 @@ mod tests {
         let spec = PartitionSpec::builder(schema)
             .with_spec_id(1)
             .add_unbound_field(UnboundPartitionField {
-                source_id: 1,
+                source_ids: vec![1],
                 field_id: Some(1000),
                 name: "id".to_string(),
                 transform: Transform::Identity,
             })
             .unwrap()
             .add_unbound_field(UnboundPartitionField {
-                source_id: 2,
+                source_ids: vec![2],
                 field_id: Some(1002),
                 name: "name".to_string(),
                 transform: Transform::Identity,
@@ -2466,6 +2618,68 @@ mod tests {
         assert_eq!(1000, spec.fields[0].field_id);
         assert_eq!(1002, spec.fields[1].field_id);
         assert!(!spec.has_sequential_ids());
+    }
+
+    #[test]
+    fn test_partition_to_path_with_dropped_source_column() {
+        for (source_type, transform, value, expected) in [
+            (
+                PrimitiveType::Int,
+                Transform::Identity,
+                Literal::int(1),
+                "p=1",
+            ),
+            (
+                PrimitiveType::Timestamp,
+                Transform::Identity,
+                Literal::long(1),
+                "p=1",
+            ),
+            (
+                PrimitiveType::Int,
+                Transform::Truncate(10),
+                Literal::int(10),
+                "p=10",
+            ),
+            (
+                PrimitiveType::Decimal {
+                    precision: 9,
+                    scale: 2,
+                },
+                Transform::Identity,
+                Literal::decimal(123),
+                "p=123",
+            ),
+            (
+                PrimitiveType::Uuid,
+                Transform::Identity,
+                Literal::uuid_from_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap(),
+                "p=f79c3e09-677c-4bbd-a479-3f349cb785e7",
+            ),
+        ] {
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "kept", PrimitiveType::Int).into(),
+                    NestedField::required(2, "dropped", source_type).into(),
+                ])
+                .build()
+                .unwrap();
+            let spec = PartitionSpec::builder(schema)
+                .add_partition_field("dropped", "p", transform)
+                .unwrap()
+                .build()
+                .unwrap();
+            let current_schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "kept", PrimitiveType::Int).into(),
+                ])
+                .build()
+                .unwrap();
+            assert_eq!(
+                spec.partition_to_path(&Struct::from_iter([Some(value)]), current_schema.into()),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2587,6 +2801,108 @@ mod tests {
         assert_eq!(
             spec.partition_to_path(&data, schema.into()),
             "data=a%2Fb%2Fc%2Fd/data_truc_10=a%2Fb%2Fc%2Fd"
+        );
+    }
+
+    #[test]
+    fn test_unbound_partition_field_reads_source_ids_only() {
+        let field: UnboundPartitionField = serde_json::from_str(
+            r#"{"source-ids": [1, 2], "name": "m", "transform": "bucket[4]"}"#,
+        )
+        .unwrap();
+
+        assert_eq!([1, 2], field.source_ids());
+        // a multi-argument field has no single source id
+        assert!(
+            field
+                .source_id()
+                .unwrap_err()
+                .to_string()
+                .contains("has no single source id")
+        );
+
+        let serialized = serde_json::to_value(&field).unwrap();
+        assert_eq!(
+            Some(&serde_json::json!([1, 2])),
+            serialized.get("source-ids")
+        );
+        assert!(serialized.get("source-id").is_none());
+    }
+
+    #[test]
+    fn test_unbound_partition_field_single_source_id_round_trip() {
+        let field: UnboundPartitionField =
+            serde_json::from_str(r#"{"source-id": 1, "name": "m", "transform": "identity"}"#)
+                .unwrap();
+
+        assert_eq!(1, field.source_id().unwrap());
+        assert_eq!([1], field.source_ids());
+
+        // a single-argument field keeps writing source-id
+        let serialized = serde_json::to_value(&field).unwrap();
+        assert_eq!(Some(&serde_json::json!(1)), serialized.get("source-id"));
+        assert!(serialized.get("source-ids").is_none());
+    }
+
+    #[test]
+    fn test_unbound_partition_field_rejects_malformed_source_ids() {
+        for (input, expected) in [
+            (
+                r#"{"source-ids": [], "name": "m", "transform": "identity"}"#,
+                "Empty source-ids is not allowed",
+            ),
+            (
+                r#"{"name": "m", "transform": "identity"}"#,
+                "Either `source-id` or `source-ids` must be present",
+            ),
+            (
+                r#"{"source-id": 1, "source-ids": [1], "name": "m", "transform": "identity"}"#,
+                "mutually exclusive",
+            ),
+        ] {
+            let err = serde_json::from_str::<UnboundPartitionField>(input).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected error for {input}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_binding_a_multi_argument_field_fails_loudly() {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "a", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::required(2, "b", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+
+        let spec: UnboundPartitionSpec = serde_json::from_str(
+            r#"{"spec-id": 1, "fields": [{"source-ids": [1, 2], "field-id": 1000, "name": "m", "transform": "bucket[4]"}]}"#,
+        )
+        .unwrap();
+
+        // A bound PartitionField still carries a single source id, so binding has to refuse
+        // rather than quietly keep the first one.
+        let err = spec.bind(schema).unwrap_err();
+        assert!(
+            err.to_string().contains("has no single source id"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_unbound_partition_field_builder_rejects_empty_source_ids() {
+        let err = UnboundPartitionField::builder()
+            .source_ids(vec![])
+            .name("m")
+            .transform(Transform::Identity)
+            .build()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Empty source-ids is not allowed"),
+            "unexpected error: {err}"
         );
     }
 }

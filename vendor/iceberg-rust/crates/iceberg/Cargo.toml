@@ -39,6 +39,7 @@ apache-avro = { workspace = true }
 array-init = { workspace = true }
 arrow-arith = { workspace = true }
 arrow-array = { workspace = true }
+arrow-avro = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-ord = { workspace = true }
@@ -55,7 +56,6 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
 derive_builder = { workspace = true }
-expect-test = { workspace = true }
 fastnum = { workspace = true }
 flate2 = { workspace = true }
 fnv = { workspace = true }
@@ -63,7 +63,7 @@ form_urlencoded = { workspace = true }
 futures = { workspace = true }
 iceberg-property-macro = { workspace = true }
 itertools = { workspace = true }
-moka = { version = "0.12.10", features = ["future"] }
+moka = { workspace = true, features = ["future"] }
 murmur3 = { workspace = true }
 once_cell = { workspace = true }
 ordered-float = { workspace = true }
@@ -104,6 +104,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 serde_arrow = { version = "0.14", features = ["arrow-59"] }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [package.metadata.cargo-machete]
 # These dependencies are added to ensure minimal dependency version

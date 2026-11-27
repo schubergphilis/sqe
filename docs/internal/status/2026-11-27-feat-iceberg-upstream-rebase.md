@@ -1,0 +1,9 @@
+**STATUS 2026-11-27: vendored iceberg-rust rebased on apache main `b879b9626` (`feat/iceberg-upstream-rebase`, openspec iceberg-upstream-rebase).**
+
+`vendor/iceberg-rust` merges apache main at `b879b9626`, the last commit on Arrow 59, into the previous tree. Two open apache pull requests sit on top at a pinned tip: the merging snapshot producer with the manifest filter (#3564), and the retry on 401 / 419 (#3769), which replaces SQE's refresh-after-401 patch. The SQE patch families are re-ported after them, and every earlier backport is now part of the base. `vendor/iceberg-rust/README.md` lists each layer and patch, plus what was dropped.
+
+SQE-side changes: the REST client's new table cache is off (`rest-table-cache.max-entries=0`), because the per-user metadata cache already revalidates with ETag and is invalidated on every write. Iceberg `binary` reads as Arrow `Binary` (apache #2710), and the scan code converts both ways. A geometry column without a CRS now reads as SRID 0: the Arrow export leaves `srid:0` out and tags the `OGC:CRS84` default explicitly, so `sqe-geo` no longer maps a missing CRS to 4326.
+
+Verified locally: `make test-integration` 490/0, `make test-distributed` 498/0, `make test-access-control` 79/0. Benchmarks at SF1 over Flight, release build, same stack settings, all row counts equal (`benchmarks/results/*2026-11-27*`; main is `T12:34:36`, `T12:35:05`, `T12:49:42`, this branch `T12:47:17`, `T12:47:48`, `T12:48:56`): TPC-H 11.5 s on main against 11.8 s; TPC-DS sum of per-query minimums over two runs 18.0 s against 18.9 s (+4.8%), with q44, q47 and q74 slower in both runs. Not done in this change: porting the legacy transaction actions onto the merging snapshot producer, apache's overwrite (#3300) and rewrite-manifests pull requests, and offering the read-path patches upstream.
+
+**NEXT:** port the legacy transaction actions onto the merging snapshot producer, then the DataFusion 56 upgrade on top of this base.

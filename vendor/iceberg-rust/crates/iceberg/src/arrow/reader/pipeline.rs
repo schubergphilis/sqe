@@ -20,6 +20,7 @@
 //! predicates, row-group / row selection, and delete handling into a stream
 //! of transformed Arrow `RecordBatch`es.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,6 +92,7 @@ impl ArrowReader {
             string_view: sqe.string_view,
             static_row_filter: sqe.static_row_filter,
             variant_fields: sqe.variant_fields.clone(),
+            runtime: self.runtime.clone(),
         };
 
         // Fast-path for single concurrency to avoid overhead of try_flatten_unordered.
@@ -244,7 +246,15 @@ fn read_parallel(
                     let mut admission = admission;
                     let inflight = inflight_workers.fetch_add(1, Ordering::Relaxed) + 1;
                     let open_t = std::time::Instant::now();
-                    let stream = task_reader.process(subtask).await;
+                    // SQE PATCH(cancel-open): a worker is detached too, so a
+                    // dropped scan must stop it opening and reading the file.
+                    // Dropping `process` aborts its spawned open.
+                    let Some(stream) =
+                        admit_unless_closed(&tx, task_reader.process(subtask)).await
+                    else {
+                        inflight_workers.fetch_sub(1, Ordering::Relaxed);
+                        return;
+                    };
                     let open_ms = open_t.elapsed().as_secs_f64() * 1e3;
                     match stream {
                         Ok(mut stream) => {
@@ -255,7 +265,11 @@ fn read_parallel(
                             let mut batches: u64 = 0;
                             loop {
                                 let next_t = std::time::Instant::now();
-                                let item = stream.next().await;
+                                let Some(item) = admit_unless_closed(&tx, stream.next()).await
+                                else {
+                                    inflight_workers.fetch_sub(1, Ordering::Relaxed);
+                                    return; // consumer dropped
+                                };
                                 let next_ms = next_t.elapsed().as_secs_f64() * 1e3;
                                 if batches == 0 {
                                     first_next_ms = next_ms;
@@ -332,6 +346,7 @@ fn read_parallel(
 /// SQE PATCH (sqe#788): a gate admission may wait for memory, and the
 /// dispatcher is a detached task, so a cancelled scan would keep waiting.
 /// Race the admission against the consumer going away; `None` = it went.
+/// Workers race their open and each batch read the same way.
 async fn admit_unless_closed<T>(
     tx: &tokio::sync::mpsc::Sender<Result<RecordBatch>>,
     admit: impl Future<Output = T>,
@@ -415,6 +430,18 @@ struct FileScanTaskReader {
     /// SQE PATCH (sqe#870): see
     /// [`crate::arrow::ArrowReaderBuilder::with_variant_fields`].
     variant_fields: Option<Arc<crate::arrow::variant_projection::VariantFieldHints>>,
+    runtime: Runtime,
+}
+
+// Borrow an existing selection, or enumerate all groups for a whole-file scan.
+fn candidate_row_groups(
+    selected_row_groups: Option<&[usize]>,
+    num_row_groups: usize,
+) -> Cow<'_, [usize]> {
+    match selected_row_groups {
+        Some(indices) => Cow::Borrowed(indices),
+        None => Cow::Owned((0..num_row_groups).collect()),
+    }
 }
 
 impl FileScanTaskReader {
@@ -428,16 +455,31 @@ impl FileScanTaskReader {
             .delete_file_loader
             .load_deletes(task.deletes(), task.schema_ref());
 
-        // Open the Parquet file once, loading its metadata
-        let (parquet_file_reader, arrow_metadata) = ArrowReader::open_parquet_file(
-            task.data_file_path(),
-            &self.file_io,
-            task.file_size_in_bytes(),
-            parquet_read_options,
-            self.scan_metrics.bytes_read_counter(),
-            task.key_metadata(),
-        )
-        .await?;
+        // `try_flatten_unordered` stops polling the buffered opens once it holds
+        // `concurrency_limit_data_files` streams, so spawn the open (#3276).
+        // Footer and page-index decode also run on the IO runtime.
+        // Aborts on drop.
+        let path = task.data_file_path().to_string();
+        let file_io = self.file_io.clone();
+        let file_size_in_bytes = task.file_size_in_bytes();
+        let bytes_read = Arc::clone(self.scan_metrics.bytes_read_counter());
+        let key_metadata = task.key_metadata().map(|km| km.to_vec());
+        let opening = self
+            .runtime
+            .io()
+            .spawn(async move {
+                ArrowReader::open_parquet_file(
+                    &path,
+                    &file_io,
+                    file_size_in_bytes,
+                    parquet_read_options,
+                    &bytes_read,
+                    key_metadata.as_deref(),
+                )
+                .await
+            })
+            .abort_on_drop();
+        let (parquet_file_reader, arrow_metadata) = opening.await??;
 
         // Check if Parquet file has embedded field IDs
         // Corresponds to Java's ParquetSchemaUtil.hasIds()
@@ -454,97 +496,6 @@ impl FileScanTaskReader {
         // to the Arrow schema below, and projection/predicate planning must use them
         // (see #2403).
         let use_position_fallback = missing_field_ids && task.name_mapping().is_none();
-
-        // Three-branch schema resolution strategy matching Java's ReadConf constructor
-        //
-        // Per Iceberg spec Column Projection rules:
-        // "Columns in Iceberg data files are selected by field id. The table schema's column
-        //  names and order may change after a data file is written, and projection must be done
-        //  using field ids."
-        // https://iceberg.apache.org/spec/#column-projection
-        //
-        // When Parquet files lack field IDs (e.g., Hive/Spark migrations via add_files),
-        // we must assign field IDs BEFORE reading data to enable correct projection.
-        //
-        // Java's ReadConf determines field ID strategy:
-        // - Branch 1: hasIds(fileSchema) → trust embedded field IDs, use pruneColumns()
-        // - Branch 2: nameMapping present → applyNameMapping(), then pruneColumns()
-        // - Branch 3: fallback → addFallbackIds(), then pruneColumnsFallback()
-        let arrow_metadata = if missing_field_ids {
-            // Parquet file lacks field IDs - must assign them before reading
-            let arrow_schema = if let Some(name_mapping) = task.name_mapping() {
-                // Branch 2: Apply name mapping to assign correct Iceberg field IDs
-                // Per spec rule #2: "Use schema.name-mapping.default metadata to map field id
-                // to columns without field id"
-                // Corresponds to Java's ParquetSchemaUtil.applyNameMapping()
-                apply_name_mapping_to_arrow_schema(
-                    Arc::clone(arrow_metadata.schema()),
-                    name_mapping,
-                )?
-            } else {
-                // Branch 3: No name mapping - use position-based fallback IDs
-                // Corresponds to Java's ParquetSchemaUtil.addFallbackIds()
-                add_fallback_field_ids_to_arrow_schema(arrow_metadata.schema())
-            };
-
-            let options = ArrowReaderOptions::new().with_schema(arrow_schema);
-            ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options).map_err(
-                |e| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        "Failed to create ArrowReaderMetadata with field ID schema",
-                    )
-                    .with_source(e)
-                },
-            )?
-        } else {
-            // Branch 1: File has embedded field IDs - trust them
-            arrow_metadata
-        };
-
-        // Coerce INT96 timestamp columns to the resolution specified by the Iceberg schema.
-        // This must happen before building the stream reader to avoid i64 overflow in arrow-rs.
-        let arrow_metadata = if let Some(coerced_schema) =
-            coerce_int96_timestamps(arrow_metadata.schema(), task.schema())
-        {
-            let options = ArrowReaderOptions::new().with_schema(Arc::clone(&coerced_schema));
-            ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options).map_err(
-                |e| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        format!(
-                            "Failed to create ArrowReaderMetadata with INT96-coerced schema: {coerced_schema}"
-                        ),
-                    )
-                    .with_source(e)
-                },
-            )?
-        } else {
-            arrow_metadata
-        };
-
-        // SQE PATCH (string view): decode top-level string columns straight
-        // into `Utf8View` via the same schema hint. The transformer's target
-        // schema is view-mapped to match (`with_string_view` below), so these
-        // columns pass through instead of being cast back.
-        let arrow_metadata = match self
-            .string_view
-            .then(|| crate::arrow::string_view_schema(arrow_metadata.schema()))
-            .flatten()
-        {
-            Some(view_schema) => {
-                let options = ArrowReaderOptions::new().with_schema(Arc::new(view_schema));
-                ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options)
-                    .map_err(|e| {
-                        Error::new(
-                            ErrorKind::Unexpected,
-                            "Failed to create ArrowReaderMetadata with string-view schema",
-                        )
-                        .with_source(e)
-                    })?
-            }
-            None => arrow_metadata,
-        };
 
         let project_pos = task.project_field_ids().contains(&RESERVED_FIELD_ID_POS);
         let project_row_id = task.project_field_ids().contains(&RESERVED_FIELD_ID_ROW_ID);
@@ -563,32 +514,13 @@ impl FileScanTaskReader {
 
         let install_row_number = need_row_number || no_data_columns_projected;
 
-        let arrow_metadata = if install_row_number {
-            let row_number_field = Arc::new(
-                Field::new(RESERVED_COL_NAME_POS, DataType::Int64, false)
-                    .with_metadata(HashMap::from([(
-                        PARQUET_FIELD_ID_META_KEY.to_string(),
-                        RESERVED_FIELD_ID_POS.to_string(),
-                    )]))
-                    .with_extension_type(RowNumber),
-            );
-
-            let options = ArrowReaderOptions::new()
-                .with_schema(Arc::clone(arrow_metadata.schema()))
-                .with_virtual_columns(vec![row_number_field])?;
-
-            ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options).map_err(
-                |e| {
-                    Error::new(
-                        ErrorKind::Unexpected,
-                        "Failed to create ArrowReaderMetadata with the 'row_number' virtual_column",
-                    )
-                    .with_source(e)
-                },
-            )?
-        } else {
-            arrow_metadata
-        };
+        let arrow_metadata = Self::configure_arrow_reader_metadata(
+            arrow_metadata,
+            &task,
+            missing_field_ids,
+            install_row_number,
+            self.string_view,
+        )?;
 
         // Build the stream reader, reusing the already-opened file reader
         let mut record_batch_stream_builder =
@@ -1019,48 +951,50 @@ impl FileScanTaskReader {
             }
 
             if self.row_group_filtering_enabled {
-                let predicate_filtered_row_groups = ArrowReader::get_selected_row_group_indices(
+                let candidates = candidate_row_groups(
+                    selected_row_group_indices.as_deref(),
+                    record_batch_stream_builder.metadata().num_row_groups(),
+                );
+
+                selected_row_group_indices = Some(ArrowReader::get_selected_row_group_indices(
                     &predicate,
                     record_batch_stream_builder.metadata(),
                     &field_id_map,
                     task.schema(),
-                )?;
-
-                // Merge predicate-based filtering with byte range filtering (if present)
-                // by taking the intersection of both filters
-                selected_row_group_indices = match selected_row_group_indices {
-                    Some(byte_range_filtered) => {
-                        // Keep only row groups that are in both filters
-                        let intersection: Vec<usize> = byte_range_filtered
-                            .into_iter()
-                            .filter(|idx| predicate_filtered_row_groups.contains(idx))
-                            .collect();
-                        Some(intersection)
-                    }
-                    None => Some(predicate_filtered_row_groups),
-                };
+                    candidates.as_ref(),
+                )?);
             }
 
             if self.bloom_filter_enabled {
-                let all_rgs;
-                let candidate_rgs = match &selected_row_group_indices {
-                    Some(indices) => indices.as_slice(),
-                    None => {
-                        all_rgs = (0..record_batch_stream_builder.metadata().num_row_groups())
-                            .collect::<Vec<_>>();
-                        &all_rgs
-                    }
-                };
+                let candidates = candidate_row_groups(
+                    selected_row_group_indices.as_deref(),
+                    record_batch_stream_builder.metadata().num_row_groups(),
+                );
 
-                let bloom_filtered = Self::filter_row_groups_by_bloom_filter(
-                    &predicate,
-                    &mut record_batch_stream_builder,
-                    candidate_rgs,
-                    &field_id_map,
-                )
-                .await?;
+                // Spawned for the same reason as the open (#3276).
+                let bloom_predicate = predicate.clone();
+                let bloom_candidates = candidates.as_ref().to_vec();
+                let bloom_field_ids = field_id_map.clone();
+                let mut builder = record_batch_stream_builder;
+                let (builder, bloom_filtered) = self
+                    .runtime
+                    .io()
+                    .spawn(async move {
+                        let filtered = Self::filter_row_groups_by_bloom_filter(
+                            &bloom_predicate,
+                            &mut builder,
+                            &bloom_candidates,
+                            &bloom_field_ids,
+                        )
+                        .await;
+                        (builder, filtered)
+                    })
+                    .abort_on_drop()
+                    .await?;
+                record_batch_stream_builder = builder;
+                let bloom_filtered = bloom_filtered?;
 
-                if bloom_filtered.len() < candidate_rgs.len() {
+                if bloom_filtered.len() < candidates.len() {
                     selected_row_group_indices = Some(bloom_filtered);
                 }
             }
@@ -1192,6 +1126,86 @@ impl FileScanTaskReader {
         });
 
         Ok(Box::pin(record_batch_stream) as ArrowRecordBatchStream)
+    }
+
+    /// Applies all task-specific schema and virtual-column options, rebuilding the
+    /// Arrow reader metadata at most once.
+    fn configure_arrow_reader_metadata(
+        arrow_metadata: ArrowReaderMetadata,
+        task: &FileScanTask,
+        missing_field_ids: bool,
+        install_row_number: bool,
+        string_view: bool,
+    ) -> Result<ArrowReaderMetadata> {
+        // Schema resolution follows the Iceberg Column Projection rule:
+        // "Columns in Iceberg data files are selected by field id."
+        // https://iceberg.apache.org/spec/#column-projection
+        //
+        // This mirrors Java's ReadConf strategy: use embedded IDs with pruneColumns();
+        // otherwise, use applyNameMapping() followed by pruneColumns() when configured, or
+        // addFallbackIds() followed by pruneColumnsFallback() for position-based fallback.
+        // The fast path returns early without materializing an owned schema.
+        let resolved = if missing_field_ids {
+            let schema = if let Some(name_mapping) = task.name_mapping() {
+                apply_name_mapping_to_arrow_schema(
+                    Arc::clone(arrow_metadata.schema()),
+                    name_mapping,
+                )?
+            } else {
+                add_fallback_field_ids_to_arrow_schema(arrow_metadata.schema())
+            };
+            // Coerce INT96 timestamp columns before building the stream reader to avoid
+            // i64 overflow in arrow-rs. Apply this after assigning any missing field IDs
+            // so the final schema contains both changes.
+            Some(coerce_int96_timestamps(&schema, task.schema()).unwrap_or(schema))
+        } else {
+            coerce_int96_timestamps(arrow_metadata.schema(), task.schema())
+        };
+
+        // SQE PATCH (string view): decode top-level string columns straight
+        // into `Utf8View` via the same schema hint, on top of the resolution
+        // above. The transformer's target schema is view-mapped to match
+        // (`with_string_view`), so these columns pass through instead of
+        // being cast back.
+        let viewed = string_view
+            .then(|| {
+                let base = resolved.as_ref().unwrap_or(arrow_metadata.schema());
+                crate::arrow::string_view_schema(base)
+            })
+            .flatten()
+            .map(Arc::new);
+
+        let arrow_schema = match (viewed, resolved) {
+            (Some(viewed), _) => viewed,
+            (None, Some(resolved)) => resolved,
+            (None, None) if install_row_number => Arc::clone(arrow_metadata.schema()),
+            (None, None) => return Ok(arrow_metadata),
+        };
+
+        let mut options = ArrowReaderOptions::new().with_schema(Arc::clone(&arrow_schema));
+        if install_row_number {
+            let row_number_field = Arc::new(
+                Field::new(RESERVED_COL_NAME_POS, DataType::Int64, false)
+                    .with_metadata(HashMap::from([(
+                        PARQUET_FIELD_ID_META_KEY.to_string(),
+                        RESERVED_FIELD_ID_POS.to_string(),
+                    )]))
+                    .with_extension_type(RowNumber),
+            );
+            options = options.with_virtual_columns(vec![row_number_field])?;
+        }
+
+        ArrowReaderMetadata::try_new(Arc::clone(arrow_metadata.metadata()), options).map_err(|e| {
+            Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "Failed to create ArrowReaderMetadata with the configured reader options \
+                     (missing_field_ids: {missing_field_ids}, \
+                      install_row_number: {install_row_number}, schema: {arrow_schema})"
+                ),
+            )
+            .with_source(e)
+        })
     }
 
     /// Reads bloom filters for relevant columns and evaluates the predicate
@@ -1751,6 +1765,19 @@ mod tests {
         extra_fields: Vec<Field>,
         extra_columns: Vec<ArrayRef>,
     ) -> String {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        write_parquet_with(dir, name, extra_fields, extra_columns, props)
+    }
+
+    fn write_parquet_with(
+        dir: &str,
+        name: &str,
+        extra_fields: Vec<Field>,
+        extra_columns: Vec<ArrayRef>,
+        props: WriterProperties,
+    ) -> String {
         let mut fields =
             vec![
                 Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
@@ -1767,9 +1794,6 @@ mod tests {
 
         let file_path = format!("{dir}/{name}");
         let file = File::create(&file_path).unwrap();
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
         let mut writer = ArrowWriter::try_new(file, arrow_schema, Some(props)).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
@@ -3120,11 +3144,12 @@ mod tests {
 
         let delete = FileScanTaskDeleteFile::builder()
             .with_file_path(del_path.clone())
-            .with_file_format(DataFileFormat::Parquet)
             .with_file_size_in_bytes(std::fs::metadata(&del_path).unwrap().len())
             .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
             .with_partition_spec_id(0)
-            .build();
+            .build()
+            .unwrap();
         let task = row_id_task_with_options(data_path, Some(100), 0, 0, vec![delete]);
 
         let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current()).build();
@@ -3453,6 +3478,97 @@ mod tests {
             write_int96_parquet_file(&table_location, "no_ids.parquet", false);
 
         assert_int96_read_matches(&file_path, schema, vec![1, 2], &expected_micros).await;
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_timestamps_with_fallback_ids_and_pos() {
+        use arrow_array::TimestampMicrosecondArray;
+
+        // Regression test for the combined path this refactor introduced: a field-id-less
+        // file (positional fallback IDs) with an INT96 column and a `_pos` projection.
+        // All three transforms -- field-ID assignment, INT96 coercion, and the row-number
+        // virtual column -- apply in the single ArrowReaderMetadata rebuild.
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp))
+                        .into(),
+                    NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path().to_str().unwrap().to_string();
+        let (file_path, expected_micros) =
+            write_int96_parquet_file(&table_location, "no_ids_with_pos.parquet", false);
+
+        let batches =
+            read_int96_batches(&file_path, schema, vec![1, 2, RESERVED_FIELD_ID_POS]).await;
+
+        assert_eq!(batches.len(), 1);
+        // The INT96 timestamps are coerced to micros...
+        let ts_col = batches[0]
+            .column_by_name("ts")
+            .expect("ts column should be present")
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("Expected TimestampMicrosecondArray");
+        for (i, expected) in expected_micros.iter().enumerate() {
+            assert_eq!(ts_col.value(i), *expected, "Row {i}");
+        }
+        // ...and `_pos`, materialized by the RowNumber virtual column, counts rows 0,1,2.
+        let pos_col = batches[0]
+            .column_by_name(RESERVED_COL_NAME_POS)
+            .expect("_pos column should be present")
+            .as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(pos_col.values(), &[0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_read_int96_timestamps_with_field_ids_and_pos() {
+        use arrow_array::TimestampMicrosecondArray;
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp))
+                        .into(),
+                    NestedField::required(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let tmp_dir = TempDir::new().unwrap();
+        let table_location = tmp_dir.path().to_str().unwrap().to_string();
+        let (file_path, expected_micros) =
+            write_int96_parquet_file(&table_location, "with_ids_with_pos.parquet", true);
+
+        let batches =
+            read_int96_batches(&file_path, schema, vec![1, 2, RESERVED_FIELD_ID_POS]).await;
+
+        assert_eq!(batches.len(), 1);
+        let ts_col = batches[0]
+            .column_by_name("ts")
+            .expect("ts column should be present")
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("Expected TimestampMicrosecondArray");
+
+        for (i, expected) in expected_micros.iter().enumerate() {
+            assert_eq!(ts_col.value(i), *expected, "Row {i}");
+        }
+
+        let pos_col = batches[0]
+            .column_by_name(RESERVED_COL_NAME_POS)
+            .expect("_pos column should be present")
+            .as_primitive::<arrow_array::types::Int64Type>();
+
+        assert_eq!(pos_col.values(), &[0, 1, 2]);
     }
 
     #[tokio::test]
@@ -3955,7 +4071,8 @@ mod tests {
             .with_file_type(DataContentType::PositionDeletes)
             .with_file_format(DataFileFormat::Parquet)
             .with_partition_spec_id(0)
-            .build();
+            .build()
+            .unwrap();
         let task = FileScanTask::builder()
             .with_file_size_in_bytes(std::fs::metadata(&data_path).unwrap().len())
             .with_start(0)
@@ -4504,7 +4621,7 @@ mod tests {
         let path = format!("{}/split_me.parquet", tmp_dir.path().to_str().unwrap());
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
-            .set_max_row_group_size(10)
+            .set_max_row_group_row_count(Some(10))
             .build();
         let to_write = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
             Int32Array::from_iter_values(0..100),
@@ -4541,5 +4658,349 @@ mod tests {
             .collect();
         ids.sort_unstable();
         assert_eq!(ids, (0..100).collect::<Vec<i32>>());
+    }
+
+    /// The reads a data file needs must finish even when nothing polls the scan,
+    /// and a dropped scan must stop reading (#3276).
+    mod open_progress {
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures::StreamExt;
+        use futures::stream::BoxStream;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use serde::{Deserialize, Serialize};
+
+        use super::*;
+        use crate::Result;
+        use crate::arrow::scan_metrics::ScanMetrics;
+        use crate::expr::{Bind, Predicate, Reference};
+        use crate::io::{
+            FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, MemoryStorage, OutputFile,
+            Storage, StorageConfig, StorageFactory,
+        };
+        use crate::scan::ArrowRecordBatchStream;
+        use crate::spec::Datum;
+
+        const CONCURRENCY: usize = 2;
+        /// Smaller than a footer, so one open takes more than one request.
+        const METADATA_SIZE_HINT: usize = 64;
+        /// Bytes one open reads: the hint, then the footer and its indexes.
+        /// The footer stores the writer's `created_by` version, so a `parquet`
+        /// upgrade can change this.
+        const OPEN_BYTES: u64 = 547;
+        /// Scheduler turns, far more than a request needs. A bound only because
+        /// `#[tokio::test]` runs the test and the spawned reads on one thread.
+        const YIELDS: usize = 100;
+
+        #[derive(Debug, Default)]
+        struct Reads {
+            last_start: Option<u64>,
+            started: usize,
+            finished: usize,
+        }
+
+        /// What the storage was asked for, and how much of it came back.
+        /// `ScanMetrics` counts a read when the request goes out, so it cannot
+        /// tell a read that hangs from one that answers.
+        #[derive(Debug, Clone, Default)]
+        struct ReadLog(Arc<Mutex<Reads>>);
+
+        impl ReadLog {
+            /// Where the newest read began, which says which read it is.
+            fn last_start(&self) -> Option<u64> {
+                self.0.lock().unwrap().last_start
+            }
+
+            fn in_flight(&self) -> usize {
+                let reads = self.0.lock().unwrap();
+                reads.started - reads.finished
+            }
+        }
+
+        /// In-memory files whose reads take a scheduler turn to answer.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        struct DeferredStorage {
+            #[serde(skip)]
+            files: MemoryStorage,
+            #[serde(skip)]
+            log: ReadLog,
+        }
+
+        struct DeferredRead {
+            contents: Bytes,
+            log: ReadLog,
+        }
+
+        #[async_trait]
+        impl FileRead for DeferredRead {
+            async fn read(&self, range: Range<u64>) -> Result<Bytes> {
+                {
+                    let mut reads = self.log.0.lock().unwrap();
+                    reads.last_start = Some(range.start);
+                    reads.started += 1;
+                }
+                // The yield stands in for a request in flight: it finishes only
+                // if something still drives the read.
+                tokio::task::yield_now().await;
+                self.log.0.lock().unwrap().finished += 1;
+                Ok(self
+                    .contents
+                    .slice(range.start as usize..range.end as usize))
+            }
+        }
+
+        #[async_trait]
+        #[typetag::serde]
+        impl Storage for DeferredStorage {
+            async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
+                Ok(Box::new(DeferredRead {
+                    contents: self.files.read(path).await?,
+                    log: self.log.clone(),
+                }))
+            }
+
+            fn new_input(&self, path: &str) -> Result<InputFile> {
+                Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+
+            async fn exists(&self, path: &str) -> Result<bool> {
+                self.files.exists(path).await
+            }
+
+            async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+                self.files.metadata(path).await
+            }
+
+            async fn read(&self, path: &str) -> Result<Bytes> {
+                self.files.read(path).await
+            }
+
+            async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+                self.files.write(path, bs).await
+            }
+
+            async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+                self.files.writer(path).await
+            }
+
+            async fn delete(&self, path: &str) -> Result<()> {
+                self.files.delete(path).await
+            }
+
+            async fn delete_prefix(&self, path: &str) -> Result<()> {
+                self.files.delete_prefix(path).await
+            }
+
+            async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
+                self.files.delete_stream(paths).await
+            }
+
+            async fn list(
+                &self,
+                path: &str,
+                recursive: bool,
+            ) -> Result<BoxStream<'static, Result<crate::io::ListEntry>>> {
+                self.files.list(path, recursive).await
+            }
+
+            fn new_output(&self, path: &str) -> Result<OutputFile> {
+                Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+        }
+
+        #[derive(Debug, Default, Serialize, Deserialize)]
+        struct DeferredStorageFactory {
+            #[serde(skip)]
+            storage: DeferredStorage,
+        }
+
+        #[typetag::serde]
+        impl StorageFactory for DeferredStorageFactory {
+            fn build(&self, _config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+                Ok(Arc::new(self.storage.clone()))
+            }
+        }
+
+        /// A scan of `files` copies of `contents`, the metrics that count the bytes
+        /// it has read, and the log of what the storage saw.
+        async fn deferred_scan_of(
+            contents: Bytes,
+            files: usize,
+            predicate: Option<Predicate>,
+        ) -> (ScanMetrics, ReadLog, ArrowRecordBatchStream) {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_schema_id(1)
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            );
+            let bound = predicate.map(|p| p.bind(Arc::clone(&schema), false).unwrap());
+
+            let storage = DeferredStorage::default();
+            let log = storage.log.clone();
+            let mut tasks = Vec::with_capacity(files);
+            for file_num in 0..files {
+                let path = format!("memory:/data/file_{file_num}.parquet");
+                storage.write(&path, contents.clone()).await.unwrap();
+                tasks.push(
+                    FileScanTask::builder()
+                        .with_data_file_path(path)
+                        .with_file_size_in_bytes(contents.len() as u64)
+                        .with_start(0)
+                        .with_length(0)
+                        .with_data_file_format(DataFileFormat::Parquet)
+                        .with_schema(Arc::clone(&schema))
+                        .with_project_field_ids(vec![1])
+                        .with_predicate(bound.clone())
+                        .with_case_sensitive(false)
+                        .build()
+                        .unwrap(),
+                );
+            }
+
+            let file_io = FileIOBuilder::new(Arc::new(DeferredStorageFactory { storage })).build();
+
+            let reader = ArrowReaderBuilder::new(file_io, Runtime::current())
+                .with_data_file_concurrency_limit(CONCURRENCY)
+                .with_metadata_size_hint(METADATA_SIZE_HINT)
+                .with_bloom_filter_enabled(bound.is_some())
+                .build();
+            let tasks =
+                Box::pin(futures::stream::iter(tasks.into_iter().map(Ok))) as FileScanTaskStream;
+            let result = reader.read(tasks).unwrap();
+            (result.metrics().clone(), log, result.stream())
+        }
+
+        /// `CONCURRENCY` identical files and no predicate, so the open is the only read.
+        async fn deferred_scan() -> (ScanMetrics, ArrowRecordBatchStream) {
+            let tmp_dir = TempDir::new().unwrap();
+            let on_disk = write_plain_parquet(
+                tmp_dir.path().to_str().unwrap(),
+                "data.parquet",
+                vec![],
+                vec![],
+            );
+            let contents = Bytes::from(std::fs::read(on_disk).unwrap());
+            let (metrics, _, scan) = deferred_scan_of(contents, CONCURRENCY, None).await;
+            (metrics, scan)
+        }
+
+        /// Gives the scheduler turns until `done` is true, or `YIELDS` turns pass.
+        async fn spin(done: impl Fn() -> bool) {
+            for _ in 0..YIELDS {
+                if done() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// An open must finish its requests even when the scan is never polled again.
+        #[tokio::test]
+        async fn test_open_proceeds_without_the_scan_being_polled() {
+            let (metrics, scan) = deferred_scan().await;
+            let mut scan = Box::pin(scan);
+            let every_open = OPEN_BYTES * CONCURRENCY as u64;
+
+            // One poll starts an open per concurrency slot. Nothing polls the
+            // scan after this, so only a spawned open can read any further.
+            let _ = futures::poll!(scan.next());
+            spin(|| metrics.bytes_read() >= every_open).await;
+            assert_eq!(
+                metrics.bytes_read(),
+                every_open,
+                "the opens stopped where the scan stopped polling"
+            );
+        }
+
+        /// A dropped scan must stop opening files.
+        #[tokio::test]
+        async fn test_dropped_scan_stops_opening_files() {
+            let (metrics, scan) = deferred_scan().await;
+            let mut scan = Box::pin(scan);
+            let every_open = OPEN_BYTES * CONCURRENCY as u64;
+
+            // Drop while the opens are part way through, or there is nothing to abort.
+            let _ = futures::poll!(scan.next());
+            spin(|| metrics.bytes_read() > 0).await;
+            let in_flight = metrics.bytes_read();
+            assert!(in_flight > 0, "no open reached the storage");
+            assert!(in_flight < every_open, "the opens finished before the drop");
+
+            drop(scan);
+            spin(|| false).await;
+            // SQE PATCH(cancel-open): the parallel path runs each open under a
+            // detached worker, which sees the drop a scheduler turn later, so an
+            // open may send one more request before it is aborted. It must
+            // still stop short of finishing, and stop for good.
+            let after_drop = metrics.bytes_read();
+            assert!(
+                after_drop < every_open,
+                "a dropped scan finished its opens: {after_drop} of {every_open} bytes"
+            );
+            spin(|| false).await;
+            assert_eq!(
+                metrics.bytes_read(),
+                after_drop,
+                "a dropped scan kept reading"
+            );
+        }
+
+        /// The bloom filter fetch is the next read after the open, and runs in the
+        /// same buffered future, so it must finish on its own too.
+        #[tokio::test]
+        async fn test_bloom_filter_fetch_proceeds_without_the_scan_being_polled() {
+            let tmp_dir = TempDir::new().unwrap();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_bloom_filter_enabled(true)
+                .build();
+            let on_disk = write_parquet_with(
+                tmp_dir.path().to_str().unwrap(),
+                "bloom.parquet",
+                vec![],
+                vec![],
+                props,
+            );
+            let bloom_offset =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&on_disk).unwrap())
+                    .unwrap()
+                    .metadata()
+                    .row_group(0)
+                    .column(0)
+                    .bloom_filter_offset()
+                    .expect("the writer put a bloom filter on `id`") as u64;
+
+            let contents = Bytes::from(std::fs::read(&on_disk).unwrap());
+            let predicate = Reference::new("id").equal_to(Datum::int(2));
+            let (_, log, scan) = deferred_scan_of(contents, 1, Some(predicate)).await;
+            let mut scan = Box::pin(scan);
+
+            // Poll only until the open is done and the bloom filter fetch is the
+            // read in flight. Any later poll would drive that fetch itself.
+            let at_the_bloom_filter = || log.last_start() == Some(bloom_offset);
+            for _ in 0..YIELDS {
+                if at_the_bloom_filter() {
+                    break;
+                }
+                let _ = futures::poll!(scan.next());
+                tokio::task::yield_now().await;
+            }
+            assert!(at_the_bloom_filter(), "the bloom filter was never read");
+
+            // Nothing polls the scan from here, so only a spawned fetch can finish.
+            spin(|| log.in_flight() == 0).await;
+            assert_eq!(
+                log.in_flight(),
+                0,
+                "a read was left in flight where the scan stopped polling"
+            );
+        }
     }
 }

@@ -32,7 +32,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -40,10 +39,10 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::spec::{DataFile, MAIN_BRANCH, ManifestEntry, ManifestFile, Operation};
 use crate::table::Table;
-use crate::transaction::snapshot::{
+use crate::transaction::legacy_snapshot::{
     DefaultManifestProcess, SnapshotProduceOperation, SnapshotProducer,
 };
-use crate::transaction::{ActionCommit, TransactionAction};
+use crate::transaction::{ActionCommit, StatelessAction};
 
 /// RowDeltaAction commits data file additions, deletions, and delete-file
 /// additions in a single atomic snapshot.
@@ -58,6 +57,7 @@ use crate::transaction::{ActionCommit, TransactionAction};
 /// Emit delete files instead of rewriting: call [`Self::add_delete_files`]
 /// with position-delete or equality-delete files. Optionally add new data
 /// files for MERGE INTO inserts.
+#[derive(Clone)]
 pub struct RowDeltaAction {
     /// New data files to add.
     added_data_files: Vec<DataFile>,
@@ -154,8 +154,8 @@ impl RowDeltaAction {
 }
 
 #[async_trait]
-impl TransactionAction for RowDeltaAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+impl StatelessAction for RowDeltaAction {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
         // Reject empty row deltas early: matches Java behaviour.
         if self.added_data_files.is_empty()
             && self.removed_data_files.is_empty()
@@ -278,7 +278,8 @@ mod tests {
     use crate::TableUpdate;
     use crate::spec::{DataContentType, DataFileBuilder, DataFileFormat, Literal, Struct};
     use crate::transaction::tests::make_v2_minimal_table;
-    use crate::transaction::{Transaction, TransactionAction};
+    use crate::transaction::action::test_commit::CommitOnce;
+    use crate::transaction::Transaction;
 
     fn data_file(path: &str) -> crate::spec::DataFile {
         let table = make_v2_minimal_table();
@@ -586,11 +587,12 @@ mod tests {
         let err = Arc::new(row_delta).commit(&table).await.err().expect("must reject");
         assert!(err.to_string().contains("must not be added to v3"), "{err}");
 
+        // Fast append takes data files only, so it refuses before the v3 check.
         let append = Transaction::new(&table)
             .fast_append()
             .add_data_files(vec![position_delete_file("test/pos-del.parquet")]);
         let err = Arc::new(append).commit(&table).await.err().expect("must reject");
-        assert!(err.to_string().contains("must not be added to v3"), "{err}");
+        assert!(err.to_string().contains("Only data content type is allowed"), "{err}");
     }
 
     #[tokio::test]

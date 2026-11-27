@@ -26,12 +26,12 @@ version = { workspace = true }
 categories = ["database"]
 description = "Apache Iceberg Catalog Loader API"
 keywords = ["iceberg", "catalog", "loader"]
-license = "Apache-2.0"
+license = { workspace = true }
 repository = { workspace = true }
 
-# SQE PATCH: backends are gated behind cargo features so a slim build
-# (e.g. `--no-default-features --features rest`) does not pull in the AWS SDK,
-# Thrift, or sqlx weight transitively. Upstream loader has all backends on.
+# SQE PATCH(loader-features): backends are gated behind cargo features so a slim
+# build (e.g. `--no-default-features --features rest`) does not pull in the AWS
+# SDK, Thrift, or sqlx weight transitively. Upstream loader has all backends on.
 [features]
 default = ["rest", "glue", "s3tables", "hms", "sql"]
 rest = []

@@ -748,7 +748,8 @@ async fn build_iceberg_rest(
     use iceberg::CatalogBuilder;
     use iceberg_catalog_rest::RestCatalogBuilder;
 
-    let props = rest_attach_props(location, options, secrets)?;
+    let mut props = rest_attach_props(location, options, secrets)?;
+    crate::rest_catalog::disable_vendor_table_cache(&mut props);
     let catalog = RestCatalogBuilder::default()
         .with_storage_factory(crate::storage_factory())
         .load("sqe-attached-rest".to_string(), props)

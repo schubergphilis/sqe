@@ -17,7 +17,7 @@
 
 use std::cmp::min;
 
-use apache_avro::{Writer as AvroWriter, to_value};
+use apache_avro::to_value;
 use bytes::Bytes;
 use itertools::Itertools;
 use serde_json::to_vec;
@@ -26,6 +26,7 @@ use super::{
     Datum, FormatVersion, ManifestContentType, PartitionSpec, PrimitiveType,
     UNASSIGNED_SEQUENCE_NUMBER,
 };
+use crate::avro::new_writer;
 use crate::encryption::EncryptedOutputFile;
 use crate::error::{Result, invalid_data};
 use crate::io::{FileMetadata, FileWrite, OutputFile};
@@ -249,6 +250,9 @@ fn datum_serialized_len(datum: &Datum) -> u64 {
 
 /// Cheap estimate of one manifest entry's uncompressed Avro footprint.
 ///
+/// Manifests are written deflated, so a file rolled at the target holds
+/// the entries an uncompressed one would and lands below the target on disk.
+///
 /// This tracks the dominant variable-width values and uses calibrated framing
 /// constants. Rewrite operations only need a monotonic signal near the target
 /// size, not an exact serialization.
@@ -396,10 +400,6 @@ impl ManifestWriter {
     /// Add a delete manifest entry. This method will update following status of the entry:
     /// - Update the entry status to `Deleted`
     /// - Set the snapshot id to the current snapshot id
-    ///
-    /// # TODO
-    /// Remove this allow later
-    #[allow(dead_code)]
     pub(crate) fn add_delete_entry(&mut self, mut entry: ManifestEntry) -> Result<()> {
         self.check_data_file(&entry.data_file)?;
         entry.status = ManifestStatus::Deleted;
@@ -431,10 +431,6 @@ impl ManifestWriter {
 
     /// Add an existing manifest entry. This method will update following status of the entry:
     /// - Update the entry status to `Existing`
-    ///
-    /// # TODO
-    /// Remove this allow later
-    #[allow(dead_code)]
     pub(crate) fn add_existing_entry(&mut self, mut entry: ManifestEntry) -> Result<()> {
         self.check_data_file(&entry.data_file)?;
         entry.status = ManifestStatus::Existing;
@@ -514,7 +510,7 @@ impl ManifestWriter {
             // Manifest schema did not change between V2 and V3
             FormatVersion::V2 | FormatVersion::V3 => manifest_schema_v2(&partition_type)?,
         };
-        let mut avro_writer = AvroWriter::new(&avro_schema, Vec::new());
+        let mut avro_writer = new_writer(&avro_schema, Vec::new())?;
         avro_writer.add_user_metadata(
             "schema".to_string(),
             to_vec(table_schema)
@@ -571,7 +567,7 @@ impl ManifestWriter {
                 }
             };
 
-            avro_writer.append(value)?;
+            avro_writer.append_value(value)?;
         }
 
         let content = avro_writer.into_inner()?;
@@ -687,8 +683,12 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::avro::{assert_deflate_codec, define_named_types_repeatedly};
     use crate::io::FileIO;
-    use crate::spec::{DataFileFormat, Manifest, NestedField, PrimitiveType, Schema, Struct, Type};
+    use crate::spec::{
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, Manifest, NestedField,
+        PrimitiveType, Schema, Struct, Transform, Type,
+    };
 
     #[tokio::test]
     async fn test_add_delete_existing() {
@@ -833,9 +833,9 @@ mod tests {
         writer.write_manifest_file().await.unwrap();
 
         // read back the manifest file and check the content
-        let actual_manifest =
-            Manifest::parse_avro(fs::read(path).expect("read_file must succeed").as_slice())
-                .unwrap();
+        let bytes = fs::read(path).expect("read_file must succeed");
+        assert_deflate_codec(&bytes);
+        let actual_manifest = Manifest::parse_avro(&bytes).unwrap();
 
         // The snapshot id is assigned when the entry is added and delete to the manifest. Existing entries are keep original.
         entries[0].snapshot_id = Some(3);
@@ -925,6 +925,7 @@ mod tests {
 
         // Read back the manifest file
         let bytes = fs::read(&path).expect("read_file must succeed");
+        assert_deflate_codec(&bytes);
         assert_eq!(manifest_file.manifest_length, bytes.len() as i64);
         let actual_manifest = Manifest::parse_avro(&bytes).unwrap();
 
@@ -933,6 +934,104 @@ mod tests {
             actual_manifest.metadata().content,
             ManifestContentType::Deletes,
         );
+    }
+
+    /// Writes a manifest partitioned by identity on two columns of `field_type`,
+    /// reads it back, and returns the manifest file.
+    async fn roundtrip_two_partition_fields_of_type(
+        field_type: Type,
+        values: [Literal; 2],
+    ) -> Vec<u8> {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "a", field_type.clone()).into(),
+                    NestedField::optional(2, "b", field_type).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("a", "a", Transform::Identity)
+            .unwrap()
+            .add_partition_field("b", "b", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let partition = Struct::from_iter(values.map(Some));
+        let tmp_dir = TempDir::new().unwrap();
+        let path = tmp_dir.path().join("manifest.avro");
+        let output_file = FileIO::new_with_fs()
+            .new_output(path.to_str().unwrap())
+            .unwrap();
+        let mut writer = ManifestWriterBuilder::new(output_file, Some(1), schema, partition_spec)
+            .build_v2_data();
+        writer
+            .add_file(
+                DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path("s3://bucket/table/data/a.parquet".to_string())
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(partition.clone())
+                    .record_count(1)
+                    .file_size_in_bytes(1)
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+                1,
+            )
+            .unwrap();
+        writer.write_manifest_file().await.unwrap();
+        let bs = fs::read(&path).unwrap();
+
+        // Also read the manifest as iceberg-rust wrote it before defining each
+        // named type once.
+        for bs in [bs.clone(), define_named_types_repeatedly(&bs)] {
+            let manifest = Manifest::parse_avro(&bs).unwrap();
+
+            assert_eq!(*manifest.entries()[0].data_file().partition(), partition);
+        }
+        bs
+    }
+
+    #[tokio::test]
+    async fn test_write_manifest_header_marks_int_keyed_maps() {
+        // Java and PyIceberg read an array of key-value records as a map only if
+        // it has `logicalType: map`. apache-avro 0.22 drops the attribute when it
+        // parses a schema (https://github.com/apache/avro-rs/issues/654), so this
+        // checks the schema JSON in the written header.
+        let bs = roundtrip_two_partition_fields_of_type(Type::Primitive(PrimitiveType::Int), [
+            Literal::int(1),
+            Literal::int(2),
+        ])
+        .await;
+
+        let file = String::from_utf8_lossy(&bs);
+        // `column_sizes`, `value_counts`, `null_value_counts`,
+        // `nan_value_counts`, `lower_bounds`, and `upper_bounds`.
+        assert_eq!(file.matches(r#""logicalType":"map""#).count(), 6);
+    }
+
+    #[tokio::test]
+    async fn test_write_manifest_with_repeated_decimal_partition_type() {
+        roundtrip_two_partition_fields_of_type(
+            Type::Primitive(PrimitiveType::Decimal {
+                precision: 10,
+                scale: 2,
+            }),
+            [Literal::decimal(12345), Literal::decimal(-678)],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_write_manifest_with_repeated_fixed_partition_type() {
+        roundtrip_two_partition_fields_of_type(Type::Primitive(PrimitiveType::Fixed(4)), [
+            Literal::fixed(vec![1, 2, 3, 4]),
+            Literal::fixed(vec![5, 6, 7, 8]),
+        ])
+        .await;
     }
 
     #[tokio::test]
@@ -1090,11 +1189,28 @@ mod tests {
         }
 
         let estimated = writer.estimated_manifest_size();
-        let actual = writer.write_manifest_file().await.unwrap().manifest_length as u64;
-        let ratio = estimated as f64 / actual as f64;
+        let on_disk = writer.write_manifest_file().await.unwrap().manifest_length as u64;
+        assert!(estimated >= on_disk, "the estimate bounds the deflated file");
+
+        // SQE PATCH(manifest-estimate): manifests are written deflated, and the
+        // estimate stays an uncompressed one, so rolling keeps the entries per
+        // manifest it had before compression. Calibrate against the same file
+        // re-encoded without a codec.
+        let bytes = fs::read(&path).unwrap();
+        #[allow(deprecated)]
+        let uncompressed = {
+            let reader = apache_avro::Reader::new(bytes.as_slice()).unwrap();
+            let schema = reader.writer_schema().clone();
+            let mut plain = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
+            for value in reader {
+                plain.append(value.unwrap()).unwrap();
+            }
+            plain.into_inner().unwrap().len() as u64
+        };
+        let ratio = estimated as f64 / uncompressed as f64;
         assert!(
             (0.7..=1.4).contains(&ratio),
-            "estimate {estimated} should stay calibrated to actual length {actual}, ratio {ratio:.3}"
+            "estimate {estimated} should stay calibrated to uncompressed length {uncompressed}, ratio {ratio:.3}"
         );
     }
 
@@ -1116,7 +1232,7 @@ mod tests {
         );
         let partition_spec = PartitionSpec::builder(schema.clone())
             .with_spec_id(0)
-            .add_partition_field("p", "p", crate::spec::Transform::Identity)
+            .add_partition_field("p", "p", Transform::Identity)
             .unwrap()
             .build()
             .unwrap();

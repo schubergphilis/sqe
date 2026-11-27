@@ -40,39 +40,19 @@ pub fn build_catalog_http_client(
         })
 }
 
-/// The reqwest 0.12 twin of [`build_catalog_http_client`], handed to the
-/// vendored `RestCatalogBuilder::with_client` so iceberg-rust's own requests
-/// (`list_namespaces`, `load_table`, `update_table`) carry the same deadlines.
-/// Two clients only because the vendored crate has not moved to reqwest 0.13;
-/// both are built from the same two config values.
-fn build_vendored_catalog_http_client(
-    request_timeout_secs: u64,
-    connect_timeout_secs: u64,
-) -> reqwest_legacy::Client {
-    reqwest_legacy::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs.max(1)))
-        .timeout(std::time::Duration::from_secs(request_timeout_secs.max(1)))
-        .build()
-        .unwrap_or_else(|e| panic!("failed to build vendored catalog HTTP client: {e}"))
-}
-
-/// The pair of process-wide clients every SessionCatalog shares, so each
+/// The process-wide client every SessionCatalog shares, so each
 /// authenticated session does not open a fresh connection pool and a fresh
-/// TLS slow-start. `raw` serves SQE's own HEAD/GET path; `vendored` is the
-/// reqwest 0.12 client the vendored REST catalog runs on.
+/// TLS slow-start. It serves SQE's own HEAD/GET path and is handed to the
+/// vendored `RestCatalogBuilder::with_client`, so iceberg-rust's own requests
+/// (`list_namespaces`, `load_table`, `update_table`) carry the same deadlines.
 struct CatalogHttpClients {
     raw: reqwest::Client,
-    vendored: reqwest_legacy::Client,
 }
 
 impl CatalogHttpClients {
     fn build(request_timeout_secs: u64, connect_timeout_secs: u64) -> Self {
         Self {
             raw: build_catalog_http_client(request_timeout_secs, connect_timeout_secs),
-            vendored: build_vendored_catalog_http_client(
-                request_timeout_secs,
-                connect_timeout_secs,
-            ),
         }
     }
 }
@@ -116,12 +96,6 @@ pub fn shared_http_client_for(catalog: &CatalogConfig) -> reqwest::Client {
 /// config has reached [`shared_http_client_for`] yet.
 fn shared_http_client() -> reqwest::Client {
     shared_http_clients_with_defaults().raw.clone()
-}
-
-/// Shared reqwest 0.12 client for the vendored REST catalog; same deadlines
-/// as [`shared_http_client`].
-fn shared_vendored_http_client() -> reqwest_legacy::Client {
-    shared_http_clients_with_defaults().vendored.clone()
 }
 
 /// Idle window after which a per-user breaker is dropped. Matches the
@@ -477,6 +451,20 @@ fn insert_s3_vended_isolation_props(props: &mut HashMap<String, String>) {
     props.insert(
         iceberg::io::S3_DISABLE_EC2_METADATA.to_string(),
         "true".to_string(),
+    );
+}
+
+/// Turn off the vendored REST client's own table cache.
+///
+/// SQE's `TableMetadataCache` already revalidates per user with ETag / 304
+/// and is invalidated on every write. A second cache below it would hold
+/// each table twice and answer from state those invalidations never reach.
+/// (Tables carrying vended keys are kept out of the vendored cache either
+/// way, `SQE PATCH (vended-credentials)`.)
+pub(crate) fn disable_vendor_table_cache(props: &mut HashMap<String, String>) {
+    props.insert(
+        iceberg_catalog_rest::REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES.to_string(),
+        "0".to_string(),
     );
 }
 

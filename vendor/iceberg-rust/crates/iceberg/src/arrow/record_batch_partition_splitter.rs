@@ -267,12 +267,14 @@ mod tests {
         let partition_spec = Arc::new(
             PartitionSpecBuilder::new(schema.clone())
                 .with_spec_id(1)
-                .add_unbound_field(UnboundPartitionField {
-                    source_id: 1,
-                    field_id: None,
-                    name: "id_bucket".to_string(),
-                    transform: Transform::Identity,
-                })
+                .add_unbound_field(
+                    UnboundPartitionField::builder()
+                        .source_ids(vec![1])
+                        .name("id_bucket".to_string())
+                        .transform(Transform::Identity)
+                        .build()
+                        .unwrap(),
+                )
                 .unwrap()
                 .build()
                 .unwrap(),
@@ -381,12 +383,14 @@ mod tests {
         let partition_spec = Arc::new(
             PartitionSpecBuilder::new(schema.clone())
                 .with_spec_id(1)
-                .add_unbound_field(UnboundPartitionField {
-                    source_id: 1,
-                    field_id: None,
-                    name: "id_bucket".to_string(),
-                    transform: Transform::Identity,
-                })
+                .add_unbound_field(
+                    UnboundPartitionField::builder()
+                        .source_ids(vec![1])
+                        .name("id_bucket".to_string())
+                        .transform(Transform::Identity)
+                        .build()
+                        .unwrap(),
+                )
                 .unwrap()
                 .build()
                 .unwrap(),
@@ -523,10 +527,11 @@ mod tests {
                 .with_spec_id(1)
                 .add_unbound_field(
                     UnboundPartitionField::builder()
-                        .source_id(2)
+                        .source_ids(vec![2])
                         .name("d".to_string())
                         .transform(Transform::Identity)
-                        .build(),
+                        .build()
+                        .unwrap(),
                 )
                 .unwrap()
                 .build()

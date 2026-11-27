@@ -377,10 +377,12 @@ async fn merge_into_deletion_vector(
     )
     .await?;
 
+    // Scan-task DV offsets are unsigned copies of the manifest's i64 fields.
+    let signed = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok());
     let mut retired = Vec::new();
     for old in task.map(|t| t.deletes()).unwrap_or_default() {
-        if old.file_type != DataContentType::PositionDeletes
-            || old.referenced_data_file.as_deref() != Some(data_file.file_path())
+        if old.file_type() != DataContentType::PositionDeletes
+            || old.referenced_data_file() != Some(data_file.file_path())
         {
             continue;
         }
@@ -389,14 +391,14 @@ async fn merge_into_deletion_vector(
         retired.push(
             iceberg::spec::DataFileBuilder::default()
                 .content(DataContentType::PositionDeletes)
-                .file_path(old.file_path.clone())
-                .file_format(old.file_format)
-                .file_size_in_bytes(old.file_size_in_bytes)
-                .record_count(old.record_count.unwrap_or(0))
-                .referenced_data_file(old.referenced_data_file.clone())
-                .content_offset(old.content_offset)
-                .content_size_in_bytes(old.content_size_in_bytes)
-                .partition_spec_id(old.partition_spec_id)
+                .file_path(old.file_path().to_string())
+                .file_format(old.file_format())
+                .file_size_in_bytes(old.file_size_in_bytes())
+                .record_count(old.record_count().unwrap_or(0))
+                .referenced_data_file(old.referenced_data_file().map(str::to_string))
+                .content_offset(signed(old.content_offset()))
+                .content_size_in_bytes(signed(old.content_size_in_bytes()))
+                .partition_spec_id(old.partition_spec_id())
                 .partition(data_file.partition().clone())
                 .build()
                 .map_err(|e| failed(format!("Failed to describe retired delete file: {e}")))?,
@@ -1500,11 +1502,14 @@ fn ctas_replace_is_in_place(
         .iter()
         .zip(live_spec.fields().iter())
         .all(|(new_field, live_field)| {
-            if new_field.transform != live_field.transform || new_field.name != live_field.name {
+            if new_field.transform() != live_field.transform || new_field.name() != live_field.name
+            {
                 return false;
             }
-            let new_source = new_iceberg_schema
-                .field_by_id(new_field.source_id)
+            let new_source = new_field
+                .source_id()
+                .ok()
+                .and_then(|id| new_iceberg_schema.field_by_id(id))
                 .map(|f| f.name.as_str());
             let live_source = live_schema
                 .field_by_id(live_field.source_id)
@@ -9456,7 +9461,7 @@ pub(crate) fn build_partition_spec(
     partition_by: Option<&sqlparser::ast::Expr>,
     iceberg_schema: &IcebergSchema,
 ) -> sqe_core::Result<Option<iceberg::spec::UnboundPartitionSpec>> {
-    use iceberg::spec::{UnboundPartitionField, UnboundPartitionSpec};
+    use iceberg::spec::UnboundPartitionSpec;
     use sqlparser::ast::Expr;
 
     let Some(expr) = partition_by else {
@@ -9491,16 +9496,17 @@ pub(crate) fn build_partition_spec(
             .find(|f| f.name == source_name)
             .map(|f| f.id)
             .ok_or_else(|| {
-                SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                    "PARTITIONED BY references unknown column '{source_name}'"
-                ))
+                SqeError::with_code(
+                    SqeErrorCode::ExecutionFailed,
+                    format!("PARTITIONED BY references unknown column '{source_name}'"),
+                )
             })?;
-        fields.push(UnboundPartitionField {
+        fields.push(unbound_partition_field(
             source_id,
-            field_id: Some(next_field_id),
-            name: target_name,
+            Some(next_field_id),
+            target_name,
             transform,
-        });
+        )?);
     }
 
     let spec = UnboundPartitionSpec::builder()
@@ -9510,6 +9516,30 @@ pub(crate) fn build_partition_spec(
         .build();
 
     Ok(Some(spec))
+}
+
+/// A single-source partition field. Its fields are private, so every SQE
+/// spec edit (CTAS, ALTER, Trino `partitioning`) builds one through here.
+pub(crate) fn unbound_partition_field(
+    source_id: i32,
+    field_id: Option<i32>,
+    name: String,
+    transform: iceberg::spec::Transform,
+) -> sqe_core::Result<iceberg::spec::UnboundPartitionField> {
+    iceberg::spec::UnboundPartitionField::builder()
+        .source_ids(vec![source_id])
+        .field_id_opt(field_id)
+        .name(name)
+        .transform(transform)
+        .build()
+        .map_err(invalid_partition)
+}
+
+pub(crate) fn invalid_partition(e: iceberg::Error) -> SqeError {
+    SqeError::with_code(
+        SqeErrorCode::ExecutionFailed,
+        format!("Invalid partitioning: {e}"),
+    )
 }
 
 /// Parse a raw partition transform SQL fragment such as `year(ts)`,

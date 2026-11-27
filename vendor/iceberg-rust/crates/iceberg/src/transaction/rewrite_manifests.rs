@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use futures::stream::{self, StreamExt};
 use uuid::Uuid;
 
-use super::snapshot::{DefaultManifestProcess, SnapshotProduceOperation, SnapshotProducer};
+use super::legacy_snapshot::{DefaultManifestProcess, SnapshotProduceOperation, SnapshotProducer};
 use crate::error::Result;
 use crate::spec::{
     DataFile, ManifestContentType, ManifestEntry, ManifestFile, ManifestWriter, Operation,
@@ -30,6 +30,7 @@ use crate::table::Table;
 use crate::transaction::{
     ActionCommit, MANIFEST_TARGET_SIZE_BYTES, MANIFEST_TARGET_SIZE_BYTES_DEFAULT, TransactionAction,
 };
+use crate::transaction::action::CommitStatus;
 use crate::util::available_parallelism;
 use crate::{Error, ErrorKind};
 
@@ -40,10 +41,10 @@ const REPLACED_MANIFESTS_COUNT: &str = "manifests-replaced";
 const PROCESSED_ENTRY_COUNT: &str = "entries-processed";
 
 /// Function that maps a DataFile to a cluster key for grouping entries into manifests.
-type ClusterByFunc = Box<dyn Fn(&DataFile) -> String + Send + Sync>;
+type ClusterByFunc = Arc<dyn Fn(&DataFile) -> String + Send + Sync>;
 
 /// Predicate function to select which manifests to rewrite.
-type ManifestPredicate = Box<dyn Fn(&ManifestFile) -> bool + Send + Sync>;
+type ManifestPredicate = Arc<dyn Fn(&ManifestFile) -> bool + Send + Sync>;
 
 /// State preserved across retry attempts of a single `RewriteManifestsAction` commit.
 ///
@@ -53,7 +54,7 @@ type ManifestPredicate = Box<dyn Fn(&ManifestFile) -> bool + Send + Sync>;
 /// re-writing manifests when a concurrent commit only added new manifests
 /// (e.g. from a concurrent FastAppend commit).
 #[derive(Default)]
-struct RewriteManifestsState {
+pub(crate) struct RewriteManifestsState {
     /// Input manifests consumed by the last full-rewrite pass. Empty on the
     /// first attempt. Used only for the `requires_rewrite` set-membership check
     /// against the fresh manifest list; we do not need to reload them.
@@ -100,6 +101,7 @@ struct RewriteManifestsState {
 /// custom keys.
 ///
 /// Manifests with delete content type are never rewritten.
+#[derive(Clone)]
 pub struct RewriteManifestsAction {
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
@@ -111,13 +113,6 @@ pub struct RewriteManifestsAction {
     added_manifests: Vec<ManifestFile>,
     deleted_manifests: Vec<ManifestFile>,
 
-    /// Retry state carried across attempts of this action's commit. The
-    /// `Transaction::commit` retry loop reuses the same `Arc<Self>` across
-    /// attempts, so interior mutability is required.
-    ///
-    /// `std::sync::Mutex` is used deliberately: state accesses are cheap
-    /// in-memory operations and no `.await` is issued while holding the guard.
-    state: Mutex<RewriteManifestsState>,
 }
 
 impl RewriteManifestsAction {
@@ -133,23 +128,21 @@ impl RewriteManifestsAction {
             manifest_predicate: None,
             added_manifests: Vec::new(),
             deleted_manifests: Vec::new(),
-
-            state: Mutex::new(RewriteManifestsState::default()),
         }
     }
 
     /// Set a clustering function that determines how data file entries are grouped
     /// into new manifests. Files with the same cluster key will be written to the
     /// same manifest.
-    pub fn cluster_by(mut self, func: ClusterByFunc) -> Self {
-        self.cluster_by_func = Some(func);
+    pub fn cluster_by(mut self, func: Box<dyn Fn(&DataFile) -> String + Send + Sync>) -> Self {
+        self.cluster_by_func = Some(Arc::from(func));
         self
     }
 
     /// Set a predicate to filter which manifests should be rewritten.
     /// Manifests that don't match the predicate will be kept as-is.
-    pub fn rewrite_if(mut self, predicate: ManifestPredicate) -> Self {
-        self.manifest_predicate = Some(predicate);
+    pub fn rewrite_if(mut self, predicate: Box<dyn Fn(&ManifestFile) -> bool + Send + Sync>) -> Self {
+        self.manifest_predicate = Some(Arc::from(predicate));
         self
     }
 
@@ -400,7 +393,16 @@ impl SnapshotProduceOperation for RewriteManifestsOperation {
 
 #[async_trait::async_trait]
 impl TransactionAction for RewriteManifestsAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+    // SQE PATCH(legacy-producer): retry state lives in the execution state, not the action.
+    type State = Arc<Mutex<RewriteManifestsState>>;
+
+    fn new_state(&self) -> Self::State {
+        Arc::new(Mutex::new(RewriteManifestsState::default()))
+    }
+
+    async fn cleanup(self, _state: Self::State, _table: &Table, _status: CommitStatus) {}
+
+    async fn commit(&self, state_cell: &mut Self::State, table: &Table) -> Result<ActionCommit> {
         // V3 tables with row lineage are supported. New manifest files produced
         // by the rewrite have first_row_id unset; ManifestListWriter::v3 assigns
         // fresh IDs and advances next_row_id by existing_rows + added_rows. This
@@ -423,7 +425,7 @@ impl TransactionAction for RewriteManifestsAction {
         //      `SnapshotProducer::new` (which generates a random ID) and the
         //      resulting ID is captured back into state below.
         let (commit_uuid, cached_proposed_snapshot_id) = {
-            let mut state = self.state.lock().expect("rewrite-manifests state poisoned");
+            let mut state = state_cell.lock().expect("rewrite-manifests state poisoned");
             let commit_uuid = self
                 .commit_uuid
                 .or(state.commit_uuid)
@@ -459,7 +461,7 @@ impl TransactionAction for RewriteManifestsAction {
         // Persist the resolved proposed snapshot ID so subsequent retries
         // reuse it. `SnapshotProducer` exposes it via `snapshot_id()`.
         {
-            let mut state = self.state.lock().expect("rewrite-manifests state poisoned");
+            let mut state = state_cell.lock().expect("rewrite-manifests state poisoned");
             if state.proposed_snapshot_id.is_none() {
                 state.proposed_snapshot_id = Some(snapshot_producer.snapshot_id());
             }
@@ -622,7 +624,7 @@ impl TransactionAction for RewriteManifestsAction {
             // full clustering pass. Holding the guard here is safe: only
             // in-memory reads.
             let requires_rewrite = {
-                let state = self.state.lock().expect("rewrite-manifests state poisoned");
+                let state = state_cell.lock().expect("rewrite-manifests state poisoned");
                 if state.rewritten_manifests.is_empty() {
                     // First attempt (or a prior attempt cleared state).
                     true
@@ -650,7 +652,7 @@ impl TransactionAction for RewriteManifestsAction {
                     .await?;
 
                 // Persist so a future retry can reuse this output.
-                let mut state = self.state.lock().expect("rewrite-manifests state poisoned");
+                let mut state = state_cell.lock().expect("rewrite-manifests state poisoned");
                 state.rewritten_manifests = fresh_rewritten.clone();
                 state.new_manifests = fresh_new.clone();
                 state.entry_count = fresh_entry_count;
@@ -663,7 +665,7 @@ impl TransactionAction for RewriteManifestsAction {
                 // we already wrote in a prior attempt are still valid because
                 // every input we consumed is still referenced by the current
                 // snapshot.
-                let state = self.state.lock().expect("rewrite-manifests state poisoned");
+                let state = state_cell.lock().expect("rewrite-manifests state poisoned");
                 new_manifests = state.new_manifests.clone();
                 rewritten_manifests = state.rewritten_manifests.clone();
                 entry_count = state.entry_count;
@@ -783,7 +785,7 @@ mod tests {
         Snapshot, SnapshotRef, SnapshotReference, SnapshotRetention, Struct, Summary,
     };
     use crate::table::Table;
-    use crate::transaction::TransactionAction;
+    use crate::transaction::action::test_commit::{CommitOnce, Retrying};
     use crate::transaction::rewrite_manifests::{
         CREATED_MANIFESTS_COUNT, KEPT_MANIFESTS_COUNT, PROCESSED_ENTRY_COUNT,
         RewriteManifestsAction,
@@ -821,7 +823,7 @@ mod tests {
 
     /// Helper to commit an action and assert it returns an error containing the expected message.
     async fn assert_commit_err(action: RewriteManifestsAction, table: &Table, expected_msg: &str) {
-        let action = Arc::new(action);
+        let action = Retrying::new(action);
         let result = action.commit(table).await;
         match result {
             Ok(_) => panic!("expected error containing '{expected_msg}', but commit succeeded"),
@@ -1064,7 +1066,7 @@ mod tests {
         // (It will fail later during snapshot commit because there is no matching
         // deleted manifest, but the add_manifest validation itself should succeed.)
         let manifest = test_manifest("s3://bucket/manifest-ok.avro", Some(0), Some(5), Some(0));
-        let action = Arc::new(RewriteManifestsAction::new().add_manifest(manifest));
+        let action = Retrying::new(RewriteManifestsAction::new().add_manifest(manifest));
         let result = action.commit(&table).await;
         // The error, if any, should NOT be about added/deleted files.
         if let Err(e) = &result {
@@ -1295,7 +1297,7 @@ mod tests {
 
         // Tiny target so each writer seals after a couple of entries, forcing
         // the single hot key to span multiple manifests.
-        let action = Arc::new(
+        let action = Retrying::new(
             RewriteManifestsAction::new()
                 .cluster_by(cluster_by_first_char())
                 .set_snapshot_properties(HashMap::from([(
@@ -1423,7 +1425,7 @@ mod tests {
         let table_v1 = table_at_snapshot(&base, snapshot_v1);
 
         // Attempt 1: full rewrite against S1.
-        let action = Arc::new(RewriteManifestsAction::new().cluster_by(cluster_by_first_char()));
+        let action = Retrying::new(RewriteManifestsAction::new().cluster_by(cluster_by_first_char()));
         let mut commit_v1 = Arc::clone(&action).commit(&table_v1).await.unwrap();
         let updates_v1 = commit_v1.take_updates();
         let requirements_v1 = commit_v1.take_requirements();
@@ -1568,7 +1570,7 @@ mod tests {
         .await;
         let table_v1 = table_at_snapshot(&base, snapshot_v1);
 
-        let action = Arc::new(RewriteManifestsAction::new().cluster_by(cluster_by_first_char()));
+        let action = Retrying::new(RewriteManifestsAction::new().cluster_by(cluster_by_first_char()));
         let _ = Arc::clone(&action).commit(&table_v1).await.unwrap();
         let first_new_paths: Vec<String> = {
             let state = action.state.lock().unwrap();
@@ -1679,7 +1681,7 @@ mod tests {
         .await;
         let table_v1 = table_at_snapshot(&base, snapshot_v1);
 
-        let action = Arc::new(RewriteManifestsAction::new().cluster_by(cluster_by_first_char()));
+        let action = Retrying::new(RewriteManifestsAction::new().cluster_by(cluster_by_first_char()));
         let mut commit_v1 = Arc::clone(&action).commit(&table_v1).await.unwrap();
         let updates_v1 = commit_v1.take_updates();
         let requirements_v1 = commit_v1.take_requirements();
