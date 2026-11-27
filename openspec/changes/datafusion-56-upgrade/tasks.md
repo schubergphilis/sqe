@@ -4,7 +4,7 @@
 - [x] 1.2 Check whether upstream datafusion-iceberg has a DataFusion 56 commit; record the base commit to re-vendor from (or decide to bump in place)
 - [x] 1.3 Record the upstream iceberg-rust commit on arrow 60 that matches DataFusion 56, and list our local commits on `vendor/iceberg-rust` since the last re-vendor
 - [x] 1.4 Write the semantic hold tests and see them pass on 55: `element_at` missing map key through the Trino endpoint is NULL; mixed tz-aware/naive timestamp comparison with a session time zone; `__HIVE_DEFAULT_PARTITION__` reads NULL on a Hive external table; `->` / `->>` / `json_get*` results
-- [ ] 1.5 Capture a baseline: `scripts/compile-profile.sh` and a TPC-H SF1 run committed under `benchmarks/results/`
+- [x] 1.5 Capture a baseline: `scripts/compile-profile.sh` and a TPC-H SF1 run committed under `benchmarks/results/` (sqe-coordinator 36.4 s; `tpch-sf1-flight-2026-11-27T12:34:36.json`)
 
 ## 2. Backport datafusion-functions-json
 
@@ -23,7 +23,7 @@
 - [x] 4.2 `cargo check-server` until green: arrow `Metadata` for field and schema metadata (mechanical, own commit), `LogicalPlan::MaterializedCte` handled in every plan walker and in `sqe-policy`, `LogicalPlan::Show` in place of `DescribeTable` (no SQE crate matches on it today; check the vendored trees)
 - [x] 4.3 Replace `AggregateUDFImpl::is_nullable` in `top_row_number.rs` and `approx_distinct.rs` with the field-based API
 - [x] 4.4 Re-check the statistics wrappers (`puffin_stats.rs`, `sqe-planner/src/stats.rs`) against DataFusion 56's statistics path; move them to the hook that is still consulted, and log `use_statistics_registry` as ignored instead of failing
-- [ ] 4.5 Check the release targets without tests (`cargo check -p sqe-server --release`) and the feature-gated test targets
+- [x] 4.5 Check the release targets without tests (`cargo check -p sqe-server --release`) and the feature-gated test targets (sqe-coordinator `test-sqlite,glue`, sqe-catalog `sql-postgres`)
 
 ## 5. Remove what DataFusion 56 made obsolete
 
@@ -42,11 +42,11 @@
 
 ## 7. Gates
 
-- [ ] 7.1 `cargo nextest` workspace unit tests; `cargo clippy` with the CI feature set
-- [ ] 7.2 `cargo deny`, `cargo audit`, the SBOM license gate, `cargo xtask budgets --check` (one raise: sqe-catalog 70900 -> 71100 for the UTC timestamp comparison rule, confirmed by the maintainer)
-- [ ] 7.3 `make test-integration`, `make test-distributed`, `make test-access-control`; `down -v` after each
-- [ ] 7.4 Trino compatibility and Spark interop suites
-- [ ] 7.5 Compare against the baseline from 1.5: compile profile and TPC-H SF1; commit the JSON under `benchmarks/results/`
+- [x] 7.1 `cargo nextest` workspace unit tests; `cargo clippy` with the CI feature set (7162/7163: the one failure is a temp-dir name collision in a `sqe-core` secret test that also happens on main, and it passes alone)
+- [x] 7.2 `cargo deny`, `cargo audit`, the SBOM license gate, `cargo xtask budgets --check` (one raise: sqe-catalog 70900 -> 71100 for the UTC timestamp comparison rule, confirmed by the maintainer)
+- [x] 7.3 `make test-integration`, `make test-distributed`, `make test-access-control`; `down -v` after each
+- [x] 7.4 Trino compatibility and Spark interop suites (SF1 compare: 230/230 value-equal; Spark interop 31/31 on `apache/spark:4.1.3`, since the pinned 4.3.0 image cannot load the Iceberg 4.1 runtime on main either)
+- [x] 7.5 Compare against the baseline from 1.5: compile profile and TPC-H SF1; commit the JSON under `benchmarks/results/` (sqe-coordinator 35.0 s against 36.4 s; TPC-H SF1 9.4 s against 11.5 s on main, same row counts, no query more than 30% slower)
 
 ## 8. Close out
 

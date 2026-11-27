@@ -2,7 +2,7 @@
   "benchmark": "bank",
   "scale_factor": 1.0,
   "protocol": "flight",
-  "timestamp": "2026-11-27T17:11:30",
+  "timestamp": "2026-11-27T21:00:02",
   "summary": {
     "total": 8,
     "pass": 8,
@@ -10,55 +10,55 @@
     "diff": 0,
     "skip": 0,
     "error": 0,
-    "total_duration_ms": 8712
+    "total_duration_ms": 5926
   },
   "queries": [
     {
       "id": "q01",
       "status": "pass",
-      "duration_ms": 456,
+      "duration_ms": 332,
       "rows": 28
     },
     {
       "id": "q02",
       "status": "pass",
-      "duration_ms": 353,
+      "duration_ms": 305,
       "rows": 35
     },
     {
       "id": "q03",
       "status": "pass",
-      "duration_ms": 4796,
+      "duration_ms": 3568,
       "rows": 10
     },
     {
       "id": "q04",
       "status": "pass",
-      "duration_ms": 1127,
+      "duration_ms": 545,
       "rows": 500
     },
     {
       "id": "q05",
       "status": "pass",
-      "duration_ms": 511,
+      "duration_ms": 309,
       "rows": 846
     },
     {
       "id": "q06",
       "status": "pass",
-      "duration_ms": 1089,
+      "duration_ms": 595,
       "rows": 90
     },
     {
       "id": "q07",
       "status": "pass",
-      "duration_ms": 170,
+      "duration_ms": 126,
       "rows": 84
     },
     {
       "id": "q08",
       "status": "pass",
-      "duration_ms": 210,
+      "duration_ms": 146,
       "rows": 150
     }
   ]
