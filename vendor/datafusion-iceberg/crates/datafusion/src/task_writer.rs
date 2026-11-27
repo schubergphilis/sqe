@@ -22,7 +22,7 @@
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::Result;
-use iceberg::arrow::RecordBatchPartitionSplitter;
+use iceberg::arrow::{PROJECTED_PARTITION_VALUE_COLUMN, RecordBatchPartitionSplitter};
 use iceberg::spec::{DataFile, PartitionSpecRef, SchemaRef};
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::partitioning::PartitioningWriter;
@@ -226,7 +226,17 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
         let partitioned_batches = splitter.split(batch).map_err(to_datafusion_error)?;
 
         // Write each partition
-        for (partition_key, partition_batch) in partitioned_batches {
+        for (partition_key, mut partition_batch) in partitioned_batches {
+            // SQE PATCH(parquet-60): drop the projected `_partition` column,
+            // which only carries the partition values to the splitter.
+            // parquet 60 refuses a batch with more columns than the file
+            // schema; older versions wrote the leading columns and ignored it.
+            if let Ok(index) = partition_batch
+                .schema()
+                .index_of(PROJECTED_PARTITION_VALUE_COLUMN)
+            {
+                partition_batch.remove_column(index);
+            }
             writer
                 .write(partition_key, partition_batch)
                 .await

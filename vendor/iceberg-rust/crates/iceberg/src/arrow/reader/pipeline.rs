@@ -4688,9 +4688,9 @@ mod tests {
         /// Smaller than a footer, so one open takes more than one request.
         const METADATA_SIZE_HINT: usize = 64;
         /// Bytes one open reads: the hint, then the footer and its indexes.
-        /// The footer stores the writer's `created_by` version, so a `parquet`
-        /// upgrade can change this.
-        const OPEN_BYTES: u64 = 547;
+        /// The footer layout depends on the `parquet` version that wrote it
+        /// (parquet 60 made it 597), so an upgrade can change this.
+        const OPEN_BYTES: u64 = 597;
         /// Scheduler turns, far more than a request needs. A bound only because
         /// `#[tokio::test]` runs the test and the spawned reads on one thread.
         const YIELDS: usize = 100;

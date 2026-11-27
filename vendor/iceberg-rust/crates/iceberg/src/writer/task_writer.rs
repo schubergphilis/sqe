@@ -56,7 +56,7 @@
 use arrow_array::RecordBatch;
 
 use crate::Result;
-use crate::arrow::RecordBatchPartitionSplitter;
+use crate::arrow::{PROJECTED_PARTITION_VALUE_COLUMN, RecordBatchPartitionSplitter};
 use crate::spec::{DataFile, PartitionKey, PartitionSpecRef, SchemaRef, Struct};
 use crate::writer::partitioning::PartitioningWriter;
 use crate::writer::partitioning::clustered_writer::ClusteredWriter;
@@ -265,6 +265,17 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
         }
     }
 
+    /// SQE PATCH(parquet-60): drops the projected `_partition` column, which
+    /// only carries the partition values to the splitter. parquet 60 refuses a
+    /// batch with more columns than the file schema; older versions wrote the
+    /// leading columns and ignored the rest.
+    fn without_partition_column(mut batch: RecordBatch) -> RecordBatch {
+        if let Ok(index) = batch.schema().index_of(PROJECTED_PARTITION_VALUE_COLUMN) {
+            batch.remove_column(index);
+        }
+        batch
+    }
+
     async fn write_partitioned_batches<W: PartitioningWriter>(
         writer: &mut W,
         partition_splitter: &Option<RecordBatchPartitionSplitter>,
@@ -276,7 +287,12 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
         let partitioned_batches = splitter.split_with_indices(batch)?;
 
         for (partition_key, partition_batch, _) in partitioned_batches {
-            writer.write(partition_key, partition_batch).await?;
+            writer
+                .write(
+                    partition_key,
+                    Self::without_partition_column(partition_batch),
+                )
+                .await?;
         }
 
         Ok(())
@@ -299,7 +315,10 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
         if partitioned_batches.len() == 1 {
             let [(partition_key, partition_batch, _)] = partitioned_batches.try_into().unwrap();
             let positions = writer
-                .write_with_position(partition_key, partition_batch)
+                .write_with_position(
+                    partition_key,
+                    Self::without_partition_column(partition_batch),
+                )
                 .await?;
             return Ok(positions);
         }
@@ -307,7 +326,10 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
         let mut builder: Vec<Option<PositionDeleteInput>> = vec![None; num_rows];
         for (partition_key, partition_batch, row_ids) in partitioned_batches {
             let positions_for_partition = writer
-                .write_with_position(partition_key, partition_batch)
+                .write_with_position(
+                    partition_key,
+                    Self::without_partition_column(partition_batch),
+                )
                 .await?;
             for (row_id, position) in row_ids.into_iter().zip(positions_for_partition) {
                 builder[row_id] = Some(position);
