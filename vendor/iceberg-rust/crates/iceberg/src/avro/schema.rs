@@ -410,7 +410,10 @@ pub(crate) fn avro_decimal_schema(precision: usize, scale: usize) -> Result<Avro
     // Iceberg spec: Stored as _fixed_ using the minimum number of bytes for the given precision.
     // https://iceberg.apache.org/spec/#avro
     Ok(AvroSchema::Decimal(DecimalSchema {
-        precision,
+        // SQE PATCH(avro-0.23): apache-avro 0.23 types the precision `NonZero`.
+        precision: std::num::NonZero::new(precision).ok_or_else(|| {
+            Error::new(ErrorKind::DataInvalid, "decimal precision must be positive")
+        })?,
         scale,
         inner: InnerDecimalSchema::Fixed(FixedSchema {
             // Name is not restricted by the spec.
@@ -658,7 +661,8 @@ impl AvroSchemaVisitor for AvroSchemaToSchema {
     fn primitive(&mut self, schema: &AvroSchema) -> Result<Option<Type>> {
         let schema_type = match schema {
             AvroSchema::Decimal(decimal) => {
-                Type::decimal(decimal.precision as u32, decimal.scale as u32)?
+                // SQE PATCH(avro-0.23)
+                Type::decimal(decimal.precision.get() as u32, decimal.scale as u32)?
             }
             AvroSchema::Date => Type::Primitive(PrimitiveType::Date),
             AvroSchema::TimeMicros => Type::Primitive(PrimitiveType::Time),

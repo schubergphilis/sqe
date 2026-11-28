@@ -37,7 +37,6 @@ exclude = [
     "vendor/iceberg-rust",
     "vendor/datafusion-iceberg",
     "vendor/sqlite-rs",
-    "vendor/zstd",
     "vendor/datafusion-functions-json",
     "playground",
 ]
@@ -282,20 +281,11 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # Gzip (de)compression for read_json(compression => 'gzip') buffer path.
 flate2 = { version = "1" }
 
-# zstd 0.14.3 as published, relabeled 0.13.4 with its examples, tests and
-# dev-dependencies left out. The vendored iceberg-rust and apache-avro still
-# require zstd ^0.13, whose zstd-safe 7.3.0 carries RUSTSEC-2026-0395..0406
-# (fixed in zstd-safe 8.2.0) and which itself carries RUSTSEC-2026-0391
-# (fixed in 0.14.3). 0.14 only adds API over 0.13, so the 0.13 callers build
-# unchanged against it. Drop this patch and vendor/zstd when iceberg-rust and
-# apache-avro move to zstd 0.14 (`cargo tree -i zstd@0.13.4` shows who holds it).
-#
 # datafusion-functions-json 0.55.6 plus
 # datafusion-contrib/datafusion-functions-json#152: DataFusion 56 support. See
 # vendor/datafusion-functions-json/README.md. Drop this patch and the vendored
 # copy when a release for DataFusion 56 is published.
 [patch.crates-io]
-zstd = { path = "vendor/zstd" }
 datafusion-functions-json = { path = "vendor/datafusion-functions-json" }
 
 # ── Dev profile: fast rebuilds, minimal artifacts ──────────────

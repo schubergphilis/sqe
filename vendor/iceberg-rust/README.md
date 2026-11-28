@@ -111,6 +111,7 @@ Catalogs and storage:
 | sqlx 0.9 (`AssertSqlSafe`, `LIMIT 0` schema probe) | `catalog/sql` |
 | Concurrent catalog bootstrap: a failed `CREATE TABLE IF NOT EXISTS` is ignored when the table exists afterwards (sqe#872) | `catalog/sql/src/catalog.rs` (`create_table_if_missing`) |
 | `TableCommit::from_parts`: a public constructor so SQE's ALTER TABLE updates reach a non-REST `Catalog::update_table` (`embedded-alter`) | `catalog/mod.rs` |
+| apache-avro 0.23 and zstd 0.14 (upstream is on 0.22 / 0.13): no zstd 0.13 in SQE's graph, so no vendored zstd and no advisory ignore; the decimal precision is `NonZero` (`avro-0.23`). Drop when upstream moves | root `Cargo.toml`, `avro/schema.rs` |
 | Ring-only TLS: no `default-https-client`, opendal no-provider transport installed on first use | root `Cargo.toml`, `storage/opendal` (`install_http_transport`) |
 | `Storage::list` for the OpenDAL storages; `remove_orphan_files` needs `FileIO::list` (`storage-list`) | `storage/opendal` |
 | OpenDAL Prometheus metrics layer, ported from RW #232 (`opendal metrics`) | `storage/opendal` (`install_prometheus_metrics`) |

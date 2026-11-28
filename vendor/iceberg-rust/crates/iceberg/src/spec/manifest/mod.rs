@@ -1648,7 +1648,7 @@ mod tests {
         writer_schema: &Value,
         entries: Vec<AvroValue>,
     ) -> Vec<u8> {
-        let avro_schema = apache_avro::Schema::parse(writer_schema).unwrap();
+        let avro_schema = apache_avro::Schema::parse(writer_schema.clone()).unwrap();
         let mut writer = Writer::new(&avro_schema, Vec::new()).unwrap();
         for (key, value) in [
             ("schema", to_vec(&metadata.schema).unwrap()),
