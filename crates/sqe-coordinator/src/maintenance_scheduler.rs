@@ -1761,6 +1761,7 @@ fn build_maintenance_audit_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: sqe_metrics::audit::Integrity::default(),
     }
 }
@@ -1817,6 +1818,7 @@ fn build_active_audit_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: sqe_metrics::audit::Integrity::default(),
     }
 }
@@ -1881,6 +1883,7 @@ fn build_partial_audit_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: sqe_metrics::audit::Integrity::default(),
     }
 }
@@ -1939,6 +1942,7 @@ fn build_failed_audit_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: sqe_metrics::audit::Integrity::default(),
     }
 }
@@ -1992,6 +1996,7 @@ fn build_skipped_audit_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: sqe_metrics::audit::Integrity::default(),
     }
 }
@@ -2056,7 +2061,8 @@ fn build_lease_audit_event(
         query_id: None,
         transaction: None,
         session: None,
-        integrity: sqe_metrics::audit::Integrity::default(),
+        tag_change: None,
+        integrity:sqe_metrics::audit::Integrity::default(),
     }
 }
 

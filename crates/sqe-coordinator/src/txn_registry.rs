@@ -416,6 +416,7 @@ impl TxnRegistry {
             query_id: None,
             transaction: Some(transaction),
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         });
     }

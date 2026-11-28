@@ -103,6 +103,12 @@ pub fn to_ocsf(event: &AuditEvent) -> Value {
             serde_json::to_value(t).unwrap_or(Value::Null),
         );
     }
+    if let Some(t) = &event.tag_change {
+        unmapped.insert(
+            "tag_change".into(),
+            serde_json::to_value(t).unwrap_or(Value::Null),
+        );
+    }
 
     let mut out = json!({
         "class_uid": class_uid,
@@ -161,7 +167,11 @@ fn class_for(kind: &AuditKind) -> (u32, u32) {
         // Maintenance shares AdminDdl's class: both are system/operational
         // change activity rather than a user query or interactive session.
         // AuditResume is a writer-integrity marker, not a user action.
-        AuditKind::AdminDdl | AuditKind::Maintenance | AuditKind::AuditResume => (3004, 3),
+        // A tag write is policy DDL: AdminDdl's class.
+        AuditKind::AdminDdl
+        | AuditKind::Maintenance
+        | AuditKind::AuditResume
+        | AuditKind::TagChange => (3004, 3),
     }
 }
 
@@ -219,6 +229,7 @@ mod tests {
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         }
     }
@@ -360,6 +371,7 @@ mod tests {
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         };
         // No client label: the key is absent, not null.
@@ -423,6 +435,7 @@ mod tests {
                 AuditKind::Query, AuditKind::Auth, AuditKind::Session, AuditKind::Grant,
                 AuditKind::AdminDdl, AuditKind::PolicyDecision, AuditKind::Maintenance,
                 AuditKind::Scan, AuditKind::Transaction, AuditKind::AuditResume,
+                AuditKind::TagChange,
             ]),
         ) {
             use proptest::prop_assert_eq;

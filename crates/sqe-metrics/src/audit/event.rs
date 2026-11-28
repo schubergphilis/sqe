@@ -27,6 +27,10 @@ pub enum AuditKind {
     /// coordinator (idle, lifetime, session end, shutdown). Details in
     /// [`AuditEvent::transaction`].
     Transaction,
+    /// A committed statement changed the tags of one column, table, schema
+    /// or catalog. Details in [`AuditEvent::tag_change`]; the statement's
+    /// own record carries the statement.
+    TagChange,
     /// Writer resumed after an unparseable tail (torn write or crash mid-line).
     /// `integrity.prev_hash` is `BROKEN:<reason>` so verifiers can distinguish
     /// this from silent truncation back to genesis.
@@ -167,6 +171,29 @@ pub struct PolicyAudit {
     pub denied: bool,
 }
 
+/// The tags one committed statement changed on one object, carried by an
+/// [`AuditKind::TagChange`] event. Holds no statement text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagChangeAudit {
+    /// `column`, `table`, `schema` or `catalog`.
+    pub scope: String,
+    /// `statement` (SET/UNSET TAGS, masking policy) or `property`
+    /// (SET TBLPROPERTIES).
+    pub source: String,
+    /// `untag` when the write only removed tags, otherwise `tag`.
+    pub action: String,
+    pub catalog: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespace: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    /// Tag key to value; `None` (JSON `null`) for a key-only tag.
+    pub before: std::collections::BTreeMap<String, Option<String>>,
+    pub after: std::collections::BTreeMap<String, Option<String>>,
+}
+
 /// The transaction an [`AuditKind::Transaction`] event is about.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransactionAudit {
@@ -246,6 +273,9 @@ pub struct AuditEvent {
     /// and hash into the audit chain, byte for byte as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionScope>,
+    /// Set on [`AuditKind::TagChange`] events only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_change: Option<TagChangeAudit>,
     #[serde(default)]
     pub integrity: Integrity,
 }
@@ -332,6 +362,7 @@ pub(crate) fn sample_query_event() -> AuditEvent {
         query_id: Some("019f510a-a20f-74f1-81cd-d1d22ae2e18b".into()),
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: Integrity::default(),
     }
 }
@@ -389,6 +420,7 @@ mod tests {
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         }
     }

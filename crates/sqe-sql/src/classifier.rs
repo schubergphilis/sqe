@@ -1859,6 +1859,27 @@ mod tests {
         }
     }
 
+    /// The tag-change audit record (#958) is joined to its statement by
+    /// these labels; consumers match on them.
+    #[test]
+    fn tag_write_statement_labels_are_stable() {
+        for (sql, label) in [
+            ("ALTER TABLE t SET TAGS (c = ('pii'))", "settags"),
+            (
+                "ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')",
+                "altertableprops",
+            ),
+            ("ALTER SCHEMA s SET TAGS ('gold')", "setobjecttags"),
+            (
+                "ALTER TABLE t MODIFY COLUMN c SET MASKING POLICY p",
+                "setmaskingpolicy",
+            ),
+        ] {
+            let kind = parse_and_classify(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(kind.name(), label, "{sql}");
+        }
+    }
+
     #[test]
     fn test_select_is_query() {
         let result = parse_and_classify("SELECT 1");

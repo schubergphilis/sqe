@@ -211,6 +211,7 @@ pub fn dashboard_audit_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: Integrity::default(),
     })
 }

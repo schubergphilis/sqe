@@ -218,6 +218,7 @@ pub(crate) fn emit_failed_statement(
             query_id: Some(query_id.to_string()),
             transaction: None,
             session: Some(scope),
+            tag_change: None,
             integrity: Integrity::default(),
         });
         return;
@@ -315,6 +316,7 @@ pub(crate) fn emit_oversized_statement(
         query_id: Some(query_id.to_string()),
         transaction: None,
         session: Some(scope),
+        tag_change: None,
         integrity: Integrity::default(),
     });
 }
@@ -386,6 +388,7 @@ pub(crate) fn emit_ingest_audit(
         query_id: Some(query_id.to_string()),
         transaction: None,
         session: Some(ingest.scope.clone()),
+        tag_change: None,
         integrity: Integrity::default(),
     });
 }
@@ -488,6 +491,7 @@ pub(crate) fn emit_statement_audit(audit: &AuditLogger, a: StatementAudit<'_>) {
         query_id: Some(a.query_id.to_string()),
         transaction: None,
         session: Some(a.scope),
+        tag_change: None,
         integrity: Integrity::default(),
     });
 }
