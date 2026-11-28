@@ -1,0 +1,5 @@
+**STATUS 2026-11-28: vendored datafusion-iceberg re-vendored from apache `main` @ `73fc3bb` (`feat/revendor-datafusion-iceberg`).**
+
+One merge of upstream `main` onto the previous vendor tree (`b12e9871` plus SQE patches); upstream pins iceberg-rust `90e454aa5`, the base of SQE's vendored copy. Upstream renamed the package to `iceberg-datafusion` and restructured the crate (`catalog/`, `read/`, `table_provider/`, `write/`); SQE depends on it under the old crate name, and the embedded CLI follows `IcebergStaticTableProvider::try_new_from_table_snapshot` becoming synchronous. Carried patches: failed-table skip, catalog-429, `schema_provider`, nullable `contains`, `PartitionExpr` children, NOT NULL check, bindable predicate (moved to `FileScanTaskProviderBuilder::with_filters`). Dropped: the DataFusion 56 bump, parquet-60 and reader-compat. `vendor/datafusion-iceberg/README.md` has the list. `crates/test-tools` is vendored so the crate's own tests build.
+
+**NEXT:** port the OpenDAL metrics layer to 0.59 and lift the iceberg-rust `opendal-0.58` hold.
