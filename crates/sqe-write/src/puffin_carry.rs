@@ -19,15 +19,18 @@
 //!
 //! ## Why the body decodes
 //!
-//! `puffin_stats::serialise_theta_body` stores the retained 64-bit hashes
-//! little-endian. That is a complete theta sketch except for `theta` itself,
-//! which the writer now records in the `sqe.theta` blob property. Older
-//! sidecars without that property derive theta from `retained / ndv`, which
-//! is exact for sketches in exact mode and within rounding otherwise. Theta
-//! union is then: take the smaller theta, keep every hash below it, and if
-//! more than `k` survive, cut back to the `k` smallest and set theta to the
-//! first hash dropped. No dependency on the `datasketches` crate's internals
-//! is needed, so the result is written back in the same on-disk layout.
+//! `puffin_stats::serialise_theta_body` writes the DataSketches compact
+//! theta image, which holds theta and the retained 64-bit hashes. Older
+//! sidecars hold only the hashes, little-endian, with theta in the
+//! `sqe.theta` blob property; the oldest lack that property too and derive
+//! theta from `retained / ndv`, which is exact for sketches in exact mode and
+//! within rounding otherwise. [`RawThetaSketch::decode`] reads all three.
+//! Theta union is then: take the smaller theta, keep every hash below it,
+//! and if more than `k` survive, cut back to the `k` smallest and set theta
+//! to the first hash dropped. The result is written back as a compact image
+//! (`puffin_stats::encode_compact_theta`), and a legacy body carried forward
+//! unchanged is rewritten as one too, so every sidecar this module writes
+//! holds only compact images.
 //!
 //! ## Failure policy
 //!
@@ -47,9 +50,9 @@ use iceberg::table::Table as IcebergTable;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, TableIdent};
 use sqe_catalog::puffin_stats::{
-    ndv_blobs_from_metadata, puffin_stats_enabled, read_ndv_blobs, sketches_to_blobs,
-    write_puffin_sidecar_from_blobs, ColumnSketches, NdvBlob, ThetaSketch, PROP_CARRIED_FROM,
-    PROP_NDV_UPPER_BOUND, PROP_THETA,
+    decode_compact_theta, encode_compact_theta, looks_like_compact_theta, ndv_blobs_from_metadata,
+    puffin_stats_enabled, read_ndv_blobs, sketches_to_blobs, write_puffin_sidecar_from_blobs,
+    ColumnSketches, NdvBlob, ThetaSketch, PROP_CARRIED_FROM, PROP_NDV_UPPER_BOUND, PROP_THETA,
 };
 use sqe_metrics::MetricsRegistry;
 use tracing::{debug, info, warn};
@@ -62,7 +65,7 @@ use crate::commit::commit_with_retry;
 pub const NOMINAL_ENTRIES: usize = 4096;
 
 /// Theta of a sketch in exact mode (Java-compatible signed maximum).
-pub const MAX_THETA: u64 = i64::MAX as u64;
+pub use sqe_catalog::puffin_stats::MAX_THETA;
 
 /// Metric label value for `sqe_puffin_sidecar_total{op}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,12 +120,24 @@ impl RawThetaSketch {
         Self::new(sketch.theta64(), sketch.iter().map(|e| e.hash()).collect())
     }
 
-    /// Decode a blob body written by `serialise_theta_body`.
+    /// Decode a blob body: a compact image, or a legacy body of raw hashes
+    /// (see the module docs).
     ///
-    /// Returns `None` when the body is not a whole number of 64-bit hashes,
-    /// or when it is empty while `ndv > 0` (a metadata-only blob whose body
-    /// was never available: nothing to union with).
+    /// Returns `None` when a compact image does not parse (another seed, or
+    /// corrupt), when a legacy body is not a whole number of 64-bit hashes,
+    /// or when the body is empty while `ndv > 0` (a metadata-only blob whose
+    /// body was never available: nothing to union with).
     pub fn decode(blob: &NdvBlob) -> Option<Self> {
+        if is_compact_body(blob) {
+            let (theta, hashes) = decode_compact_theta(&blob.body)?;
+            return Some(Self::new(theta, hashes));
+        }
+        Self::decode_legacy(blob)
+    }
+
+    /// Decode the legacy layout: retained hashes little-endian, theta from
+    /// the `sqe.theta` property or derived from `ndv`.
+    fn decode_legacy(blob: &NdvBlob) -> Option<Self> {
         if !blob.body.len().is_multiple_of(8) {
             return None;
         }
@@ -182,26 +197,42 @@ impl RawThetaSketch {
         self.hashes.len()
     }
 
-    /// Serialise in the `serialise_theta_body` layout.
+    /// Serialise as a compact theta image, the layout of
+    /// `serialise_theta_body`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.hashes.len() * 8);
-        for h in &self.hashes {
-            out.extend_from_slice(&h.to_le_bytes());
-        }
-        out
+        encode_compact_theta(self.theta, &self.hashes)
     }
 
-    /// Package as a writable blob, recording theta for the next decode.
+    /// Package as a writable blob. The compact image carries theta.
     pub fn into_blob(self, field_id: i32, name: &str) -> NdvBlob {
-        let mut properties = HashMap::new();
-        properties.insert(PROP_THETA.to_string(), self.theta.to_string());
         NdvBlob {
             field_id,
             name: name.to_string(),
             ndv: self.estimate(),
             body: self.encode(),
-            properties,
+            properties: HashMap::new(),
         }
+    }
+}
+
+/// Whether a blob body is a compact image rather than legacy raw hashes.
+/// A `sqe.theta` property marks a legacy body; without it the preamble
+/// decides. An image that looks compact but does not parse is still treated
+/// as compact, so it decodes to `None` rather than to garbage hashes.
+fn is_compact_body(blob: &NdvBlob) -> bool {
+    !blob.properties.contains_key(PROP_THETA) && looks_like_compact_theta(&blob.body)
+}
+
+/// Rewrite a legacy body as a compact image in place, keeping `ndv` and
+/// every other property. Compact, metadata-only and undecodable bodies are
+/// left as they are.
+fn upgrade_legacy_body(blob: &mut NdvBlob) {
+    if is_compact_body(blob) || (blob.body.is_empty() && blob.ndv > 0) {
+        return;
+    }
+    if let Some(raw) = RawThetaSketch::decode_legacy(blob) {
+        blob.body = raw.encode();
+        blob.properties.remove(PROP_THETA);
     }
 }
 
@@ -249,6 +280,7 @@ pub fn merge_blobs(
                 .iter()
                 .cloned()
                 .map(|mut b| {
+                    upgrade_legacy_body(&mut b);
                     mark_carried(&mut b, prev.snapshot_id, upper_bound);
                     b
                 })
@@ -287,6 +319,7 @@ pub fn merge_blobs(
             for old in &prev.blobs {
                 let Some((new_blob, new_raw)) = fresh_by_field.remove(&old.field_id) else {
                     let mut carried = old.clone();
+                    upgrade_legacy_body(&mut carried);
                     mark_carried(&mut carried, prev.snapshot_id, false);
                     out.push(carried);
                     continue;
@@ -506,6 +539,33 @@ mod tests {
         NdvBlob::from_sketch(field_id, name, &s, ndv)
     }
 
+    /// A blob as the writer laid it out before the compact image: retained
+    /// hashes little-endian in iteration order, theta in `sqe.theta`
+    /// (dropped for the oldest sidecars when `with_theta` is false).
+    fn legacy_blob_of(
+        field_id: i32,
+        name: &str,
+        range: std::ops::Range<u64>,
+        with_theta: bool,
+    ) -> NdvBlob {
+        let s = sketch_of(range);
+        let mut body = Vec::with_capacity(s.num_retained() * 8);
+        for e in s.iter() {
+            body.extend_from_slice(&e.hash().to_le_bytes());
+        }
+        let mut properties = HashMap::new();
+        if with_theta {
+            properties.insert(PROP_THETA.to_string(), s.theta64().to_string());
+        }
+        NdvBlob {
+            field_id,
+            name: name.to_string(),
+            body,
+            ndv: s.estimate().round() as u64,
+            properties,
+        }
+    }
+
     fn within(actual: u64, expected: u64, pct: f64) -> bool {
         let tol = expected as f64 * pct;
         (actual as f64 - expected as f64).abs() <= tol
@@ -548,13 +608,15 @@ mod tests {
     }
 
     #[test]
-    fn blob_round_trip_is_lossless_with_theta_property() {
+    fn blob_round_trip_is_lossless() {
         let live = sketch_of(0..200_000);
         let raw = RawThetaSketch::from_sketch(&live);
         let blob = raw.clone().into_blob(7, "x");
+        assert!(!blob.properties.contains_key(PROP_THETA));
         assert_eq!(
-            blob.properties.get(PROP_THETA),
-            Some(&raw.theta().to_string())
+            blob.body,
+            live.compact(true).serialize(),
+            "a union result is written exactly as the library writes it"
         );
         let decoded = RawThetaSketch::decode(&blob).expect("decodes");
         assert_eq!(decoded, raw);
@@ -564,17 +626,23 @@ mod tests {
     }
 
     #[test]
-    fn decode_without_theta_property_derives_it_from_ndv() {
+    fn legacy_body_with_theta_property_decodes_exactly() {
+        let live = sketch_of(0..200_000);
+        let legacy = legacy_blob_of(1, "a", 0..200_000, true);
+        let d = RawThetaSketch::decode(&legacy).expect("decodes");
+        assert_eq!(d, RawThetaSketch::from_sketch(&live));
+    }
+
+    #[test]
+    fn legacy_decode_without_theta_property_derives_it_from_ndv() {
         // Exact mode: retained == ndv -> MAX_THETA.
-        let mut exact = blob_of(1, "a", 0..100);
-        exact.properties.remove(PROP_THETA);
+        let exact = legacy_blob_of(1, "a", 0..100, false);
         let d = RawThetaSketch::decode(&exact).expect("decodes");
         assert_eq!(d.theta(), MAX_THETA);
         assert_eq!(d.estimate(), 100);
 
         // Estimation mode: theta recovered from retained / ndv.
-        let mut est = blob_of(2, "b", 0..300_000);
-        est.properties.remove(PROP_THETA);
+        let est = legacy_blob_of(2, "b", 0..300_000, false);
         let d = RawThetaSketch::decode(&est).expect("decodes");
         assert!(d.theta() < MAX_THETA);
         assert!(
@@ -587,11 +655,18 @@ mod tests {
 
     #[test]
     fn decode_rejects_undecodable_bodies() {
-        let mut odd = blob_of(1, "a", 0..10);
+        let mut odd = legacy_blob_of(1, "a", 0..10, true);
         odd.body.push(0xff);
         assert!(
             RawThetaSketch::decode(&odd).is_none(),
-            "not a multiple of 8"
+            "legacy body not a multiple of 8"
+        );
+
+        let mut cut = blob_of(1, "a", 0..10);
+        cut.body.truncate(24);
+        assert!(
+            RawThetaSketch::decode(&cut).is_none(),
+            "a truncated compact image is not read as raw hashes"
         );
 
         let metadata_only = NdvBlob {
@@ -618,15 +693,40 @@ mod tests {
     fn new_normalises_hashes_against_theta() {
         let raw = RawThetaSketch::new(100, vec![300, 5, 5, 99, 100, 1]);
         assert_eq!(raw.num_retained(), 3);
-        assert_eq!(raw.encode().len(), 24);
-        let decoded: Vec<u64> = raw
-            .encode()
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        assert_eq!(decoded, vec![1, 5, 99]);
+        // Estimation mode: three preamble longs, then the hashes.
+        assert_eq!(raw.encode().len(), (3 + 3) * 8);
+        let (theta, hashes) = decode_compact_theta(&raw.encode()).expect("compact image");
+        assert_eq!((theta, hashes), (100, vec![1, 5, 99]));
+    }
+
+    #[test]
+    fn legacy_previous_body_unions_with_a_compact_new_sketch() {
+        for with_theta in [true, false] {
+            let prev = previous(3, vec![legacy_blob_of(1, "a", 0..1000, with_theta)]);
+            let new = column(1, "a", 500..1500);
+            let out = merge_blobs(CarryOp::Insert, Some(&prev), Some(&new));
+            assert_eq!(out[0].ndv, 1500, "with_theta={with_theta}");
+            assert!(!out[0].properties.contains_key(PROP_NDV_UPPER_BOUND));
+            assert!(!out[0].properties.contains_key(PROP_THETA));
+            assert!(looks_like_compact_theta(&out[0].body));
+        }
+    }
+
+    #[test]
+    fn carried_legacy_bodies_are_rewritten_as_compact_images() {
+        let legacy = legacy_blob_of(1, "a", 0..200_000, true);
+        let expected = sketch_of(0..200_000).compact(true).serialize();
+        for op in [CarryOp::Rewrite, CarryOp::RowDelta] {
+            let prev = previous(4, vec![legacy.clone()]);
+            let out = merge_blobs(op, Some(&prev), None);
+            assert_eq!(out[0].body, expected, "{op:?}");
+            assert_eq!(out[0].ndv, legacy.ndv, "{op:?} keeps the stored ndv");
+            assert!(!out[0].properties.contains_key(PROP_THETA), "{op:?}");
+        }
+        // A previous-only column on INSERT is upgraded the same way.
+        let prev = previous(4, vec![legacy.clone()]);
+        let out = merge_blobs(CarryOp::Insert, Some(&prev), Some(&column(2, "b", 0..10)));
+        assert_eq!(out[0].body, expected);
     }
 
     // -- merge_blobs decision matrix ----------------------------------------
@@ -696,7 +796,7 @@ mod tests {
             out[0].properties.get(PROP_CARRIED_FROM),
             Some(&"3".to_string())
         );
-        assert!(out[0].properties.contains_key(PROP_THETA));
+        assert!(!out[0].properties.contains_key(PROP_THETA));
         // The merged body decodes again, so the next INSERT can union too.
         let again = RawThetaSketch::decode(&out[0]).expect("merged body decodes");
         assert_eq!(again.estimate(), 1500);

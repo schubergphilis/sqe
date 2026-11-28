@@ -16,15 +16,24 @@
 //!
 //! ## Sketch format
 //!
-//! The Puffin spec expects a serialised theta sketch body matching the Apache
-//! DataSketches "compact" wire format. The pure-Rust `datasketches` crate
-//! does not yet export that exact byte layout, so the blob body stores the
-//! sketch's retained 64-bit hashes in little-endian order. A future reader
-//! can still estimate NDV from the `ndv` blob property, which mirrors the
-//! `ThetaSketch::estimate()` value at emit time. Once upstream
-//! `datasketches` adds Java-compatible serialisation (tracked upstream at
-//! apache/datasketches-rust#5), we replace `serialise_theta_body` with that
-//! call and the blob becomes bit-compatible with Trino and Spark.
+//! The blob body is the Apache DataSketches compact theta image (serial
+//! version 3, uncompressed, ordered), the layout the Puffin spec names for
+//! `apache-datasketches-theta-v1`. `datasketches` 0.7 writes it
+//! (`CompactThetaSketch::serialize`), so any DataSketches implementation can
+//! parse the body and read its estimate. The `ndv` blob property still
+//! mirrors the estimate at emit time, and the planner reads only that.
+//!
+//! Values are hashed the way `ThetaSketch::update` hashes Rust values, not
+//! from Iceberg's single-value serialisation, so a sketch written here is
+//! not yet unionable with one written by another engine. Changing the value
+//! encoding would make every existing body non-unionable with new ones, so
+//! it is a separate change.
+//!
+//! Sidecars written before the compact image carry the retained 64-bit
+//! hashes little-endian, with theta in the `sqe.theta` property (or derived
+//! from `ndv` on the oldest ones). [`looks_like_compact_theta`] tells the two
+//! apart; the carry-forward code in `sqe-write` decodes both and writes only
+//! the compact image.
 //!
 //! ## Opt-in
 //!
@@ -51,7 +60,7 @@ use arrow_schema::{DataType, TimeUnit};
 /// Re-exported so downstream crates (the coordinator's carry-forward helper)
 /// can name the sketch type inside [`ColumnSketches`] without depending on
 /// `datasketches` directly.
-pub use datasketches::theta::{ThetaSketch, ThetaSketchBuilder};
+pub use datasketches::theta::{CompactThetaSketch, ThetaSketch, ThetaSketchBuilder};
 
 use iceberg::io::FileIO;
 use iceberg::puffin::{
@@ -94,11 +103,25 @@ pub const PROP_NDV: &str = "ndv";
 /// `fields`).
 pub const PROP_FIELD_ID: &str = "field_id";
 
-/// Blob property key for the sketch's `theta64` at emit time. The body
-/// stores only the retained hashes (see the module docs), so without this
-/// value a later reader can only derive theta from `ndv`; with it the body
-/// decodes back into an exact sketch that unions losslessly (finding 512).
+/// Blob property key for the sketch's `theta64`, written only by the legacy
+/// body layout (retained hashes without a preamble, see the module docs).
+/// Compact images carry theta themselves, so new blobs omit it; readers
+/// still use it to decode legacy bodies, and its presence marks a body as
+/// legacy.
 pub const PROP_THETA: &str = "sqe.theta";
+
+/// Largest theta (`i64::MAX`): every hash is retained, the sketch is exact.
+pub const MAX_THETA: u64 = i64::MAX as u64;
+
+/// Serial version of the uncompressed compact theta image.
+const COMPACT_SERIAL_VERSION: u8 = 3;
+/// DataSketches family id of a compact theta sketch.
+const THETA_FAMILY_ID: u8 = 3;
+/// Read-only, compact and ordered flag bits of the image's flags byte.
+const COMPACT_ORDERED_FLAGS: u8 = (1 << 1) | (1 << 3) | (1 << 4);
+/// The canonical image of an empty sketch (flags add the empty bit; the
+/// seed hash is zero).
+const EMPTY_COMPACT_IMAGE: [u8; 8] = [1, COMPACT_SERIAL_VERSION, THETA_FAMILY_ID, 0, 0, 0x1e, 0, 0];
 
 /// Blob property flag (`"true"`): the `ndv` value is an upper bound carried
 /// from an earlier snapshot, not a fresh estimate over this snapshot's rows.
@@ -563,21 +586,81 @@ where
     }
 }
 
-/// Serialise a theta sketch body into bytes suitable for a Puffin blob.
-///
-/// The format is intentionally minimal: 8 bytes per retained 64-bit hash,
-/// little-endian, in iteration order. A reader can recover the NDV estimate
-/// from the `ndv` property (or recompute it from retained counts plus
-/// theta), without needing to parse the raw hashes. See the module docs for
-/// the upgrade path to Java-compatible encoding.
+/// Serialise a theta sketch into a Puffin blob body: the DataSketches
+/// compact image, ordered and uncompressed (see the module docs).
 pub fn serialise_theta_body(sketch: &ThetaSketch) -> Vec<u8> {
-    let mut out = Vec::with_capacity(sketch.num_retained() * 8);
-    // datasketches 0.5 iterates `ThetaEntry` values instead of raw u64s; the
-    // wire format stays the retained 64-bit hash.
-    for entry in sketch.iter() {
-        out.extend_from_slice(&entry.hash().to_le_bytes());
+    sketch.compact(true).serialize()
+}
+
+/// Seed hash of the default update seed, which every sketch here uses.
+fn default_seed_hash() -> u16 {
+    static SEED_HASH: std::sync::LazyLock<u16> = std::sync::LazyLock::new(|| {
+        ThetaSketchBuilder::default()
+            .build()
+            .map(|s| s.seed_hash())
+            .unwrap_or_default()
+    });
+    *SEED_HASH
+}
+
+/// Write the compact image of a sketch held as `theta` plus its retained
+/// hashes, for sketches built outside `datasketches` (a carry-forward
+/// union): the crate has no public constructor from those parts.
+///
+/// `hashes` must be ascending, distinct and each in `1..theta`. The bytes
+/// equal `CompactThetaSketch::serialize` of the same sketch (pinned by
+/// tests). With no hashes and `theta == MAX_THETA` the sketch is empty;
+/// with no hashes and a lower theta it is a non-empty sketch in estimation
+/// mode that retained nothing.
+pub fn encode_compact_theta(theta: u64, hashes: &[u64]) -> Vec<u8> {
+    debug_assert!(hashes.windows(2).all(|w| w[0] < w[1]));
+    debug_assert!(hashes.iter().all(|h| *h > 0 && *h < theta));
+    let estimation = theta < MAX_THETA;
+    if hashes.is_empty() && !estimation {
+        return EMPTY_COMPACT_IMAGE.to_vec();
+    }
+    let pre_longs: u8 = if estimation {
+        3
+    } else if hashes.len() == 1 {
+        1
+    } else {
+        2
+    };
+    let mut out = Vec::with_capacity((usize::from(pre_longs) + hashes.len()) * 8);
+    out.extend_from_slice(&[pre_longs, COMPACT_SERIAL_VERSION, THETA_FAMILY_ID, 0, 0]);
+    out.push(COMPACT_ORDERED_FLAGS);
+    out.extend_from_slice(&default_seed_hash().to_le_bytes());
+    if pre_longs > 1 {
+        let count = u32::try_from(hashes.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+    }
+    if estimation {
+        out.extend_from_slice(&theta.to_le_bytes());
+    }
+    for h in hashes {
+        out.extend_from_slice(&h.to_le_bytes());
     }
     out
+}
+
+/// Whether `body` starts with a DataSketches theta preamble: preamble longs
+/// 1-3, serial version 1-4, family id 3. A legacy body (raw hashes) can
+/// match only by chance, so callers check [`PROP_THETA`] first, which every
+/// legacy body written since that property existed carries.
+pub fn looks_like_compact_theta(body: &[u8]) -> bool {
+    body.len() >= 8
+        && (1..=3).contains(&body[0])
+        && (1..=4).contains(&body[1])
+        && body[2] == THETA_FAMILY_ID
+}
+
+/// Decode a compact theta image (any serial version `datasketches` reads,
+/// including other implementations' images) into theta and its retained
+/// hashes. `None` when the image is malformed or uses another seed.
+pub fn decode_compact_theta(body: &[u8]) -> Option<(u64, Vec<u64>)> {
+    let sketch = CompactThetaSketch::deserialize(body).ok()?;
+    Some((sketch.theta64(), sketch.iter().map(|e| e.hash()).collect()))
 }
 
 /// Write a Puffin sidecar containing one theta blob per column of the
@@ -622,24 +705,23 @@ pub async fn write_puffin_sidecar_from_sketches(
 pub struct NdvBlob {
     pub field_id: i32,
     pub name: String,
-    /// Serialised body in the layout of [`serialise_theta_body`].
+    /// Serialised body: the compact image of [`serialise_theta_body`], or a
+    /// legacy body read back from an older sidecar (see the module docs).
     pub body: Vec<u8>,
     pub ndv: u64,
     pub properties: HashMap<String, String>,
 }
 
 impl NdvBlob {
-    /// Build a blob from a live sketch, recording `theta64` so the body can
-    /// be decoded exactly later.
+    /// Build a blob from a live sketch. The compact image carries theta, so
+    /// no extra property is needed to decode it later.
     pub fn from_sketch(field_id: i32, name: &str, sketch: &ThetaSketch, ndv: u64) -> Self {
-        let mut properties = HashMap::new();
-        properties.insert(PROP_THETA.to_string(), sketch.theta64().to_string());
         Self {
             field_id,
             name: name.to_string(),
             body: serialise_theta_body(sketch),
             ndv,
-            properties,
+            properties: HashMap::new(),
         }
     }
 
@@ -1023,15 +1105,67 @@ mod tests {
         assert_eq!(sketches[1].3, 3);
     }
 
+    fn sketch_of(range: std::ops::Range<u64>) -> ThetaSketch {
+        let mut s = ThetaSketchBuilder::default()
+            .build()
+            .expect("default theta sketch parameters are valid");
+        for v in range {
+            s.update(v);
+        }
+        s
+    }
+
     #[test]
-    fn serialise_theta_body_len_matches_retained() {
+    fn serialise_theta_body_is_the_compact_image() {
         let schema = schema_id_name();
         let batch = sample_batch(vec![1, 2, 3], vec!["a", "b", "c"]);
         let sketches = build_theta_sketches(&schema, &[batch]);
         let (_, _, sk, _) = &sketches[0];
         let body = serialise_theta_body(sk);
-        // Every retained hash is 8 bytes.
-        assert_eq!(body.len(), sk.num_retained() * 8);
+        // Exact mode, three entries: two preamble longs plus one per hash.
+        assert_eq!(body.len(), (2 + sk.num_retained()) * 8);
+        assert!(looks_like_compact_theta(&body));
+        let parsed = CompactThetaSketch::deserialize(&body).expect("parses as compact");
+        assert_eq!(parsed.num_retained(), 3);
+        assert_eq!(parsed.estimate(), sk.estimate());
+    }
+
+    #[test]
+    fn empty_sketch_body_is_the_canonical_empty_image() {
+        let body = serialise_theta_body(&sketch_of(0..0));
+        assert_eq!(body, vec![1, 3, 3, 0, 0, 0x1e, 0, 0]);
+        assert_eq!(encode_compact_theta(MAX_THETA, &[]), body);
+    }
+
+    #[test]
+    fn encode_compact_theta_matches_the_library_in_every_shape() {
+        // Empty, single exact entry, exact, estimation mode.
+        for range in [0..0, 0..1, 0..100, 0..100_000] {
+            let live = sketch_of(range.clone());
+            let compact = live.compact(true);
+            let hashes: Vec<u64> = compact.iter().map(|e| e.hash()).collect();
+            let ours = encode_compact_theta(compact.theta64(), &hashes);
+            assert_eq!(ours, compact.serialize(), "range {range:?}");
+            let back = CompactThetaSketch::deserialize(&ours).expect("parses");
+            assert_eq!(back.estimate(), live.estimate(), "range {range:?}");
+        }
+    }
+
+    #[test]
+    fn estimation_mode_with_no_retained_hashes_is_not_the_empty_image() {
+        let body = encode_compact_theta(MAX_THETA / 2, &[]);
+        assert_ne!(body, EMPTY_COMPACT_IMAGE.to_vec());
+        let (theta, hashes) = decode_compact_theta(&body).expect("parses");
+        assert_eq!((theta, hashes.len()), (MAX_THETA / 2, 0));
+    }
+
+    #[test]
+    fn decode_compact_theta_rejects_malformed_images() {
+        let mut body = serialise_theta_body(&sketch_of(0..10));
+        body.truncate(20);
+        assert!(looks_like_compact_theta(&body));
+        assert!(decode_compact_theta(&body).is_none());
+        assert!(!looks_like_compact_theta(&[0u8; 8]));
     }
 
     #[tokio::test]
@@ -1085,10 +1219,9 @@ mod tests {
             assert_eq!(w.name, r.name);
             assert_eq!(w.ndv, r.ndv);
             assert_eq!(w.body, r.body, "body bytes survive the round trip");
-            assert_eq!(
-                w.properties.get(PROP_THETA),
-                r.properties.get(PROP_THETA),
-                "theta property survives the round trip"
+            assert!(
+                !r.properties.contains_key(PROP_THETA),
+                "compact bodies carry theta themselves"
             );
             assert!(
                 !r.properties.contains_key(PROP_NDV) && !r.properties.contains_key(PROP_COLUMN),
