@@ -1527,7 +1527,7 @@ fn avro_convert_test_decimal_ser() {
         precision: 9,
         scale: 8,
     });
-    let expect_value = Value::Decimal(apache_avro::Decimal::from(12345_i128.to_be_bytes()));
+    let expect_value = Value::Decimal(apache_avro::Decimal::new(12345_i128.to_be_bytes()).unwrap());
     check_serialize_avro(literal, &ty, expect_value);
 }
 

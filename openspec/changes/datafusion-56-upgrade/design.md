@@ -177,7 +177,10 @@ log line that it is ignored.
 - Does any crate besides DataFusion and arrow still pin zstd 0.13
   (apache-avro 0.21 through iceberg)? Answered by the first task.
   Yes: with Arrow 60 in, `cargo tree -i zstd@0.13.4` still lists
-  apache-avro 0.22 and the vendored iceberg crate, so `vendor/zstd` stays.
+  apache-avro 0.22 and the vendored iceberg crate. apache-avro 0.23.0
+  (2026-11-17) moved to zstd 0.14, so the vendored iceberg-rust takes avro
+  0.23 and zstd 0.14 as an SQE patch (`avro-0.23`), and `vendor/zstd`, its
+  patch entry and its advisory ignores are removed.
 - Has upstream datafusion-iceberg moved to DataFusion 56, or do we bump it in
   place? Bumped in place; the only source change is the `scan` projection
   type. The vendored iceberg-rust takes apache `6c9739191` (Bump to Arrow 60)

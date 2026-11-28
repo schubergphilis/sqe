@@ -757,7 +757,7 @@ mod tests {
         let reader = apache_avro::Reader::new(bytes).unwrap();
         let mut schema = serde_json::to_value(reader.writer_schema()).unwrap();
         edit_schema(&mut schema);
-        let schema = apache_avro::Schema::parse(&schema).unwrap();
+        let schema = apache_avro::Schema::parse(schema).unwrap();
         let metadata = reader.user_metadata().clone();
         let mut writer = apache_avro::Writer::with_codec(&schema, Vec::new(), codec).unwrap();
         for (key, value) in metadata {

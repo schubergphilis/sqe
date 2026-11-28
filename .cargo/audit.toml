@@ -8,11 +8,8 @@
 # Removed on 2026-10-08: RUSTSEC-2026-0194/0195 (quick-xml 0.39.4 is absent
 # from Cargo.lock; object_store 0.14 takes quick-xml ^0.41 as published).
 #
-# RUSTSEC-2026-0391 (zstd < 0.14.3): cargo-audit matches the lockfile label
-# zstd 0.13.4, but vendor/zstd ([patch.crates-io]) is the 0.14.3 code that
-# fixes it, on zstd-safe 8.2.0. The vendored iceberg-rust and apache-avro
-# still require zstd ^0.13. Drop the ignore with the patch when they move.
-# cargo-deny does not match path crates, so deny.toml has no entry.
+# Removed on 2026-11-27: RUSTSEC-2026-0391 (zstd 0.13 is absent from
+# Cargo.lock; the vendored iceberg-rust and apache-avro 0.23 take zstd 0.14).
 #
 # RUSTSEC-2026-0459 (libsqlite3-sys < 0.39, bundled C SQLite CVE-2026-119375):
 # only reachable through sqlx-sqlite 0.9.0, which caps libsqlite3-sys at
@@ -33,7 +30,6 @@
 [advisories]
 ignore = [
     "RUSTSEC-2024-0436",  # review-by 2026-12-25 owner=sqe-maintainers
-    "RUSTSEC-2026-0391",  # review-by 2027-01-26 owner=sqe-maintainers
     "RUSTSEC-2026-0459",  # review-by 2027-01-09 owner=sqe-maintainers
     "RUSTSEC-2026-0542",  # review-by 2027-01-17 owner=sqe-maintainers
     "RUSTSEC-2026-0543",  # review-by 2027-01-17 owner=sqe-maintainers
