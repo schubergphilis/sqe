@@ -13,7 +13,6 @@
 //!
 //! - lines per source file under `crates/*/src` (a default ceiling, plus one
 //!   recorded ceiling per file that is already over it);
-//! - lines per crate (`src/` only);
 //! - the first-party dependencies of every crate. An edit to a crate rebuilds
 //!   every crate that reaches it, so each new edge lengthens somebody's
 //!   rebuild; the edges are an exact list;
@@ -26,6 +25,11 @@
 //! A line budget with too much slack fails the check as well, so a file that
 //! shrinks cannot quietly grow back to its old size. The `Cargo.lock` budgets
 //! are upper bounds only.
+//!
+//! Crate line counts are reported but not capped: a crate total grows with
+//! every feature and its tests, so a per-crate ceiling turned each feature
+//! into a hand edit of the same line without bounding anything the file
+//! ceilings and the edge list do not already bound.
 //!
 //! These budgets bound size and coupling. They do not measure compile time:
 //! that is dominated by trait-solving cost, which `scripts/compile-profile.sh`
@@ -52,7 +56,6 @@ const BUDGET_FILE: &str = ".config/budgets.json";
 /// Ceilings are recorded on these steps: the next boundary above the actual
 /// value plus one step of room. See [`ceiling`] and [`has_slack`].
 const FILE_STEP: usize = 250;
-const CRATE_STEP: usize = 1000;
 const LOCK_STEP: usize = 25;
 const DUPLICATE_STEP: usize = 5;
 
@@ -86,8 +89,6 @@ pub struct Budgets {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CrateBudget {
-    /// Ceiling for the lines under the crate's `src/`.
-    pub lines: usize,
     /// The crate's first-party dependencies (normal and build), exactly.
     pub deps: BTreeSet<String>,
 }
@@ -243,21 +244,10 @@ pub fn evaluate(b: &Budgets, a: &Actual) -> Vec<String> {
     for (name, c) in &a.crates {
         let Some(cb) = b.crates.get(name) else {
             out.push(format!(
-                "{name}: crate has no budget; add it with a line ceiling and its first-party deps"
+                "{name}: crate has no budget; add it with its first-party deps"
             ));
             continue;
         };
-        if c.lines > cb.lines {
-            out.push(format!(
-                "{name}: {} lines, over its ceiling of {}",
-                c.lines, cb.lines
-            ));
-        } else if has_slack(c.lines, cb.lines, CRATE_STEP) {
-            out.push(format!(
-                "{name}: {} lines against a ceiling of {}; --update locks in the reduction",
-                c.lines, cb.lines
-            ));
-        }
         for dep in c.deps.difference(&cb.deps) {
             out.push(format!(
                 "{name} -> {dep}: new first-party dependency; an edit to {dep} now rebuilds {name} \
@@ -306,7 +296,6 @@ pub fn tighten(b: &mut Budgets, a: &Actual) {
     });
     b.crates.retain(|name, cb| match a.crates.get(name) {
         Some(c) => {
-            cb.lines = cb.lines.min(ceiling(c.lines, CRATE_STEP));
             cb.deps.retain(|d| c.deps.contains(d));
             true
         }
@@ -352,21 +341,16 @@ pub fn rebuild_fan_out(a: &Actual) -> BTreeMap<String, usize> {
 fn print_report(b: &Budgets, a: &Actual) {
     let fan_out = rebuild_fan_out(a);
     println!(
-        "{:<22} {:>7} {:>8} {:>5}  rebuilds on edit",
-        "crate", "lines", "ceiling", "deps"
+        "{:<22} {:>7} {:>5}  rebuilds on edit",
+        "crate", "lines", "deps"
     );
     let mut crates: Vec<_> = a.crates.iter().collect();
     crates.sort_by_key(|x| std::cmp::Reverse(x.1.lines));
     for (name, c) in crates {
-        let limit = b
-            .crates
-            .get(name)
-            .map_or("-".to_string(), |cb| cb.lines.to_string());
         println!(
-            "{:<22} {:>7} {:>8} {:>5}  {}",
+            "{:<22} {:>7} {:>5}  {}",
             name,
             c.lines,
-            limit,
             c.deps.len(),
             fan_out.get(name).copied().unwrap_or(0)
         );
@@ -557,7 +541,6 @@ mod tests {
                     (
                         n.clone(),
                         CrateBudget {
-                            lines: ceiling(c.lines, CRATE_STEP),
                             deps: c.deps.clone(),
                         },
                     )
@@ -582,16 +565,26 @@ mod tests {
         let (b, mut a) = tree();
         a.files.insert("crates/top/src/big.rs".into(), 4501);
         a.files.insert("crates/top/src/lib.rs".into(), 3001);
-        a.crates.get_mut("sql").unwrap().lines = 3001;
         a.lock_packages = 101;
         a.lock_duplicate_names = 6;
         let problems = evaluate(&b, &a);
-        assert_eq!(problems.len(), 5, "{problems:#?}");
+        assert_eq!(problems.len(), 4, "{problems:#?}");
         assert!(problems[0].contains("big.rs: 4501 lines, over its ceiling of 4500"));
         assert!(problems[1].contains("lib.rs: 3001 lines, over the 3000 default"));
-        assert!(problems[2].contains("sql: 3001 lines, over its ceiling of 3000"));
-        assert!(problems[3].contains("101 packages in Cargo.lock"));
-        assert!(problems[4].contains("6 crate names locked at more than one version"));
+        assert!(problems[2].contains("101 packages in Cargo.lock"));
+        assert!(problems[3].contains("6 crate names locked at more than one version"));
+    }
+
+    #[test]
+    fn crate_line_counts_are_not_capped() {
+        let (mut b, mut a) = tree();
+        a.crates.get_mut("sql").unwrap().lines = 1_000_000;
+        assert_eq!(evaluate(&b, &a), Vec::<String>::new());
+        a.crates.get_mut("sql").unwrap().lines = 1;
+        assert_eq!(evaluate(&b, &a), Vec::<String>::new());
+        let before = b.clone();
+        tighten(&mut b, &a);
+        assert_eq!(b, before);
     }
 
     #[test]
@@ -621,12 +614,11 @@ mod tests {
     fn a_reduction_must_be_locked_in_and_update_does_it() {
         let (mut b, mut a) = tree();
         a.files.insert("crates/top/src/big.rs".into(), 3600); // ceiling 4500
-        a.crates.get_mut("top").unwrap().lines = 2900; // ceiling 6000
         a.crates.get_mut("top").unwrap().deps.remove("sql");
         a.lock_packages = 40; // ceiling 100
         let problems = evaluate(&b, &a);
-        // The file, the crate and the edge. A smaller Cargo.lock is not a failure.
-        assert_eq!(problems.len(), 3, "{problems:#?}");
+        // The file and the edge. A smaller Cargo.lock is not a failure.
+        assert_eq!(problems.len(), 2, "{problems:#?}");
         assert!(
             problems.iter().all(|p| p.contains("--update")),
             "{problems:#?}"
@@ -634,7 +626,6 @@ mod tests {
 
         tighten(&mut b, &a);
         assert_eq!(b.files["crates/top/src/big.rs"], 4000);
-        assert_eq!(b.crates["top"].lines, 4000);
         assert_eq!(b.crates["top"].deps, set(&["core"]));
         assert_eq!(b.lock.packages, 75);
         assert_eq!(evaluate(&b, &a), Vec::<String>::new());
