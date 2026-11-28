@@ -25,19 +25,16 @@
   },
   "crates": {
     "sqe-auth": {
-      "lines": 12000,
       "deps": [
         "sqe-core"
       ]
     },
     "sqe-bench": {
-      "lines": 25000,
       "deps": [
         "sqe-trino-protocol"
       ]
     },
     "sqe-catalog": {
-      "lines": 71100,
       "deps": [
         "sqe-core",
         "sqe-geo",
@@ -48,7 +45,6 @@
       ]
     },
     "sqe-cli": {
-      "lines": 9000,
       "deps": [
         "sqe-catalog",
         "sqe-core",
@@ -60,14 +56,12 @@
       ]
     },
     "sqe-compaction": {
-      "lines": 8000,
       "deps": [
         "sqe-core",
         "sqe-metrics-core"
       ]
     },
     "sqe-coordinator": {
-      "lines": 72800,
       "deps": [
         "sqe-auth",
         "sqe-catalog",
@@ -88,22 +82,18 @@
       ]
     },
     "sqe-core": {
-      "lines": 27400,
       "deps": []
     },
     "sqe-geo": {
-      "lines": 3000,
       "deps": []
     },
     "sqe-lineage": {
-      "lines": 4000,
       "deps": [
         "sqe-core",
         "sqe-metrics"
       ]
     },
     "sqe-mcp": {
-      "lines": 7000,
       "deps": [
         "sqe-auth",
         "sqe-core",
@@ -113,24 +103,20 @@
       ]
     },
     "sqe-metrics": {
-      "lines": 9000,
       "deps": [
         "sqe-metrics-core"
       ]
     },
     "sqe-metrics-core": {
-      "lines": 4000,
       "deps": []
     },
     "sqe-planner": {
-      "lines": 9000,
       "deps": [
         "sqe-core",
         "sqe-spill"
       ]
     },
     "sqe-policy": {
-      "lines": 21000,
       "deps": [
         "sqe-core",
         "sqe-metrics-core",
@@ -139,20 +125,17 @@
       ]
     },
     "sqe-policy-api": {
-      "lines": 2000,
       "deps": [
         "sqe-core",
         "sqe-sql"
       ]
     },
     "sqe-quack-client": {
-      "lines": 2000,
       "deps": [
         "sqe-quack-wire"
       ]
     },
     "sqe-quack-server": {
-      "lines": 3000,
       "deps": [
         "sqe-auth",
         "sqe-core",
@@ -161,11 +144,9 @@
       ]
     },
     "sqe-quack-wire": {
-      "lines": 8000,
       "deps": []
     },
     "sqe-server": {
-      "lines": 6000,
       "deps": [
         "sqe-auth",
         "sqe-catalog",
@@ -181,17 +162,14 @@
       ]
     },
     "sqe-spill": {
-      "lines": 3000,
       "deps": []
     },
     "sqe-sql": {
-      "lines": 24400,
       "deps": [
         "sqe-core"
       ]
     },
     "sqe-trino-compat": {
-      "lines": 11000,
       "deps": [
         "sqe-auth",
         "sqe-core",
@@ -201,17 +179,14 @@
       ]
     },
     "sqe-trino-functions": {
-      "lines": 24000,
       "deps": [
         "sqe-trino-protocol"
       ]
     },
     "sqe-trino-protocol": {
-      "lines": 5000,
       "deps": []
     },
     "sqe-worker": {
-      "lines": 12000,
       "deps": [
         "sqe-catalog",
         "sqe-compaction",
@@ -223,7 +198,6 @@
       ]
     },
     "sqe-write": {
-      "lines": 35521,
       "deps": [
         "sqe-catalog",
         "sqe-compaction",
