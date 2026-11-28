@@ -90,7 +90,11 @@ fn test_scale() -> f64 {
 /// Sum of `num_rows()` across every batch a full table scan produces.
 async fn count_table_rows(catalog: &dyn Catalog, table: &TableIdent) -> anyhow::Result<u64> {
     let t = catalog.load_table(table).await?;
-    let stream = t.scan().build()?.to_arrow().await?;
+    let stream = t
+        .scan()
+        .build()?
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
+        .await?;
     let rows = stream
         .try_fold(0u64, |acc, batch| async move {
             Ok(acc + batch.num_rows() as u64)
@@ -171,7 +175,7 @@ async fn assert_lineitem_partitioned_by_month(
             .scan()
             .with_filter(filter)
             .build()?
-            .to_arrow()
+            .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
             .await?
             .try_fold(0u64, |acc, b| async move { Ok(acc + b.num_rows() as u64) })
             .await?;

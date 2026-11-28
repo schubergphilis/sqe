@@ -105,7 +105,7 @@ async fn append_row_writes_and_is_readable_when_table_exists() {
         .scan()
         .build()
         .expect("build scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("scan to arrow")
         .try_collect()

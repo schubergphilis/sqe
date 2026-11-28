@@ -208,21 +208,21 @@ pub(crate) async fn current_manifests(table: &Table, branch: &str) -> Result<Vec
 /// describes the files it was written for, which do not change. Nor is the
 /// default partition spec: the files name their own spec, which stays valid.
 pub(crate) struct AddedManifests {
-    /// One per content type today. Several once added files are grouped by
-    /// partition spec (#3500) or rolled over at a target size (#3499).
+    /// One per partition spec of the added files; several per spec once
+    /// manifests roll over at a target size (#3499).
     pub manifests: Vec<ManifestFile>,
     pub format_version: FormatVersion,
 }
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
 /// which must belong to `partition_spec_id`, and returns its manifest-list entry.
-pub(crate) async fn write_added_manifest(
+pub(crate) async fn write_added_manifest<'a>(
     table: &Table,
     path: String,
     snapshot_id: i64,
     content: ManifestContentType,
     partition_spec_id: i32,
-    files: &[DataFile],
+    files: impl IntoIterator<Item = &'a DataFile>,
 ) -> Result<ManifestFile> {
     let metadata = table.metadata();
     let partition_spec = metadata
@@ -342,10 +342,15 @@ fn build_summary(
     );
 
     for data_file in added_files {
+        let partition_spec = metadata
+            .partition_spec_by_id(data_file.partition_spec_id)
+            .ok_or_else(|| {
+                invalid_data!("Unknown partition spec id {}", data_file.partition_spec_id)
+            })?;
         collector.add_file(
             data_file,
             metadata.current_schema().clone(),
-            metadata.default_partition_spec().clone(),
+            partition_spec.clone(),
         );
     }
 
@@ -1085,6 +1090,34 @@ pub(crate) mod tests {
             panic!("a tag is not a branch");
         };
         assert!(err.message().contains("tag"), "{err}");
+    }
+
+    /// Upstream test, adapted: SQE's `append_to` helper always resets `main`'s
+    /// retention, so the second commit goes through `append_on_branch`.
+    #[tokio::test]
+    async fn test_commit_keeps_main_branch_retention() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/1.parquet", 1)]).await;
+        let retention =
+            SnapshotRetention::branch(Some(9), Some(3_456_000_000), Some(2_592_000_000));
+        let main_id = table.metadata().current_snapshot_id().unwrap();
+        let table = with_ref(
+            &table,
+            MAIN_BRANCH,
+            SnapshotReference::new(main_id, retention.clone()),
+        );
+
+        let commit = append_on_branch(&table, MAIN_BRANCH, vec![data_file(
+            &table,
+            "test/2.parquet",
+            1,
+        )])
+        .await
+        .unwrap();
+        let table = apply_updates(&table, commit);
+
+        assert_eq!(table.metadata().refs[MAIN_BRANCH].retention, retention);
+        assert_ne!(table.metadata().refs[MAIN_BRANCH].snapshot_id, main_id);
     }
 
     #[tokio::test]

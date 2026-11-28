@@ -26,8 +26,8 @@ use crate::expr::visitors::strict_metrics_evaluator::StrictMetricsEvaluator;
 use crate::expr::{Bind, BoundPredicate, Predicate};
 use crate::io::object_cache::ObjectCache;
 use crate::scan::{
-    BoundPredicates, ExpressionEvaluatorCache, FileScanTask, ManifestEvaluatorCache,
-    PartitionFilterCache,
+    BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
+    FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
 };
 use crate::spec::{
     DataContentType, ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList,
@@ -85,6 +85,7 @@ pub(crate) struct ManifestFileContext {
     unified_partition_type: Option<Arc<StructType>>,
     sort_orders: Arc<HashMap<i64, SortOrderRef>>,
     entry_filter: ManifestEntryFilter,
+    column_stats_columns: Option<ColumnStatsColumns>,
 }
 
 /// Wraps a [`ManifestEntryRef`] alongside the objects that are needed
@@ -104,6 +105,7 @@ pub(crate) struct ManifestEntryContext {
     pub unified_partition_type: Option<Arc<StructType>>,
     pub sort_order_id: Option<i32>,
     pub sort_order: Option<SortOrderRef>,
+    pub column_stats_columns: Option<ColumnStatsColumns>,
 }
 
 /// Returns whether any `int` or `float` field of `written` is widened in `current`, to
@@ -146,6 +148,7 @@ impl ManifestFileContext {
             unified_partition_type,
             sort_orders,
             entry_filter,
+            column_stats_columns,
         } = self;
 
         let manifest = object_cache.get_manifest(&manifest_file).await?;
@@ -210,6 +213,7 @@ impl ManifestFileContext {
                 unified_partition_type: unified_partition_type.clone(),
                 sort_order_id,
                 sort_order,
+                column_stats_columns: column_stats_columns.clone(),
             };
 
             sender
@@ -275,6 +279,9 @@ impl ManifestEntryContext {
             .with_key_metadata(self.manifest_entry.data_file.key_metadata().map(Box::from))
             .with_sort_order_id(self.sort_order_id)
             .with_sort_order(self.sort_order)
+            .with_column_stats(self.column_stats_columns.as_deref().map(|columns| {
+                FileScanTaskColumnStats::from_data_file(self.manifest_entry.data_file(), columns)
+            }))
             .build()
     }
 
@@ -325,6 +332,8 @@ pub(crate) struct PlanContext {
     pub sort_orders: Arc<HashMap<i64, SortOrderRef>>,
 
     pub incremental_scan: Option<IncrementalScanRange>,
+    /// Field ids whose column statistics each [`FileScanTask`] retains, or `None` to retain none.
+    pub column_stats_columns: Option<ColumnStatsColumns>,
 }
 
 impl PlanContext {
@@ -433,7 +442,13 @@ impl PlanContext {
         // TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
         let mut filtered_mfcs = vec![];
         for manifest_file in &manifest_files {
-            let tx = if manifest_file.content == ManifestContentType::Deletes {
+            let is_delete = manifest_file.content == ManifestContentType::Deletes;
+            let has_live_files =
+                manifest_file.has_added_files() || manifest_file.has_existing_files();
+            if is_delete && !has_live_files {
+                continue;
+            }
+            let tx = if is_delete {
                 delete_file_tx.clone()
             } else {
                 tx_data.clone()
@@ -460,6 +475,9 @@ impl PlanContext {
                 None
             };
 
+            if !has_live_files {
+                continue;
+            }
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
@@ -512,6 +530,7 @@ impl PlanContext {
             unified_partition_type: self.unified_partition_type.clone(),
             sort_orders: self.sort_orders.clone(),
             entry_filter,
+            column_stats_columns: self.column_stats_columns.clone(),
         }
     }
 }

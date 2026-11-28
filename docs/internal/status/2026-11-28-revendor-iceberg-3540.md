@@ -1,0 +1,5 @@
+**STATUS 2026-11-28: vendored iceberg-rust refreshed to apache `main` @ `90e454aa5` (#3540) (`feat/revendor-iceberg-3540`).**
+
+One merge commit on top of the previous vendor tree takes the 31 apache commits after `6c9739191`, ending at #3540 (a filter on a promoted column keeps its matching rows). The SQE patch families are carried over; `vendor/iceberg-rust/README.md` lists the new ones (`reader-compat`, `cache-weigher`, branch retention over upstream's `main_retention`, `opendal-0.58`) and the test updates the merge needed. Callers follow two upstream API changes: `TableScan::to_arrow` takes `ArrowReaderOptions`, and a delete file's size is `Option<u64>`. The vendored datafusion-iceberg reads through `to_arrow_with_metrics` so its scan keeps the scan's reader settings. Vendored iceberg lib suite 2594 passed / 0 failed / 4 ignored in the scratch clone; sqe-write, sqe-catalog and sqe-coordinator lib tests 2213 passed.
+
+**NEXT:** re-vendor datafusion-iceberg from upstream against this tree (separate MR), then drop its `reader-compat` patch; port the OpenDAL metrics layer to 0.59 and lift the `opendal-0.58` hold.

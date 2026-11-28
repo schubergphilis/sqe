@@ -17,6 +17,13 @@ Built from these layers, in this order:
    DataFusion 56 / Arrow 60 upgrade: the dependency versions and the page-index reader
    port (`arrow/reader/row_filter.rs`, `expr/visitors/page_index_evaluator.rs`). The
    commits between `b879b9626` and `6c9739191` are not taken.
+   Then apache **`main` @ `90e454aa5`** (2026-11-23, #3540: keep matching rows when
+   filtering a promoted column) is merged in one more merge commit, which takes the
+   31 commits after `6c9739191` as well, among them lazy delete-file sizes (#3433,
+   `FileScanTaskDeleteFile::file_size_in_bytes` is now `Option<u64>`), portable reader
+   options (#3514, `TableScan::to_arrow` takes `ArrowReaderOptions`), one manifest per
+   partition spec on fast append (#3662), V2 manifests that drop V3-only
+   fields (#3533), and refs kept in format-version 1 metadata (#3693).
 3. **Open apache PRs, applied at a pinned PR tip** until they merge upstream:
 
    | PR | Tip | What |
@@ -74,6 +81,9 @@ Scan and read path:
 | The delete file's sequence number survives `FileScanTask` serde; apache's shim dropped it and a worker read every delete as sequence 0 (`delete-sequence-number`) | `scan/task.rs` |
 | `RangeNotSatisfied` maps to `DataInvalid`; the parquet reader relies on it (`range-not-satisfied`) | `storage/opendal` |
 | Puffin footer ranges checked for overflow and EOF before reading | `puffin/reader.rs` |
+| Reader settings stay on the scan: `to_arrow(options)` is upstream's (the options replace the upstream part of the settings, SQE knobs still apply); `to_arrow_with_metrics` and `read_tasks_to_arrow_with_metrics` read with the scan's own settings, as the old `to_arrow()` did (`reader-compat`) | `scan/mod.rs`, `arrow/reader/{mod,options}.rs` |
+| Manifest cache weighs entries by estimated heap size, inside upstream's lazily built cache; `share_entries_with` shares the cache cell (`cache-weigher`) | `io/object_cache.rs` |
+| An equality-delete file's field ids are validated before the load is claimed, so a refused file is not marked loaded (upstream order, kept through the merge) | `arrow/caching_delete_file_loader.rs` |
 
 Write path and transactions:
 
@@ -86,7 +96,8 @@ Write path and transactions:
 | `create_branch` / `create_tag` / `remove_ref` actions | `transaction/branch.rs` |
 | New-delete conflict guard on `ReplaceFilesAction` (`set_validate_from_snapshot_id`) | `transaction/replace_files.rs` |
 | `ReplaceTableShapeAction`: a schema- and spec-changing replace as one commit on the live table (field ids kept by name, explicit `spec-id` on `add-spec`, shape pins), and `with_sort_order` to make a requested sort order default in the same commit (sqe#897); `TableMetadata::schema_for_partition_spec` binds an old spec whose source column was dropped to a schema that still holds it (sqe#892) | `transaction/replace_shape.rs`, `transaction/legacy_snapshot.rs`, `spec/table_metadata.rs` |
-| Unknown transforms are refused by the shared producers before a commit (`unknown-transform`) | `transaction/snapshot/mod.rs` (`validate_known_transforms`) |
+| Unknown transforms are refused by the shared producers before a commit, checked against each data file's own spec inside upstream's per-spec grouping (`unknown-transform`) | `transaction/snapshot/{mod,simple}.rs` (`validate_known_transforms`) |
+| Every branch keeps its retention on commit (`branch_retention`); it replaces upstream's main-only `main_retention` (#3694) | `transaction/snapshot/mod.rs` |
 | Manifest size estimate stays uncompressed after apache #3643 deflates manifests: same entries per manifest as before (`manifest-estimate`); revisit at the benchmark gate | `spec/manifest/writer.rs` |
 | `ManifestFile::load_manifest` shim over apache's `ManifestReader`, for the RW transaction and maintenance code | `spec/manifest_list/manifest_file.rs` |
 | V3 `unknown` columns are never written to a data file (top-level projected out, nested refused) (`v3-unknown`) | `writer/file_writer/parquet_writer.rs` |
@@ -115,6 +126,7 @@ Catalogs and storage:
 | Ring-only TLS: no `default-https-client`, opendal no-provider transport installed on first use | root `Cargo.toml`, `storage/opendal` (`install_http_transport`) |
 | `Storage::list` for the OpenDAL storages; `remove_orphan_files` needs `FileIO::list` (`storage-list`) | `storage/opendal` |
 | OpenDAL Prometheus metrics layer, ported from RW #232 (`opendal metrics`) | `storage/opendal` (`install_prometheus_metrics`) |
+| OpenDAL held at 0.58: upstream's 0.59 (#3728) changes the layer API the metrics layer is built on. Drop when that layer is ported (`opendal-0.58`) | root `Cargo.toml` |
 
 SQE turns apache's REST table cache off (`rest-table-cache.max-entries=0`, set in
 `sqe-catalog`): SQE's own per-user metadata cache already revalidates with ETag / 304
@@ -151,6 +163,19 @@ Until #265 lands somewhere, such a delete fails with "referenced multiple times"
 - Two reader fixtures followed arrow/parquet 60: arrow-rs now names map children
   `key`/`value` (the name-mapping fixture spells out `keys`/`values`), and one open
   reads 597 footer bytes instead of 547.
+
+The `90e454aa5` merge needed these test updates:
+
+- V2 manifests no longer carry `content_offset`, so the two deletion-vector tests in
+  `transaction/manifest_filter.rs` build a V3 table and write V3 delete manifests.
+- The reader-options test expects SQE's 64 KiB range-coalesce default; the shredded
+  `typed_value` case leaves upstream's variant rejection test (SQE reads it); the
+  open-bytes fixture reads 598 footer bytes.
+- The sqe#830 predicate test passes the file's parquet schema, which
+  `apply_predicate_to_batch` now takes.
+
+`public-api.txt` is a hand-made union of the SQE setters and upstream's options API,
+not regenerated (that needs `cargo public-api` on nightly).
 
 ## Refreshing
 

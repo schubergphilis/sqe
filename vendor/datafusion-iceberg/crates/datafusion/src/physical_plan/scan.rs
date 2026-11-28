@@ -236,10 +236,13 @@ async fn get_batch_stream(
     }
     let table_scan = scan_builder.build().map_err(to_datafusion_error)?;
 
+    // SQE PATCH (reader-compat): `to_arrow` now takes reader options that replace the
+    // scan's own; `to_arrow_with_metrics` keeps the scan's settings like the old call.
     let stream = table_scan
-        .to_arrow()
+        .to_arrow_with_metrics()
         .await
         .map_err(to_datafusion_error)?
+        .stream()
         .map_err(to_datafusion_error);
     Ok(Box::pin(stream))
 }

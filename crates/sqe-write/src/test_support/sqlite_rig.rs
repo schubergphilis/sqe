@@ -243,7 +243,7 @@ impl SqliteRig {
     pub async fn scan_all(&self, ident: &TableIdent) -> Vec<RecordBatch> {
         let table = self.load(ident).await;
         let scan = table.scan().select_all().build().expect("build table scan");
-        scan.to_arrow()
+        scan.to_arrow(iceberg::arrow::ArrowReaderOptions::default())
             .await
             .expect("scan to arrow")
             .try_collect::<Vec<_>>()

@@ -17,16 +17,17 @@
 
 //! Persistent producer for append-shaped snapshot actions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uuid::Uuid;
 
 use super::{
     AddedManifests, SnapshotCommitInput, current_manifests, generate_snapshot_id,
-    manifest_list_path, manifest_path, validate_known_transforms, validate_partition_value,
-    write_added_manifest, write_snapshot_commit,
+    manifest_list_path, manifest_path, validate_partition_value, write_added_manifest,
+    write_snapshot_commit,
 };
 use crate::error::{Result, invalid_data};
+use crate::{Error, ErrorKind};
 use crate::spec::{DataFile, MAIN_BRANCH, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -76,6 +77,12 @@ pub(crate) struct SimpleSnapshotProducer {
     owned_artifacts: HashSet<String>,
 }
 
+/// Added data files that share one partition spec, written to one manifest.
+struct DataFileGroup<'a> {
+    partition_spec_id: i32,
+    data_files: Vec<&'a DataFile>,
+}
+
 impl SimpleSnapshotProducer {
     pub(crate) fn new(intent: AppendIntent) -> Self {
         Self {
@@ -121,29 +128,6 @@ impl SimpleSnapshotProducer {
         .await
     }
 
-    /// Checks that every file is written under the table's default partition
-    /// spec with a compatible partition value.
-    ///
-    /// Runs against the table the manifests are written for; a later rebase
-    /// does not invalidate manifests already written under a spec the table
-    /// still has.
-    fn validate_added_data_files(&self, table: &Table) -> Result<()> {
-        let metadata = table.metadata();
-        for data_file in &self.intent.data_files {
-            // TODO(#3500): accept any spec known to the table and group the
-            // files by spec when writing manifests, instead of requiring the
-            // default spec.
-            if metadata.default_partition_spec_id() != data_file.partition_spec_id {
-                return Err(invalid_data!(
-                    "Data file partition spec id does not match table default partition spec id"
-                ));
-            }
-            validate_known_transforms(metadata, data_file)?;
-            validate_partition_value(data_file.partition(), metadata.default_partition_type())?;
-        }
-        Ok(())
-    }
-
     fn snapshot_id(&mut self, table: &Table) -> i64 {
         *self
             .snapshot_id
@@ -169,34 +153,44 @@ impl SimpleSnapshotProducer {
         if let Some(cached) = &self.added_manifests
             && cached.format_version == format_version
         {
+            for manifest in &cached.manifests {
+                if table
+                    .metadata()
+                    .partition_spec_by_id(manifest.partition_spec_id)
+                    .is_none()
+                {
+                    return Err(invalid_data!(
+                        "Cannot find partition spec {} for cached manifest {}",
+                        manifest.partition_spec_id,
+                        manifest.manifest_path
+                    ));
+                }
+            }
             return Ok(cached.manifests.clone());
         }
 
-        self.validate_added_data_files(table)?;
+        let data_files_by_spec = validated_added_data_files(table, &self.intent.data_files)?;
 
-        // Allocate every path before writing, so each is recorded as owned
-        // even if the write fails part-way: the path is write-once and a
-        // partial file is an orphan to clean up like any other.
-        //
-        // TODO(#3500): group the files by partition spec and write one
-        // manifest per group.
         // TODO(#3499): roll a group over at the target manifest size, and
         // write the resulting manifests concurrently.
-        let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
-        self.manifest_counter += 1;
-        self.owned_artifacts.insert(path.clone());
-
-        let manifests = vec![
-            write_added_manifest(
-                table,
-                path,
-                snapshot_id,
-                ManifestContentType::Data,
-                table.metadata().default_partition_spec_id(),
-                &self.intent.data_files,
-            )
-            .await?,
-        ];
+        let mut manifests = Vec::with_capacity(data_files_by_spec.len());
+        for group in data_files_by_spec {
+            let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
+            self.manifest_counter += 1;
+            // Record ownership before writing: a partial file is an orphan to clean up too.
+            self.owned_artifacts.insert(path.clone());
+            manifests.push(
+                write_added_manifest(
+                    table,
+                    path,
+                    snapshot_id,
+                    ManifestContentType::Data,
+                    group.partition_spec_id,
+                    group.data_files.iter().copied(),
+                )
+                .await?,
+            );
+        }
 
         self.added_manifests = Some(AddedManifests {
             manifests: manifests.clone(),
@@ -204,6 +198,57 @@ impl SimpleSnapshotProducer {
         });
         Ok(manifests)
     }
+}
+
+fn validated_added_data_files<'a>(
+    table: &Table,
+    data_files: &'a [DataFile],
+) -> Result<Vec<DataFileGroup<'a>>> {
+    let metadata = table.metadata();
+    // BTreeMap keeps added manifests in deterministic partition spec order.
+    let mut data_files_by_spec: BTreeMap<i32, Vec<&DataFile>> = BTreeMap::new();
+    for data_file in data_files {
+        data_files_by_spec
+            .entry(data_file.partition_spec_id)
+            .or_default()
+            .push(data_file);
+    }
+
+    data_files_by_spec
+        .into_iter()
+        .map(|(spec_id, data_files)| {
+            let partition_spec = metadata.partition_spec_by_id(spec_id).ok_or_else(|| {
+                invalid_data!(
+                    "Cannot find partition spec {} for data file {}",
+                    spec_id,
+                    data_files[0].file_path()
+                )
+            })?;
+            // SQE PATCH(unknown-transform): writers must not commit under a spec
+            // with an unknown transform; its partition values cannot be checked.
+            if partition_spec.has_unknown_transform() {
+                return Err(Error::new(
+                    ErrorKind::FeatureUnsupported,
+                    "Cannot commit data under a partition spec with an unknown transform",
+                )
+                .with_context("partition spec id", spec_id.to_string())
+                .with_context("file path", data_files[0].file_path()));
+            }
+            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
+            for data_file in &data_files {
+                validate_partition_value(data_file.partition(), &partition_type).map_err(
+                    |err| {
+                        err.with_context("file_path", data_file.file_path())
+                            .with_context("partition_spec_id", spec_id.to_string())
+                    },
+                )?;
+            }
+            Ok(DataFileGroup {
+                partition_spec_id: spec_id,
+                data_files,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -214,13 +259,15 @@ mod tests {
     use uuid::Uuid;
 
     use super::{AppendIntent, SimpleSnapshotProducer};
-    use crate::TableUpdate;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Literal,
-        NestedField, PrimitiveType, SnapshotRef, Struct, Type,
+        NestedField, PrimitiveType, SnapshotRef, Struct, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
-    use crate::transaction::tests::{make_v1_table, make_v2_minimal_table};
+    use crate::transaction::tests::{
+        make_v1_table, make_v2_minimal_table, with_bucket_partition_spec,
+    };
+    use crate::{ErrorKind, TableUpdate};
 
     fn data_file(table: &Table, path: &str) -> DataFile {
         DataFileBuilder::default()
@@ -368,14 +415,110 @@ mod tests {
         assert_eq!(producer.manifest_counter, 1);
     }
 
+    #[tokio::test]
+    async fn test_append_uses_file_spec_after_default_spec_changes() {
+        let table = make_v2_minimal_table();
+        let mut state = producer(vec![data_file(&table, "test/1.parquet")]);
+        let first_snapshot = added_snapshot(&mut state.apply(&table).await.unwrap());
+        let first_list = table
+            .manifest_list_reader(&first_snapshot)
+            .load()
+            .await
+            .unwrap();
+
+        let rebased = with_bucket_partition_spec(table);
+        let retried_snapshot = added_snapshot(&mut state.apply(&rebased).await.unwrap());
+        let retried_list = rebased
+            .manifest_list_reader(&retried_snapshot)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(first_list.entries(), retried_list.entries());
+        assert_eq!(retried_snapshot.summary(), first_snapshot.summary());
+    }
+
+    #[tokio::test]
+    async fn test_append_rejects_unknown_partition_spec() {
+        let table = make_v2_minimal_table();
+        let mut file = data_file(&table, "test/unknown.parquet");
+        file.partition_spec_id = 123;
+        let mut state = producer(vec![data_file(&table, "test/valid.parquet"), file]);
+        let err = state
+            .apply(&table)
+            .await
+            .err()
+            .expect("unknown partition spec must be rejected");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (
+                ErrorKind::DataInvalid,
+                "Cannot find partition spec 123 for data file test/unknown.parquet"
+            )
+        );
+        assert_eq!(state.manifest_counter, 0);
+    }
+
+    #[tokio::test]
+    async fn test_retry_rejects_removed_partition_spec() {
+        let table = make_v2_minimal_table();
+        let old_file = data_file(&table, "test/old.parquet");
+        let table = with_bucket_partition_spec(table);
+        let mut new_file = data_file(&table, "test/new.parquet");
+        new_file.partition = Struct::from_iter([Some(Literal::long(300)), Some(Literal::int(3))]);
+        let mut state = producer(vec![new_file, old_file]);
+        state.apply(&table).await.unwrap();
+        let removed_manifest = &state.added_manifests.as_ref().unwrap().manifests[1];
+        let expected_message = format!(
+            "Cannot find partition spec {} for cached manifest {}",
+            removed_manifest.partition_spec_id, removed_manifest.manifest_path
+        );
+
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_default_partition_spec(0)
+            .unwrap()
+            .remove_partition_specs(&[table.metadata().default_partition_spec_id()])
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let rebased = table.with_metadata(Arc::new(metadata));
+        let err = state
+            .apply(&rebased)
+            .await
+            .err()
+            .expect("cached manifest's spec must still exist");
+        assert_eq!(
+            (err.kind(), err.message()),
+            (ErrorKind::DataInvalid, expected_message.as_str())
+        );
+    }
+
     /// Per spec, a v1 manifest's entries always read with sequence number 0, so
     /// a v1 manifest written before a concurrent format upgrade cannot carry the
     /// sequence number the retry's v2 manifest list assigns. The upgrade must
     /// invalidate the cached manifest.
     #[tokio::test]
-    async fn test_added_manifest_is_rewritten_when_format_version_changes() {
+    async fn test_added_manifests_are_rewritten_when_format_version_changes() {
         let table = make_v1_table();
-        let mut producer = producer(vec![data_file(&table, "test/1.parquet")]);
+        let partitioned_file = data_file(&table, "test/1.parquet");
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_default_partition_spec(UnboundPartitionSpec::builder().build())
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        let mut unpartitioned_file = partitioned_file.clone();
+        unpartitioned_file.file_path = "test/2.parquet".to_string();
+        unpartitioned_file.partition_spec_id = table.metadata().default_partition_spec_id();
+        unpartitioned_file.partition = Struct::empty();
+        let mut producer = producer(vec![unpartitioned_file.clone(), partitioned_file.clone()]);
 
         let mut first = producer.apply(&table).await.unwrap();
         let first_snapshot = added_snapshot(&mut first);
@@ -409,25 +552,37 @@ mod tests {
             .load()
             .await
             .unwrap();
-        let first_added = first_list
-            .entries()
-            .iter()
-            .find(|m| m.added_snapshot_id == first_snapshot.snapshot_id())
-            .unwrap();
-        let second_added = second_list
-            .entries()
-            .iter()
-            .find(|m| m.added_snapshot_id == second_snapshot.snapshot_id())
-            .unwrap();
-        assert_ne!(first_added.manifest_path, second_added.manifest_path);
-        assert_eq!(producer.manifest_counter, 2);
+        let expected_spec_ids = vec![0, unpartitioned_file.partition_spec_id];
+        for list in [&first_list, &second_list] {
+            let actual_spec_ids = list
+                .entries()
+                .iter()
+                .map(|manifest| manifest.partition_spec_id)
+                .collect::<Vec<_>>();
+            assert_eq!(actual_spec_ids, expected_spec_ids);
+        }
+        assert_eq!(producer.manifest_counter, 4);
 
-        // The rewritten v2 manifest's entries inherit the v2 sequence number.
-        let manifest = upgraded.manifest_reader().read(second_added).await.unwrap();
-        assert_eq!(
-            manifest.entries()[0].sequence_number(),
-            Some(second_snapshot.sequence_number())
-        );
+        let mut actual_files = Vec::new();
+        for (first_added, second_added) in first_list.entries().iter().zip(second_list.entries()) {
+            assert_ne!(first_added.manifest_path, second_added.manifest_path);
+            let manifest = upgraded.manifest_reader().read(second_added).await.unwrap();
+            let files = manifest
+                .entries()
+                .iter()
+                .map(|entry| (entry.sequence_number(), entry.data_file().clone()))
+                .collect::<Vec<_>>();
+            actual_files.push((second_added.partition_spec_id, files));
+        }
+        let sequence_number = Some(second_snapshot.sequence_number());
+        let expected_files = vec![
+            (0, vec![(sequence_number, partitioned_file)]),
+            (unpartitioned_file.partition_spec_id, vec![(
+                sequence_number,
+                unpartitioned_file,
+            )]),
+        ];
+        assert_eq!(actual_files, expected_files);
         assert_ne!(second_snapshot.sequence_number(), 0);
     }
 }
