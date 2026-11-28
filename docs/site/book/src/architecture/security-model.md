@@ -78,6 +78,30 @@ Distributed workers are a separate path. `ScanTask` still ships the configured `
 
 The consequence to hold in mind: with the flag on, FileIO is fail-closed without vended credentials. With the flag off, or on the worker ticket, a user who can load table metadata can have files read with the engine key. Scope that key to the minimum the engine needs.
 
+## The write data path: checked before the first file
+
+A write that is going to be refused should fail before it writes anything. `INSERT`, `DELETE`, `UPDATE`, `MERGE`, CTAS, `CREATE OR REPLACE TABLE ... AS SELECT`, `rewrite_data_files` and Flight bulk ingest ask two questions as the caller before the first data or delete file:
+
+1. **The catalog.** SQE sends the commit the write would send, guarded by an `assert-table-uuid` that can never match. Polaris authorizes the updates before it checks requirements, so a reader gets 403 and a writer gets 409. Nothing is committed either way.
+2. **The object store**, only when the catalog vends credentials. SQE writes an empty `.sqe-write-check-*` object under the table's data path with the table's own vended keys, then deletes it. A read-only credential is refused on the write.
+
+A refusal on either question reads `Access denied: no write access to table '...'; nothing was written`, with error code `ACCESS_DENIED`. Any other failure lets the statement run, and the real commit decides. A passed check is remembered for 60 seconds per token, catalog and table. A grant revoked inside that window is still caught by the commit, after the data files are written.
+
+### Write properties without write data
+
+Polaris splits table write access in two. `TABLE_WRITE_DATA` covers data, and `TABLE_WRITE_PROPERTIES` covers table metadata. `TABLE_WRITE_PROPERTIES` also includes adding a snapshot and moving a branch, so a principal that holds it and not `TABLE_WRITE_DATA` passes the catalog question. Polaris accepts that principal's real commit too. What stops the write is storage: Polaris vends that principal read-only credentials, even when SQE asks for write delegation.
+
+The result depends on where the write credentials come from:
+
+| Write credentials | Principal with `TABLE_WRITE_PROPERTIES`, no `TABLE_WRITE_DATA` |
+|---|---|
+| Vended by the catalog | Refused by the storage question, before any file: `ACCESS_DENIED` |
+| Static `[storage]` key (`require_vended_credentials = false`, no vending) | **Writes succeed.** The engine key writes the files and Polaris accepts the commit |
+
+Without vending there is no storage question to ask: the static key belongs to the engine, so a probe with it tests the engine, not the person. On such a deployment, treat `TABLE_WRITE_PROPERTIES` as a data write grant and give it only to principals that may write data. Better, turn on `require_vended_credentials`, which `production_mode` already requires.
+
+The storage question has a cost on vending catalogs. It writes a real object for every writer, at most once per 60 seconds per token and table. Deleting it needs delete permission on the data path. If the delete fails, the object stays and is logged as `write check object not deleted`; orphan file cleanup removes it later. We tried a create-and-abort multipart upload instead, which writes no object. We kept the marker: Polaris's vended write policy grants `s3:PutObject` and `s3:DeleteObject` but not `s3:AbortMultipartUpload`, so every abort would leave an incomplete upload behind, and the probe was not consistently faster.
+
 ## Policy enforcement: off by default
 
 SQE parses a fine-grained access-control SQL surface: column masks (`GRANT ... MASKED WITH`), row filters (`GRANT ... ROWS WHERE`), `SHOW EFFECTIVE GRANTS`, and `CHECK ACCESS`. The enforcement model is plan rewriting: filters and masks are injected into the logical plan before DataFusion's optimizer runs, so the optimizer cannot push a user predicate through a mask to probe raw values. The design follows the PostgreSQL row-level-security model, with no information leakage.
@@ -107,7 +131,7 @@ Flight SQL connections can run with TLS, and optional mTLS adds client-certifica
 | Path | Gated per user today | Notes |
 |---|---|---|
 | Catalog metadata (list, load, commit) | Yes | User bearer token to the catalog |
-| Write data path (INSERT / MERGE / DELETE) | Yes | Per-table vended credentials |
+| Write data path (INSERT / MERGE / DELETE) | Yes | Per-table vended credentials; checked before the first file. Without vending, `TABLE_WRITE_PROPERTIES` is enough to write data ([details](#write-properties-without-write-data)) |
 | Read data path (FileIO) | Optional | `require_vended_credentials` omits the static key; production_mode requires it |
 | Read data path (worker `ScanTask`) | Optional | `distributed_credentials = "vended"` ships only per-user vended credentials |
 | Row filters / column masks | Off by default; available | Ranger + in-memory enforcers shipped; enable with `[policy] engine`. Ranger shares the policy with Spark/Kyuubi |
