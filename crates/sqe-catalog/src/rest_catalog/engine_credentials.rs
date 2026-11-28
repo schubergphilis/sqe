@@ -483,8 +483,13 @@ mod tests {
 
     /// `/v1/config`, the person's `loadTable` (any headers) and the engine's
     /// `/credentials` answer.
+    ///
+    /// The server is never taken from wiremock's pool. The REST client cache
+    /// and the per-user circuit breakers are process-wide and keyed by the
+    /// catalog URL, so a pooled server would hand this test the client, or the
+    /// open breaker, that an earlier test left behind for the same URL.
     async fn mock_catalog(credentials: ResponseTemplate) -> MockServer {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/v1/config"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -564,7 +569,8 @@ mod tests {
     #[tokio::test]
     async fn rest_client_reloads_tables_without_vendor_cache() {
         use iceberg::Catalog;
-        let server = MockServer::start().await;
+        // Not pooled, for the reason given on `mock_catalog`.
+        let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/v1/config"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
