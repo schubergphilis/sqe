@@ -680,6 +680,29 @@ pub(crate) mod tests {
         ));
     }
 
+    // A task that finds the load started before the loader finishes it must be woken
+    // when the predicate arrives. SQE PATCH: upstream delivers through
+    // `insert_equality_delete`; SQE completes the load through `EqDelLoadGuard::finish`.
+    #[tokio::test]
+    async fn test_eq_del_waiter_registered_before_insert_is_woken() {
+        let filter = DeleteFilter::new(Runtime::current());
+        let path = "s3://bucket/eq-delete.parquet";
+        let load_guard = filter.try_start_eq_del_load(path).unwrap();
+
+        let mut waiter = Box::pin(filter.get_equality_delete_predicate_for_delete_file_path(path));
+        // Registers the waiter on the load that `try_start_eq_del_load` started.
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        let predicate = Reference::new("id").equal_to(Datum::long(1));
+        load_guard.finish(predicate.clone());
+
+        let loaded = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter did not wake after the predicate arrived")
+            .unwrap();
+        assert_eq!(loaded, Some(predicate));
+    }
+
     #[tokio::test]
     async fn test_delete_file_filter_load_deletes() {
         let tmp_dir = TempDir::new().unwrap();

@@ -52,6 +52,12 @@ SQE patch (parquet-60): `TaskWriter::write_partitioned_batches` (`src/task_write
 drops the projected `_partition` column before the file writer. Parquet 60 refuses a
 batch with more columns than the file schema; older versions ignored the extra one.
 
+SQE patch (reader-compat): `IcebergTableScan` (`src/physical_plan/scan.rs`) reads
+through `TableScan::to_arrow_with_metrics`. Since the iceberg-rust refresh to apache
+`90e454aa5`, `to_arrow` takes reader options that replace the scan's own; the
+metrics call keeps the scan's settings, as the old `to_arrow()` did. Drop it when
+this crate is re-vendored against the same iceberg-rust.
+
 This is the DataFusion integration that apache moved out of iceberg-rust on
 2026-09-17. It is not published to crates.io (the crates.io `datafusion-iceberg` is an
 unrelated project).

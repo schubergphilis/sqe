@@ -32,16 +32,16 @@ use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 #[cfg(feature = "sql")]
 use iceberg_catalog_sql::SqlCatalogBuilder;
 
-/// A CatalogBuilderFactory creating a new catalog builder.
-type CatalogBuilderFactory = fn() -> Box<dyn BoxedCatalogBuilder>;
+/// Creates a new catalog builder, boxed as a [`BoxedCatalogBuilder`].
+type BoxedCatalogBuilderFactory = fn() -> Box<dyn BoxedCatalogBuilder>;
 
 /// SQE PATCH(loader-features): assemble the catalog registry at call time so
 /// cargo features can compile out backend builders. Upstream uses a
 /// `static CATALOG_REGISTRY` with every backend present; cfg-gated entries are
 /// not allowed in a const array literal. Dispatch happens at most once per
 /// catalog handle, so building the Vec per call costs nothing measurable.
-fn catalog_registry() -> Vec<(&'static str, CatalogBuilderFactory)> {
-    let mut entries: Vec<(&'static str, CatalogBuilderFactory)> = Vec::with_capacity(5);
+fn catalog_registry() -> Vec<(&'static str, BoxedCatalogBuilderFactory)> {
+    let mut entries: Vec<(&'static str, BoxedCatalogBuilderFactory)> = Vec::with_capacity(5);
     entries.push(("rest", || Box::new(RestCatalogBuilder::default())));
     #[cfg(feature = "glue")]
     entries.push(("glue", || Box::new(GlueCatalogBuilder::default())));

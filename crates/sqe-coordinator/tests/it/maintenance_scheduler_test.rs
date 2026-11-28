@@ -474,7 +474,7 @@ async fn advisory_tick_reports_opted_table_and_mutates_nothing() {
         .scan()
         .build()
         .expect("build log scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("scan log to arrow")
         .try_collect()
@@ -590,7 +590,7 @@ async fn scan_id_values(catalog: &Arc<dyn Catalog>, ident: &TableIdent) -> Vec<i
         .scan()
         .build()
         .expect("build scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("to_arrow")
         .try_collect()
@@ -651,7 +651,7 @@ async fn scan_log_rows(catalog: &Arc<dyn Catalog>) -> Vec<LogRowView> {
         .scan()
         .build()
         .expect("build log scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("scan log to arrow")
         .try_collect()
@@ -1582,7 +1582,7 @@ async fn count_lease_rows(catalog: &Arc<dyn Catalog>) -> usize {
         .scan()
         .build()
         .expect("build log scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("scan log to arrow")
         .try_collect()

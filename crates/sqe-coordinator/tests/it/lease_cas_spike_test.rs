@@ -188,7 +188,7 @@ async fn scan_owners(catalog: &Arc<dyn Catalog>, ident: &TableIdent) -> Vec<Stri
         .scan()
         .build()
         .expect("build scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("scan to arrow")
         .try_collect()

@@ -781,6 +781,12 @@ mod tests {
 
     // Helper function to setup test environment
     fn setup_test_manager() -> (ManifestFilterManager, TempDir) {
+        setup_test_manager_with(FormatVersion::V2)
+    }
+
+    /// A manager that rewrites manifests in `format_version`. Deletion vectors need V3: the
+    /// V2 manifest schema has no `content_offset`, so a V2 rewrite drops it.
+    fn setup_test_manager_with(format_version: FormatVersion) -> (ManifestFilterManager, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let file_io = FileIO::new_with_fs();
         let metadata_location = temp_dir.path().to_string_lossy().to_string();
@@ -789,7 +795,7 @@ mod tests {
             metadata_location,
             Uuid::new_v4(),
             Arc::new(AtomicU64::new(0)),
-            FormatVersion::V2,
+            format_version,
             1,
             file_io.clone(),
             None,
@@ -929,7 +935,8 @@ mod tests {
     }
 
     // Helper function to write delete-manifest entries to file. Deletion vectors live in
-    // delete manifests, so the dangling-delete tests need the `deletes` writer variant.
+    // V3 delete manifests (the V2 schema has no `content_offset`), so the dangling-delete
+    // tests need the V3 `deletes` writer variant.
     async fn write_delete_manifest_with_entries(
         manager: &ManifestFilterManager,
         manifest_path: &str,
@@ -945,7 +952,7 @@ mod tests {
             schema.clone().into(),
             partition_spec,
         )
-        .build_v2_deletes();
+        .build_v3_deletes();
 
         for entry in entries {
             writer.add_entry(entry)?;
@@ -1790,7 +1797,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_explicit_delete_only_removes_selected_puffin_blob() {
-        let (mut manager, temp_dir) = setup_test_manager();
+        let (mut manager, temp_dir) = setup_test_manager_with(FormatVersion::V3);
         let schema = create_test_schema();
         let removed_blob =
             create_test_deletion_vector_at("/test/shared.puffin", "/test/data-a.parquet", 4);
@@ -1845,7 +1852,7 @@ mod tests {
     /// never rewritten and silently resurrecting their deleted rows.
     #[tokio::test]
     async fn test_shared_puffin_keeps_live_deletion_vectors() {
-        let (mut manager, temp_dir) = setup_test_manager();
+        let (mut manager, temp_dir) = setup_test_manager_with(FormatVersion::V3);
         let schema = create_test_schema();
 
         // One Puffin, two blobs: one for a data file this commit rewrites away, one for a

@@ -1507,7 +1507,7 @@ pub(crate) async fn lineage_by_id(
         .select(["id", "_row_id", "_last_updated_sequence_number"])
         .build()
         .expect("lineage scan")
-        .to_arrow()
+        .to_arrow(iceberg::arrow::ArrowReaderOptions::default())
         .await
         .expect("lineage stream")
         .try_collect()

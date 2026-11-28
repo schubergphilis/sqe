@@ -104,6 +104,87 @@ impl ExtensionType for VariantExtensionType {
     }
 }
 
+/// Whether `field` carries the [`VariantExtensionType`].
+pub(crate) fn is_variant_field(field: &Field) -> bool {
+    field.extension_type_name() == Some(VariantExtensionType::NAME)
+}
+
+/// Whether `data_type` can hold a variant's `metadata` or `value` bytes.
+fn is_variant_binary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => true,
+        DataType::Dictionary(_, value_type) => is_variant_binary(value_type),
+        _ => false,
+    }
+}
+
+/// Checks that `field` stores a variant unshredded: `metadata` and `value` bytes, matched by
+/// name, with a required `metadata`.
+pub(crate) fn validate_unshredded_variant(field: &Field, variant_field_id: i32) -> Result<()> {
+    let invalid = |problem: String| {
+        invalid_data!(
+            "Variant column `{}` (field id {variant_field_id}) {problem}",
+            field.name()
+        )
+    };
+    let DataType::Struct(subfields) = field.data_type() else {
+        return Err(invalid(format!(
+            "must be stored as a group, found {}",
+            field.data_type()
+        )));
+    };
+    // SQE PATCH (v3-shredded-variant): shredded storage (Iceberg 1.12
+    // `write.parquet.shred-variants`) is read, not rejected. Its leaves are
+    // projected like the unshredded ones and `PromotePlan::Unshred` folds
+    // `typed_value` back into `value`. `value` may then be absent.
+    if subfields.find("typed_value").is_some() {
+        match subfields.find("metadata") {
+            Some((_, metadata)) if is_variant_binary(metadata.data_type()) => {}
+            _ => return Err(invalid("is missing a binary `metadata` field".to_string())),
+        }
+        if subfields
+            .find("value")
+            .is_some_and(|(_, value)| !is_variant_binary(value.data_type()))
+        {
+            return Err(invalid("has a non-binary `value` field".to_string()));
+        }
+        if !subfields
+            .iter()
+            .all(|f| matches!(f.name().as_str(), "metadata" | "value" | "typed_value"))
+        {
+            return Err(invalid(
+                "has fields other than `metadata`, `value` and `typed_value`".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    for name in ["metadata", "value"] {
+        match subfields.find(name) {
+            Some((_, subfield)) if !is_variant_binary(subfield.data_type()) => {
+                return Err(invalid(format!(
+                    "has a non-binary `{name}` field: {}",
+                    subfield.data_type()
+                )));
+            }
+            // The Parquet and Arrow variant specs require `metadata`, and the table type reads
+            // it as non-nullable.
+            Some((_, subfield)) if name == "metadata" && subfield.is_nullable() => {
+                return Err(invalid(
+                    "has an optional `metadata` field, which must be required".to_string(),
+                ));
+            }
+            Some(_) => {}
+            None => return Err(invalid(format!("is missing the `{name}` field"))),
+        }
+    }
+    if subfields.len() != 2 {
+        return Err(invalid(
+            "has fields other than `metadata` and `value`".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn to_arrow_wkb_edges(algorithm: EdgeInterpolationAlgorithm) -> WkbEdges {
     match algorithm {
         EdgeInterpolationAlgorithm::Spherical => WkbEdges::Spherical,
@@ -414,7 +495,7 @@ pub(super) fn try_get_field_id_from_metadata(field: &Field) -> Result<Option<i32
         .transpose()
 }
 
-pub(super) fn get_field_id_from_metadata(field: &FieldRef) -> Result<i32> {
+pub(super) fn get_field_id_from_metadata(field: &Field) -> Result<i32> {
     try_get_field_id_from_metadata(field)?
         .ok_or_else(|| invalid_data!("Field id not found in metadata"))
 }

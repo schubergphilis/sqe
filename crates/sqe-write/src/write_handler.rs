@@ -393,7 +393,8 @@ async fn merge_into_deletion_vector(
                 .content(DataContentType::PositionDeletes)
                 .file_path(old.file_path().to_string())
                 .file_format(old.file_format())
-                .file_size_in_bytes(old.file_size_in_bytes())
+                // Planned from a manifest, so the size is set; it only feeds the summary.
+                .file_size_in_bytes(old.file_size_in_bytes().unwrap_or(0))
                 .record_count(old.record_count().unwrap_or(0))
                 .referenced_data_file(old.referenced_data_file().map(str::to_string))
                 .content_offset(signed(old.content_offset()))
