@@ -1,0 +1,5 @@
+**STATUS 2026-11-28: engine-credential unit tests made deterministic (`fix/engine-credentials-test-isolation`).**
+
+`cargo test -p sqe-catalog --lib rest_catalog::` failed 3 of 6 runs on main (fc7c22cdf): `engine_credential_catalog_refusal_has_no_fallback`, `engine_credential_keyed_table_is_refused_for_writes`, `engine_credential_denied_table_gets_no_keys_and_no_fetch`, `engine_credential_read_sends_no_delegation_and_uses_engine_keys` and `rest_client_reloads_tables_without_vendor_cache`, a different one each time. `MockServer::start()` hands out pooled servers, so URLs repeat across tests, while `REST_CATALOG_CACHE` and `USER_CIRCUIT_BREAKERS` are process-wide and keyed by catalog URL; the 403/404 refusal test leaves a breaker behind for the next test on that URL. The module's two mock servers now come from `MockServer::builder().start()` (unpooled, fresh port). After: 10/10 `rest_catalog::` runs and 3/3 full `sqe-catalog --lib` runs green. Production code is unchanged.
+
+**NEXT:** none. Other test modules that pair pooled wiremock servers with the process-wide catalog caches could flake the same way; none failed in these runs.
