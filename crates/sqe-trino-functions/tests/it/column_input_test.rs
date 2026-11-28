@@ -982,7 +982,7 @@ fn arg_specs(name: &str) -> Option<Vec<ArgSpec>> {
         "euclidean_distance" => vec![Col(ListF64), Col(ListF64)],
         "bitwise_not" => vec![Col(Int)],
         "slice" => vec![Col(ListInt), LitInt(1), LitInt(2)],
-        "element_at" => vec![Col(ListInt), LitInt(1)],
+        "element_at" | "trino_element_at" => vec![Col(ListInt), LitInt(1)],
         "contains" => vec![Col(ListInt), Col(Int32)],
         // ── arrays and maps (array_fns / map_fns) ──
         "array_last" | "list_last" | "shuffle" | "array_histogram" => vec![Col(ListInt)],

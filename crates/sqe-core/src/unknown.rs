@@ -154,7 +154,7 @@ mod tests {
     use datafusion::arrow::datatypes::Fields;
 
     fn with_id(field: Field, id: i32) -> Field {
-        field.with_metadata([(FIELD_ID_KEY.to_string(), id.to_string())].into())
+        field.with_metadata([(FIELD_ID_KEY, id.to_string())])
     }
 
     #[test]

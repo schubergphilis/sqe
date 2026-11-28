@@ -418,14 +418,18 @@ pub async fn create_session_context(
                         max_size,
                     );
                 }
-                // Registry and NDV requests are separate experiments: the
-                // registry changes how every join is costed, NDV requests
-                // only add distinct counts to Iceberg scan statistics.
+                // DataFusion 56 ignores (and warns on)
+                // `datafusion.optimizer.use_statistics_registry`: the walk
+                // always consults the session's registry, which is empty, so
+                // every node reports its own `statistics_from_inputs`.
                 if config.query.statistics_registry {
-                    sc = sc.set_bool(
-                        "datafusion.optimizer.use_statistics_registry",
-                        true,
-                    );
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(
+                            "query.statistics_registry is ignored since DataFusion 56; \
+                             statistics come from each operator"
+                        );
+                    });
                 }
                 sc
             };

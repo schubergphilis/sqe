@@ -136,14 +136,19 @@ execution_dialect!(ArrowExecutionDialect, lambdas: false);
 
 /// The protocol a statement arrived on.
 ///
-/// Today no rewrite is protocol-specific: Trino HTTP, Flight SQL (dbt-sqe,
-/// ADBC) and the embedded CLI accept exactly the same SQL and name columns the
-/// same way. `_colN` aliasing of anonymous output columns applies to all
-/// three: the alternative name DataFusion produces (`Int64(1) + Int64(1)`) is
-/// worse for every client, and nothing documented a reason for Flight users
-/// to see a different name than Trino users for the same query. The enum
-/// exists so that any future divergence is declared here, in one place, with
-/// a reason, rather than by which caller remembered which rewrite.
+/// Trino HTTP, Flight SQL (dbt-sqe, ADBC) and the embedded CLI accept the
+/// same SQL and name columns the same way. `_colN` aliasing of anonymous
+/// output columns applies to all of them: the alternative name DataFusion
+/// produces (`Int64(1) + Int64(1)`) is worse for every client, and nothing
+/// documented a reason for Flight users to see a different name than Trino
+/// users for the same query. Any divergence is declared here, in one place,
+/// with a reason, rather than by which caller remembered which rewrite.
+///
+/// One rewrite is protocol-specific. On `Trino`, `element_at` becomes
+/// `trino_element_at`: on a map it returns the value (NULL for an absent
+/// key) as Trino does. The other protocols keep DataFusion's `element_at`,
+/// which returns a list (`[]` for an absent key). A view created over Trino
+/// stores the renamed call, so it keeps Trino semantics on every protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WireDialect {
     /// Trino HTTP protocol (`/v1/statement`).
@@ -291,9 +296,6 @@ impl SqlFrontDoor {
                 // path folds it in `pre_parse_pipeline`; the Trino path enters
                 // here directly, so fold it here too (#768).
                 let rewritten = crate::rewrite_view_compat(&rewritten).sql;
-                // Spark `MERGE ... UPDATE SET *` / `INSERT *`: the MERGE
-                // handler expands the marker against the target schema.
-                let rewritten = crate::rewrite_merge_star(&rewritten);
                 // `INSERT INTO t (WITH ... SELECT ...)`, as dbt's append
                 // strategy emits it (#889).
                 let rewritten = crate::rewrite_insert_paren_query(&rewritten);
@@ -323,6 +325,11 @@ impl SqlFrontDoor {
         );
         ast_rewritten |= crate::trino_compat::apply_trino_compat(&mut statements, &sql);
         ast_rewritten |= crate::trino_compat::apply_anonymous_column_aliases(&mut statements);
+        // The one protocol-specific rewrite (see `WireDialect`). After the
+        // aliasing, so `_colN` names are the same on every protocol.
+        if self.dialect == WireDialect::Trino {
+            ast_rewritten |= crate::trino_compat::apply_trino_element_at(&mut statements, &sql);
+        }
 
         let sql = if ast_rewritten {
             statements
@@ -554,6 +561,49 @@ mod tests {
                 "{sql}: dialects disagree: {outputs:?}"
             );
         }
+    }
+
+    /// Spark `MERGE ... UPDATE SET *` / `INSERT *` parse natively (sqlparser
+    /// 0.63); the MERGE handler expands the wildcard against the target.
+    #[test]
+    fn merge_star_forms_parse_without_a_rewrite() {
+        let sql = "MERGE INTO t USING s ON t.id = s.id \
+                   WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *";
+        let out = SqlFrontDoor::new(WireDialect::Flight)
+            .normalize(sql)
+            .unwrap();
+        assert!(!out.source_rewritten());
+        assert!(matches!(out.statement(), Some(Statement::Merge(_))));
+    }
+
+    /// The one protocol-specific rewrite: only the Trino door renames
+    /// `element_at`, any case, nested, and idempotently.
+    #[test]
+    fn only_the_trino_door_renames_element_at() {
+        let sql = "SELECT ELEMENT_AT(m, 'k'), upper(element_at(a, 1)) FROM t";
+        let trino = SqlFrontDoor::new(WireDialect::Trino)
+            .normalize(sql)
+            .unwrap();
+        assert_eq!(
+            trino.sql(),
+            "SELECT trino_element_at(m, 'k') AS _col0, upper(trino_element_at(a, 1)) AS _col1 FROM t"
+        );
+        let again = SqlFrontDoor::new(WireDialect::Trino)
+            .normalize(trino.sql())
+            .unwrap();
+        assert_eq!(again.sql(), trino.sql());
+        for d in DIALECTS.into_iter().filter(|d| *d != WireDialect::Trino) {
+            let n = SqlFrontDoor::new(d).normalize(sql).unwrap();
+            assert!(!n.sql().contains("trino_element_at"), "{d:?}: {}", n.sql());
+        }
+        // A qualified name is a user function, not the built-in.
+        let qualified = SqlFrontDoor::new(WireDialect::Trino)
+            .normalize("SELECT s.element_at(m, 'k') FROM t")
+            .unwrap();
+        assert_eq!(
+            qualified.sql(),
+            "SELECT s.element_at(m, 'k') AS _col0 FROM t"
+        );
     }
 
     /// A bare `information_schema.column_tags` is qualified with the session

@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 # `compression` is left off: it pulls liblzma/bzip2 for CSV/JSON codecs we
 # do not need. Parquet's own codecs (snappy, zstd, brotli, lz4, flate2) come
 # in through the `parquet` feature and all build for wasm32.
-datafusion = { version = "55", default-features = false, features = [
+datafusion = { version = "56", default-features = false, features = [
     "parquet",
     "sql",
     "nested_expressions",
@@ -25,7 +25,19 @@ datafusion = { version = "55", default-features = false, features = [
     "unicode_expressions",
     "recursive_protection",
 ] }
-object_store = { version = "0.13", features = ["http", "aws"] }
+# object_store 0.14's `http` and `aws` features pull in aws-lc-rs and
+# reqwest's rustls, neither of which builds for wasm32. The `-base` features
+# carry the same stores; `ring` signs S3 requests, and the browser's fetch
+# does TLS.
+object_store = { version = "0.14.2", default-features = false, features = [
+    "http-base",
+    "aws-base",
+    "reqwest",
+    "ring",
+] }
+# Named for its feature only: ring's SystemRandom needs the browser's
+# crypto.getRandomValues on wasm32-unknown-unknown.
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 
 # Named directly, and only for its feature. Without `wasmbind`, chrono's
 # `Utc::now()` falls through to `std::time::SystemTime::now()`, which panics
@@ -37,14 +49,14 @@ chrono = { version = "0.4", features = ["wasmbind", "clock"] }
 # getrandom lands in the tree at three major versions at once (via rand,
 # uuid and ahash). Each needs its own browser-entropy opt-in, and 0.3/0.4
 # additionally need the `getrandom_backend` cfg set in .cargo/config.toml.
-getrandom_02 = { package = "getrandom", version = "0.4", features = ["js"] }
-getrandom_03 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 # Manifest lists and manifests are Avro. Pinned to the version the repo's
 # vendored iceberg-rust uses, so the two read the same files.
 apache-avro = "0.23"
-arrow = "59"
+arrow = "60.1"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -53,6 +65,11 @@ wasm-bindgen-futures = "0.4"
 futures = "0.3"
 serde-wasm-bindgen = "0.6"
 console_error_panic_hook = "0.1"
+
+# Host builds (the tests below) have no browser fetch, so they take the full
+# features with reqwest's TLS. Resolver 2 keeps these out of the wasm32 graph.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+object_store = { version = "0.14.2", default-features = false, features = ["http", "aws"] }
 
 # Host-side tests only; wasm32 cannot run them.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -64,10 +81,3 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# The root workspace patches object_store to vendor/object_store, whose
-# quick-xml 0.41 clears RUSTSEC-2026-0194/0195. This crate keeps its own
-# lockfile, so it needs the same patch or the advisory comes back here. Drop it
-# with the root one when DataFusion moves to object_store 0.14 (!1133).
-[patch.crates-io]
-object_store = { path = "../vendor/object_store" }

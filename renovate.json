@@ -89,12 +89,12 @@
     },
     {
       "description": [
-        "DataFusion 55 and Parquet 59 use object_store 0.13. SQE passes ObjectStore traits and paths across their APIs, so a standalone 0.14 bump creates incompatible types (MR !935).",
-        "Keep 0.13 patch updates enabled. Lift this bound only with a coordinated DataFusion/Parquet stack upgrade and a review of the vendored iceberg-rust fork. Grouping updates alone does not enforce compatibility."
+        "DataFusion 56 and Parquet 60 use object_store 0.14. SQE passes ObjectStore traits and paths across their APIs, so a standalone object_store minor bump creates incompatible types (MR !935 did this for 0.14 on DataFusion 55).",
+        "Keep 0.14 patch updates enabled. Lift this bound only with a coordinated DataFusion/Parquet stack upgrade and a review of the vendored iceberg-rust fork. Grouping updates alone does not enforce compatibility."
       ],
       "matchManagers": ["cargo"],
       "matchPackageNames": ["object_store"],
-      "allowedVersions": "<0.14",
+      "allowedVersions": "<0.15",
       "minimumReleaseAge": "7 days"
     },
     {

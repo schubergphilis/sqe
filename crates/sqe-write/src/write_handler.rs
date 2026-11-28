@@ -8530,7 +8530,10 @@ pub fn sql_type_to_arrow_for(
         SqlType::Array(elem) => {
             use sqlparser::ast::ArrayElemTypeDef as Elem;
             let inner = match elem {
-                Elem::AngleBracket(t) | Elem::Parenthesis(t) | Elem::SquareBracket(t, _) => t,
+                Elem::AngleBracket(t)
+                | Elem::Parenthesis(t)
+                | Elem::SquareBracket(t, _)
+                | Elem::Qualified(t, _) => t,
                 Elem::None => {
                     return Err(SqeError::NotImplemented(
                         "ARRAY needs an element type, e.g. ARRAY(INTEGER)".to_string(),
@@ -8548,7 +8551,7 @@ pub fn sql_type_to_arrow_for(
         // MAP(K, V); the front door spells Trino's `map<K, V>` this way.
         // Entries are `key_value { key non-null, value }`, as iceberg-rust
         // reads a map back.
-        SqlType::Map(key, value) => {
+        SqlType::Map(key, value, _) => {
             let entries = arrow_schema::Field::new(
                 iceberg::arrow::DEFAULT_MAP_FIELD_NAME,
                 DataType::Struct(

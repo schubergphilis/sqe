@@ -195,7 +195,7 @@ impl TableProvider for IncrementalTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -221,7 +221,7 @@ impl TableProvider for IncrementalTableProvider {
         let mut meta = MetaCols::default();
         let base_cols = self.base_schema.fields().len();
         let requested: Vec<usize> = match projection {
-            Some(p) => p.clone(),
+            Some(p) => p.to_vec(),
             None => (0..self.augmented_schema.fields().len()).collect(),
         };
         let mut output_order: Vec<OutputCol> = Vec::with_capacity(requested.len());

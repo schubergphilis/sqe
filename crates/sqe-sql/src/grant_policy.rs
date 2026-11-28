@@ -59,7 +59,7 @@ pub fn try_parse_grant_policy(sql: &str) -> Result<Option<GrantWithPolicy>> {
 
     let base: String = tokens[..first_clause]
         .iter()
-        .map(|t| t.token.to_string())
+        .map(|t| crate::token_scan::token_text(&t.token))
         .collect();
     let grant = Parser::new(&dialect)
         .try_with_sql(&base)
@@ -203,7 +203,7 @@ fn matching_paren(tokens: &[TokenWithSpan], open: usize) -> Result<usize> {
 fn render(tokens: &[TokenWithSpan]) -> String {
     tokens
         .iter()
-        .map(|t| t.token.to_string())
+        .map(|t| crate::token_scan::token_text(&t.token))
         .collect::<String>()
         .trim()
         .to_string()

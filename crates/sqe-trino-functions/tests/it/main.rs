@@ -3,5 +3,6 @@
 
 mod approx_distinct_float_test;
 mod column_input_test;
+mod engine_upgrade_hold_test;
 mod trino_udf_test;
 mod variant_json_args_test;

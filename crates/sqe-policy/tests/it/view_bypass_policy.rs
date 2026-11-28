@@ -26,7 +26,7 @@ use arrow::array::{Array, Decimal128Array, Int64Array, RecordBatch, StringArray}
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::{provider_as_source, MemTable, ViewTable};
-use datafusion::logical_expr::{col, lit, LogicalPlanBuilder};
+use datafusion::logical_expr::{col, lit, LogicalPlanBuilder, TableScanBuilder};
 use datafusion::prelude::SessionContext;
 
 use sqe_core::SessionUser;
@@ -298,15 +298,17 @@ async fn uninlined_view_scan_fails_closed() {
     // the provider in a scan node without builder inlining -- leaves the
     // ViewTable un-inlined. We add a filter so even the builder would not
     // inline it, modelling the un-inlined residual case.
-    let view_scan = LogicalPlanBuilder::scan_with_filters(
+    let view_scan = TableScanBuilder::new(
         "v",
         provider_as_source(view.clone() as Arc<dyn TableProvider>),
-        None,
-        vec![col("customer_id").gt(lit(0_i64))],
     )
-    .unwrap()
+    .with_filters(vec![col("customer_id").gt(lit(0_i64))])
     .build()
     .unwrap();
+    let view_scan = LogicalPlanBuilder::table_scan(view_scan)
+        .unwrap()
+        .build()
+        .unwrap();
 
     // No policy on `v` (the view name), a row filter on base `t`. Without the
     // guard, the rewriter resolves an empty policy for `v` and passes the

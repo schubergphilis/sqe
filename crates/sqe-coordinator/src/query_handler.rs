@@ -195,8 +195,10 @@ fn reject_oversized_sql(query: &QueryConfig, sql: &str) -> sqe_core::Result<()> 
 /// way. The Trino HTTP server runs its own `WireDialect::Trino` door for the
 /// protocol decisions it must make before it can call the executor and hands
 /// over the normalized text, for which this pass is an identity. The dialect
-/// here is `Flight`: it is the protocol whose text arrives raw, and no rewrite
-/// is dialect-specific (see `WireDialect`).
+/// is `Trino` for a session the Trino adapter marked
+/// (`Session::is_trino_protocol`) and `Flight` otherwise: the one
+/// dialect-specific rewrite, Trino's `element_at`, must also reach the
+/// time-travel text the Trino server passes on raw (see `WireDialect`).
 ///
 /// The session catalog is passed so an unqualified `information_schema.<x>`
 /// resolves against the catalog the client selected rather than the engine
@@ -209,7 +211,12 @@ fn engine_front_door(
     session: &Session,
     upper: &sqe_sql::identifier_case::UpperCaseCatalogs,
 ) -> sqe_sql::SqlFrontDoor {
-    sqe_sql::SqlFrontDoor::new(sqe_sql::WireDialect::Flight)
+    let dialect = if session.is_trino_protocol() {
+        sqe_sql::WireDialect::Trino
+    } else {
+        sqe_sql::WireDialect::Flight
+    };
+    sqe_sql::SqlFrontDoor::new(dialect)
         .with_session_catalog(session.default_catalog.clone())
         .with_upper_case_catalogs(upper.clone())
 }

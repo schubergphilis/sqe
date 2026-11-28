@@ -291,6 +291,7 @@ Iceberg V3 table format support landed end-to-end. V3 is the default format-vers
 
 ### Other Hardening
 
+- Engine on DataFusion 56, Arrow 60, object_store 0.14 and sqlparser 0.63 (2026-11): the vendored `datafusion-physical-plan` and `object_store` copies and the recursive-CTE planner workaround are gone; `element_at` on a map follows the client protocol
 - Metadata cache invalidation on DDL
 - Large result-set streaming (Flight SQL `do_get` back-pressure)
 - Error messages tuned for catalog and auth failures
@@ -376,7 +377,7 @@ The Phase 10 plan called for systematic benchmarking against Trino. That work ha
 - **Forced-distribution rig**: single worker, threshold zero, every fact scan over Flight; exposed and fixed the dynamic-filter pushdown gap to workers
 - **Attached golden tables for the read suites**: `scripts/benchmark-publish-iceberg.sh` publishes tpch/ssb/tpcds/tpcbb/clickbench/bank into a persistent Polaris once; `BENCH_DATA_SOURCE=attach` then runs tpch/ssb/tpcds/clickbench against the attached `golden` catalog with zero per-run load. Write suites (tpcc/tpce) still generate and load normally, as do bank (published to golden, but attach mode does not yet query it from there) and tpcbb (its own tables are not published, since it shares tpcds's namespace). Bank/tpcbb via attach, and a shallow-clone path that lets tpcc/tpce share golden data files while writing locally, are the deferred follow-up. See [Benchmark Suite](../features/benchmarks.md#fast-benchmark-runs-via-attached-golden-tables).
 
-- **Puffin NDV statistics consumer (experimental, off)**: tables with `write.puffin.stats = 'true'` get a theta-sketch sidecar per column on every CTAS and INSERT commit, including the streaming write paths. With `query.puffin_statistics = true` the planner requests distinct counts through DataFusion 55's `StatisticsRequest`, the Iceberg provider answers them from the snapshot's statistics metadata without opening the sidecar, and the statistics registry feeds them to join selection. Default-on waits on the SF1 plan and runtime A/B (`BENCH_PUFFIN_STATS=1`).
+- **Puffin NDV statistics consumer (experimental, off)**: tables with `write.puffin.stats = 'true'` get a theta-sketch sidecar per column on every CTAS and INSERT commit, including the streaming write paths. With `query.puffin_statistics = true` the planner requests distinct counts through DataFusion's `StatisticsRequest`, the Iceberg provider answers them from the snapshot's statistics metadata without opening the sidecar, and the scan's statistics carry them to join selection. Default-on waits on the SF1 plan and runtime A/B (`BENCH_PUFFIN_STATS=1`).
 
 Perf fixes the benchmarks drove: runtime (dynamic) filter pushdown into iceberg-rust scans with two-tier row-group/page pruning, the dynamic-filter snapshot cache (q12 161s to 2.7s), intra-file scan parallelism (`task_split_target_size`), parallel parquet decode per byte-range subtask, and the greedy memory pool.
 

@@ -106,11 +106,6 @@ impl ScalarUDFImpl for VariantJsonArgs {
         self.inner.aliases()
     }
 
-    fn display_name(&self, args: &[Expr]) -> DFResult<String> {
-        #[expect(deprecated)]
-        self.inner.inner().display_name(args)
-    }
-
     fn schema_name(&self, args: &[Expr]) -> DFResult<String> {
         self.inner.inner().schema_name(args)
     }

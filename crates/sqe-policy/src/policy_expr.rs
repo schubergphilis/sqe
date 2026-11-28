@@ -77,10 +77,15 @@ pub fn parse_sql_predicate(sql: &str, identity: &SessionIdentity) -> sqe_core::R
         .map(|name| Field::new(name.as_str(), DataType::Utf8, true))
         .collect();
     let df_schema = DFSchemaRef::new(
-        DFSchema::from_unqualified_fields(fields, Default::default()).map_err(|e| {
-            sqe_core::error::SqeError::with_code(sqe_core::SqeErrorCode::ExecutionFailed, format!(
-                "failed to build policy stub schema for '{trimmed}': {e}"
-            ))
+        DFSchema::from_unqualified_fields(
+            fields,
+            std::collections::HashMap::<String, String>::new(),
+        )
+        .map_err(|e| {
+            sqe_core::error::SqeError::with_code(
+                sqe_core::SqeErrorCode::ExecutionFailed,
+                format!("failed to build policy stub schema for '{trimmed}': {e}"),
+            )
         })?,
     );
 

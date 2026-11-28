@@ -664,50 +664,28 @@ async fn a_typed_partition_key_round_trips_through_a_write() {
     );
 }
 
-/// 4.5, the half that does NOT work, pinned so it is a known limitation rather
-/// than a surprise.
+/// 4.5: a table that already holds a `__HIVE_DEFAULT_PARTITION__` directory
+/// under a typed (non-string) partition key takes writes.
 ///
-/// **A table that already holds a `__HIVE_DEFAULT_PARTITION__` directory under
-/// a typed (non-string) partition key cannot be written to.** The insert fails
-/// with `Cannot cast string '__HIVE_DEFAULT_PARTITION__' to value of Int32
-/// type`.
-///
-/// The cause is a genuine asymmetry between the two paths, not an oversight
-/// here. The READ path knows about the sentinel deliberately: `partition_scalar`
-/// types it and `nullify_default_partition_columns` resolves it to NULL, which
-/// cycle 5's differential suite pins. The WRITE path goes through DataFusion's
-/// `ListingTable::insert_into`, which lists the table's EXISTING partitions to
-/// build its `file_group` and casts each directory value to the partition
-/// column's declared type. Hive's sentinel is a string, so an Int32 key cannot
-/// take it.
-///
-/// Asserted as a failure with its current message rather than left to be
-/// rediscovered. If a later change makes this work, this test fails and points
-/// at the reference page's limitation note, which then needs removing.
+/// Before DataFusion 56 the insert failed with `Cannot cast string
+/// '__HIVE_DEFAULT_PARTITION__' to value of Int32 type`: the write path lists
+/// the existing partitions and cast each directory value to the key's type.
+/// DataFusion 56 reads that directory as a typed NULL
+/// (`listing_table_hive_default_partition_name`), so the insert lands and the
+/// sentinel rows still read back as NULL.
 #[tokio::test]
-async fn a_default_partition_under_a_typed_key_blocks_writes() {
+async fn a_default_partition_under_a_typed_key_takes_writes() {
     let f = hive_diff::typed_key_with_default_partition().await;
     let ctx = session(&f).await;
 
-    let err = ctx
-        .sql("INSERT INTO lake.sales.orders VALUES (20, 200.5, 2027)")
+    ctx.sql("INSERT INTO lake.sales.orders VALUES (20, 200.5, 2027)")
         .await
         .expect("the statement plans")
         .collect()
         .await
-        .expect_err(
-            "writing into a table with a default-partition directory under a \
-             typed key does not work; if it does now, remove the limitation \
-             note from the reference page",
-        );
-    let msg = err.to_string();
-    assert!(
-        msg.contains("__HIVE_DEFAULT_PARTITION__"),
-        "the failure must at least name the sentinel: {msg}"
-    );
+        .expect("the insert lands next to the default-partition directory");
 
-    // And the READ path is unaffected, which is what makes this an asymmetry
-    // rather than a broken table.
+    hive_diff::refresh_partition_index(&f).await;
     let rows = hive_diff::sorted_rows(
         &session(&f)
             .await
@@ -718,9 +696,14 @@ async fn a_default_partition_under_a_typed_key_blocks_writes() {
             .await
             .expect("collect"),
     );
-    assert_eq!(rows.len(), 5, "reads still work: {rows:?}");
+    assert_eq!(rows.len(), 6, "five existing plus one written: {rows:?}");
     assert!(
-        rows.iter().any(|r| r.ends_with("|NULL")),
-        "and the sentinel still resolves to NULL on read: {rows:?}"
+        rows.contains(&"20|200.5|2027".to_string()),
+        "the written row reads back: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r.ends_with("|NULL")).count(),
+        2,
+        "the sentinel rows still resolve to NULL: {rows:?}"
     );
 }

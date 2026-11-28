@@ -2,7 +2,14 @@
 
 apache/datafusion-iceberg @ `b12e9871` (2026-09-24), vendored unmodified apart from
 the `iceberg` / `iceberg-catalog-rest` paths in `Cargo.toml`, which point at
-`../iceberg-rust`, and seven SQE patches. Only `crates/datafusion` is vendored.
+`../iceberg-rust`, and eight SQE patches. Only `crates/datafusion` is vendored.
+
+Bumped in place to DataFusion 56 and Parquet 60 before upstream moved (upstream
+went to DataFusion 56 on 2026-11-24). The DataFusion source change is the
+`TableProvider::scan` projection type (`Option<&Vec<usize>>` became
+`Option<&[usize]>`). Re-vendor from upstream next; the lib test target does not
+compile against the vendored iceberg-rust (`iceberg::test_utils` is crate-private
+there), which the re-vendor fixes.
 
 SQE patch: `IcebergSchemaProvider::try_new` (`src/schema.rs`) skips a table that
 fails to load, with a `tracing` warning, where upstream fails the whole catalog. A
@@ -40,6 +47,10 @@ pushed-down predicates that bind to the scanned schema
 builds no accessor for a list or map field, so `tags IS NOT NULL` failed the whole
 scan with "Accessor for Field tags not found". The filters stay `Inexact`, and
 DataFusion still applies a dropped one above the scan.
+
+SQE patch (parquet-60): `TaskWriter::write_partitioned_batches` (`src/task_writer.rs`)
+drops the projected `_partition` column before the file writer. Parquet 60 refuses a
+batch with more columns than the file schema; older versions ignored the extra one.
 
 This is the DataFusion integration that apache moved out of iceberg-rust on
 2026-09-17. It is not published to crates.io (the crates.io `datafusion-iceberg` is an

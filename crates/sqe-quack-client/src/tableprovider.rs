@@ -78,7 +78,7 @@ impl TableProvider for QuackTableProvider {
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         state: &'life1 dyn Session,
-        projection: Option<&'life2 Vec<usize>>,
+        projection: Option<&'life2 [usize]>,
         _filters: &'life3 [Expr],
         _limit: Option<usize>,
     ) -> Pin<Box<dyn Future<Output = DFResult<Arc<dyn ExecutionPlan>>> + Send + 'async_trait>>
@@ -92,7 +92,7 @@ impl TableProvider for QuackTableProvider {
         let plan = MemorySourceConfig::try_new(
             std::slice::from_ref(&self.batches),
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )
         .map(|source| {
             let show_sizes = state.config_options().explain.show_sizes;

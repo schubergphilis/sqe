@@ -111,8 +111,8 @@ impl AggregateUDFImpl for FloatApproxDistinct {
         self.inner.default_value(data_type)
     }
 
-    fn is_nullable(&self) -> bool {
-        self.inner.is_nullable()
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        self.inner.return_field(arg_fields)
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

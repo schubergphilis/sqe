@@ -45,7 +45,7 @@ pub use error::{
 pub use runtime::{build_server_runtime, DEFAULT_RUNTIME_STACK_MIB};
 pub use secret::{Secret, SecretStore, SecretStoreError};
 pub use secret_string::SecretString;
-pub use session::{Credentials, Session, SessionUser};
+pub use session::{Credentials, Session, SessionUser, TRINO_ELEMENT_AT};
 pub use sql_params::{bind_params, coerce_param, number_placeholders, type_insert_placeholders};
 pub use supervised_task::{spawn_supervised, TaskGuard};
 pub use table_properties::{

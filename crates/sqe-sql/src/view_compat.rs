@@ -272,7 +272,7 @@ fn rewrite(sql: &str) -> Option<(String, Option<ViewSecurity>)> {
         return None;
     }
 
-    let mut out: Vec<String> = tokens.iter().map(Token::to_string).collect();
+    let mut out: Vec<String> = tokens.iter().map(crate::token_scan::token_text).collect();
     for (idx, text) in edits {
         out[idx] = text;
     }

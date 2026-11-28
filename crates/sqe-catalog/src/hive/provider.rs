@@ -211,26 +211,20 @@ pub const DEFAULT_METADATA_RECHECK: Duration = Duration::from_secs(10);
 
 /// The directory name Hive itself writes for a NULL partition value.
 ///
-/// DataFusion 54 has no native concept of this. Its own
-/// `parse_partitions_for_path`/`try_into_partitioned_file`
-/// (`datafusion-catalog-listing`) read the raw path segment after `=` and
-/// pass it straight through `ScalarValue::try_from_string`, which is just
-/// `ScalarValue::from(value).cast_to(target_type)`. No string casts to a
-/// null scalar that way, and the crate's own doc comment on
-/// `try_into_partitioned_file` states outright that "hive-style partition
-/// values are never null" as a design assumption. So a `dt=
-/// __HIVE_DEFAULT_PARTITION__` directory is read as the literal string
-/// `__HIVE_DEFAULT_PARTITION__`, not NULL, and nothing upstream will ever
-/// fix that: this module is what owns the translation, and it does it by
-/// rewriting `IS NULL`/`IS NOT NULL` filters on partition columns into a
-/// comparison against this literal before they reach `ListingTable::scan`
-/// (see [`normalize_default_partition_filters`]). `ListingTable`'s own
-/// `supports_filters_pushdown` already classifies both forms as `Exact`
-/// pruning-eligible (its `can_be_evaluated_for_partition_pruning` accepts any
-/// expression referencing only partition columns, `IsNull`/`IsNotNull`
-/// included), so DataFusion trusts the scan's pruning entirely and never
-/// re-checks with a `Filter` node above it. That is exactly why the
-/// rewrite has to happen before the file listing, not after.
+/// Since DataFusion 56 the listing path reads it as NULL itself:
+/// `try_into_partitioned_file` (`datafusion-catalog-listing`) turns a
+/// directory value equal to `datafusion.execution.
+/// listing_table_hive_default_partition_name` (this string by default) into a
+/// typed NULL, and partitioned writes skip it the same way. So a table read
+/// through the wrapped `ListingTable` needs no help from SQE.
+///
+/// The indexed path (manifest entries, projection) never reaches that code:
+/// it prunes entries itself and materializes partition values with
+/// [`partition_scalar`]. There SQE still owns the translation. `IS NULL` /
+/// `IS NOT NULL` on a partition column becomes a comparison against this
+/// literal before pruning (see [`normalize_default_partition_filters`]), and
+/// [`nullify_default_partition_columns`] turns the projected literal into a
+/// real NULL, so the two paths agree.
 pub use super::manifest::HIVE_DEFAULT_PARTITION;
 
 /// The codec the table's data files are wrapped in, read off the first
@@ -882,8 +876,8 @@ fn nullify_default_partition_columns(
 /// Wraps a `ListingTable`, delegating every `TableProvider` method to it
 /// except [`TableProvider::schema`] (partition columns forced nullable; see
 /// below), [`TableProvider::statistics`] (size-derived; see `stats.rs`), and
-/// [`TableProvider::scan`]/[`TableProvider::scan_with_args`] (rewritten per
-/// [`normalize_default_partition_filters`] before delegating).
+/// [`TableProvider::scan`]/[`TableProvider::scan_with_args`] (footer
+/// statistics off, and the indexed path when the table has a partition index).
 ///
 /// `with_collect_stat(false)` in `serde_map::listing_options` makes
 /// `ListingTable::statistics()` report `None` (DataFusion's own optimizer
@@ -897,9 +891,10 @@ fn nullify_default_partition_columns(
 ///
 /// # Why `schema()` cannot just delegate
 ///
-/// `ListingTable::try_new` hardcodes every partition column as
-/// `Field::new(name, ty, false)`, NOT NULLABLE, unconditionally, with no
-/// config knob to change it. Probing confirmed the consequence: DataFusion's
+/// Before DataFusion 56, `ListingTable::try_new` hardcoded every partition
+/// column as `Field::new(name, ty, false)`, NOT NULLABLE. DataFusion 56 marks
+/// them nullable itself; the override stays because the indexed path builds
+/// its schema from the same fields. Probing on 55 confirmed the consequence: DataFusion's
 /// own logical optimizer folds `dt IS NULL` to a constant `false`
 /// (`EmptyRelation`, seen directly in `EXPLAIN`) using exactly that
 /// nullability fact, before the query ever reaches this wrapper's `scan()`.
@@ -1200,7 +1195,7 @@ pub(super) fn plan_partition_scan<'a>(
         // `.await`, and `dyn TableProvider::scan` is an opaque `BoxFuture`.
         let listing: Arc<dyn TableProvider> = Arc::new(ListingTable::try_new(config)?);
         let plan = listing
-            .scan(state, file_proj.as_ref(), data_filters, limit)
+            .scan(state, file_proj.as_deref(), data_filters, limit)
             .await?;
         let plan = attach_partition_values(
             plan,
@@ -1384,7 +1379,7 @@ impl TableProvider for HiveTableProvider {
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         state: &'life1 dyn Session,
-        projection: Option<&'life2 Vec<usize>>,
+        projection: Option<&'life2 [usize]>,
         filters: &'life3 [Expr],
         limit: Option<usize>,
     ) -> BoxFuture<'async_trait, DFResult<Arc<dyn ExecutionPlan>>>
@@ -1395,23 +1390,21 @@ impl TableProvider for HiveTableProvider {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        let rewritten = match normalize_default_partition_filters(filters, &self.partition_columns)
-        {
-            Ok(r) => r,
-            Err(e) => return Box::pin(async move { Err(e) }),
-        };
         if self.uses_index_scan() {
-            return self.scan_from_entries(state, projection.map(Vec::as_slice), rewritten, limit);
+            let rewritten =
+                match normalize_default_partition_filters(filters, &self.partition_columns) {
+                    Ok(r) => r,
+                    Err(e) => return Box::pin(async move { Err(e) }),
+                };
+            return self.scan_from_entries(state, projection, rewritten, limit);
         }
-        let held = SendErased::new(rewritten);
+        // The listing path reads the sentinel as NULL itself (see
+        // [`HIVE_DEFAULT_PARTITION`]), so the filters pass through unchanged.
+        let held = SendErased::new(filters.to_vec());
         let quiet = without_footer_statistics(state).map(SendErased::new);
         Box::pin(async move {
             let state: &dyn Session = quiet.as_ref().map_or(state, |s| s.get() as &dyn Session);
-            let plan = self
-                .inner
-                .scan(state, projection, held.get(), limit)
-                .await?;
-            nullify_default_partition_columns(plan, &self.partition_columns)
+            self.inner.scan(state, projection, held.get(), limit).await
         })
     }
 
@@ -1426,23 +1419,23 @@ impl TableProvider for HiveTableProvider {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        let rewritten = match args.filters() {
-            Some(f) => match normalize_default_partition_filters(f, &self.partition_columns) {
-                Ok(r) => Some(r),
-                Err(e) => return Box::pin(async move { Err(e) }),
-            },
-            None => None,
-        };
         let projection = args.projection();
         let limit = args.limit();
         if self.uses_index_scan() {
             use futures::TryFutureExt;
+            let rewritten = match args.filters() {
+                Some(f) => match normalize_default_partition_filters(f, &self.partition_columns) {
+                    Ok(r) => r,
+                    Err(e) => return Box::pin(async move { Err(e) }),
+                },
+                None => Vec::new(),
+            };
             return Box::pin(
-                self.scan_from_entries(state, projection, rewritten.unwrap_or_default(), limit)
+                self.scan_from_entries(state, projection, rewritten, limit)
                     .map_ok(ScanResult::new),
             );
         }
-        let held = SendErased::new(rewritten.unwrap_or_default());
+        let held = SendErased::new(args.filters().map(<[Expr]>::to_vec).unwrap_or_default());
         let has_filters = args.filters().is_some();
         let quiet = without_footer_statistics(state).map(SendErased::new);
         Box::pin(async move {
@@ -1453,10 +1446,7 @@ impl TableProvider for HiveTableProvider {
             if has_filters {
                 new_args = new_args.with_filters(Some(held.get().as_slice()));
             }
-            let result = self.inner.scan_with_args(state, new_args).await?;
-            let plan =
-                nullify_default_partition_columns(result.into_inner(), &self.partition_columns)?;
-            Ok(ScanResult::new(plan))
+            self.inner.scan_with_args(state, new_args).await
         })
     }
 
@@ -2049,8 +2039,10 @@ impl HiveSchemaProvider {
         // source fallbacks, the compat AST rewrites, identifier folding), not
         // only `rewrite_trino_compat`: an Athena view body is exactly the
         // SQL a Trino client would send, and the first live catalog (#667
-        // follow-up) had views the narrower rewrite left unplannable.
-        let sql = match sqe_sql::SqlFrontDoor::new(sqe_sql::WireDialect::Flight)
+        // follow-up) had views the narrower rewrite left unplannable. The
+        // dialect is `Trino` so the body keeps Trino semantics (`element_at`
+        // on a map returns the value) whichever protocol reads the view.
+        let sql = match sqe_sql::SqlFrontDoor::new(sqe_sql::WireDialect::Trino)
             .with_session_catalog(Some(self.catalog_name.clone()))
             .normalize(&view.original_sql)
         {

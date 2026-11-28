@@ -4479,7 +4479,7 @@ catalog_url = ""
             values.into_iter().map(|(_, a)| a).collect(),
         )
         .expect("parameter batch");
-        let data = arrow_flight::utils::batches_to_flight_data(&schema, vec![batch])
+        let data = arrow_flight::utils::batches_to_flight_data(&schema, [&batch])
             .expect("encodes parameter batch");
         stream::iter(data.into_iter().map(Ok))
     }

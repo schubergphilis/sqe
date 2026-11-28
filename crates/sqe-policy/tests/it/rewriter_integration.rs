@@ -17,7 +17,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::{Column, TableReference};
 use datafusion::datasource::{provider_as_source, MemTable};
-use datafusion::logical_expr::{col, lit, Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{col, lit, Expr, LogicalPlan, LogicalPlanBuilder, TableScanBuilder};
 use datafusion::prelude::SessionContext;
 
 use sqe_core::config::MaskPrecedence;
@@ -323,6 +323,60 @@ async fn fallible_predicate_inside_a_subquery_is_guarded() {
     assert_eq!(rows, 2, "both visible EU rows pass the subquery");
 }
 
+/// `WITH x AS MATERIALIZED (...)` plans the body once, under a
+/// `MaterializedCte` node, and every reference reads it through a leaf
+/// `MaterializedCteScan`. The row filter still lands on the scan inside the
+/// body, so both references see only the visible rows. Only the PostgreSQL
+/// dialect parses `AS MATERIALIZED`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_filter_applies_inside_a_materialized_cte() {
+    let (mem, _) = build_scan("employees");
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new()
+            .set_str("datafusion.sql_parser.dialect", "PostgreSQL"),
+    );
+    ctx.register_table("employees", mem).unwrap();
+    let sql = "WITH x AS MATERIALIZED (SELECT customer_id, region FROM employees) \
+               SELECT customer_id, region FROM x UNION ALL SELECT customer_id, region FROM x";
+    let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+    let before = format!("{}", plan.display_indent());
+    assert!(
+        before.contains("MaterializedCte:"),
+        "the CTE must be planned materialized, got: {before}"
+    );
+    let (plan, _summary) = eu_rewriter()
+        .await
+        .evaluate(
+            &user("alice", &[]),
+            &sqe_policy::TableScope::default(),
+            plan,
+        )
+        .await
+        .unwrap();
+    let batches = ctx
+        .execute_logical_plan(plan)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let regions: Vec<String> = batches
+        .iter()
+        .flat_map(|b| {
+            let a =
+                arrow::compute::cast(b.column_by_name("region").unwrap(), &DataType::Utf8).unwrap();
+            let a = a.as_any().downcast_ref::<StringArray>().unwrap().clone();
+            (0..a.len()).map(move |i| a.value(i).to_string())
+        })
+        .collect();
+    assert_eq!(
+        regions.len(),
+        4,
+        "two visible EU rows, read twice: {regions:?}"
+    );
+    assert!(regions.iter().all(|r| r == "EU"), "{regions:?}");
+}
+
 /// A fallible predicate already pushed into the scan (a view body is
 /// optimized when it is planned) would run on raw rows below the row filter.
 /// It is lifted out of the scan and re-applied above the guard.
@@ -330,18 +384,24 @@ async fn fallible_predicate_inside_a_subquery_is_guarded() {
 async fn fallible_scan_filter_is_lifted_above_the_guard() {
     let (mem, _) = build_scan("employees");
     let fallible = (lit(1i64) / (col("customer_id") - lit(2i64))).eq(lit(1i64));
-    let plan = LogicalPlanBuilder::scan_with_filters(
+    let scan = TableScanBuilder::new(
         TableReference::bare("employees"),
         provider_as_source(mem.clone()),
-        None,
-        vec![fallible],
     )
-    .unwrap()
+    .with_filters(vec![fallible])
     .build()
     .unwrap();
+    let plan = LogicalPlanBuilder::table_scan(scan)
+        .unwrap()
+        .build()
+        .unwrap();
     let (plan, _summary) = eu_rewriter()
         .await
-        .evaluate(&user("alice", &[]), &sqe_policy::TableScope::default(), plan)
+        .evaluate(
+            &user("alice", &[]),
+            &sqe_policy::TableScope::default(),
+            plan,
+        )
         .await
         .unwrap();
     let s = format!("{}", plan.display_indent());

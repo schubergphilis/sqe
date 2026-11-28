@@ -13,6 +13,10 @@ Built from these layers, in this order:
    Parquet 59), merged into that tree in one merge commit. Every apache backport the old
    README listed (rounds 1 to 3, and #3277, #3516, #3454, #3145, #3354, #3107, #3267,
    #3341, #3342) is part of this base, so the backports are gone.
+   On top of it, apache **`6c9739191`** (#3257, Bump to Arrow 60) is merged for the
+   DataFusion 56 / Arrow 60 upgrade: the dependency versions and the page-index reader
+   port (`arrow/reader/row_filter.rs`, `expr/visitors/page_index_evaluator.rs`). The
+   commits between `b879b9626` and `6c9739191` are not taken.
 3. **Open apache PRs, applied at a pinned PR tip** until they merge upstream:
 
    | PR | Tip | What |
@@ -88,6 +92,7 @@ Write path and transactions:
 | V3 `unknown` columns are never written to a data file (top-level projected out, nested refused) (`v3-unknown`) | `writer/file_writer/parquet_writer.rs` |
 | V3 deletion vectors in the delete loader and the legacy producers | `arrow/caching_delete_file_loader.rs`, `transaction/legacy_snapshot.rs`, `transaction/row_delta.rs` |
 | V3 partition fields: SQE's bound `PartitionFieldSerde` and unknown transforms; apache #3267 reads `source-ids` on unbound fields (sqe#864) | `spec/partition.rs` |
+| `TaskWriter` drops the projected `_partition` column before the file writer: parquet 60 refuses a batch wider than the file schema, older versions ignored the extra column (`parquet-60`) | `writer/task_writer.rs` |
 
 Catalogs and storage:
 
@@ -142,6 +147,9 @@ Until #265 lands somewhere, such a delete fails with "referenced multiple times"
   skipped the total instead of writing `u64::MAX`), matching iceberg-java.
 - SQL catalog schema detection reports a missing table instead of calling it V0.
 - Apache's pos-delete routing test used random paths that RW #214 pruning made flaky.
+- Two reader fixtures followed arrow/parquet 60: arrow-rs now names map children
+  `key`/`value` (the name-mapping fixture spells out `keys`/`values`), and one open
+  reads 597 footer bytes instead of 547.
 
 ## Refreshing
 

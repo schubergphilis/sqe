@@ -38,7 +38,12 @@
 //! (`IS NOT DISTINCT FROM` for a NULL-safe join), where `push_down_filter`
 //! and `extract_equijoin_predicate` move it to the join that has both
 //! sides. A plan with no unplaced pair comes out exactly as upstream builds
-//! it. Drop this copy when DataFusion fixes #26058; the tripwire test below
+//! it.
+//!
+//! DataFusion 56.0.0 still drops an unplaced pair, so the copy stays. It
+//! stays on the 55.1.0 rule: 56 also rewrites subqueries in join keys and
+//! flattens past outer-join boundaries, which would change plans beyond this
+//! fix. Drop this copy when DataFusion fixes #26058; the tripwire test below
 //! fails then.
 
 use std::sync::Arc;
@@ -65,10 +70,6 @@ impl EliminateCrossJoin {
 }
 
 impl OptimizerRule for EliminateCrossJoin {
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -372,6 +373,7 @@ fn find_inner_join(
                 schema: join_schema,
                 null_equality,
                 null_aware: false,
+                null_aware_value_keys: 0,
             }));
         }
     }
@@ -395,6 +397,7 @@ fn find_inner_join(
         join_constraint: JoinConstraint::On,
         null_equality,
         null_aware: false,
+        null_aware_value_keys: 0,
     }))
 }
 

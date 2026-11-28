@@ -92,11 +92,16 @@ async fn cast_with_time_zone_keeps_the_zone() {
     assert!(out.contains("| Timestamp(ns) "), "\n{out}");
 }
 
-/// A zoned literal compared with a naive column is cast on the literal side,
-/// so the column predicate still prunes files.
+/// A zoned literal compared with a naive column leaves the column uncast, so
+/// the column predicate still prunes files. Since DataFusion 56 coercion casts
+/// the column side; SQE's `UtcTimestampComparisonRule` drops the UTC zone
+/// from both sides again.
 #[tokio::test]
 async fn zoned_literal_filter_leaves_the_column_uncast() {
-    let ctx = SessionContext::new_with_config(sqe_catalog::engine_session_config());
+    let ctx = sqe_catalog::engine_context(
+        sqe_catalog::engine_session_config(),
+        std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()),
+    );
     let create = "CREATE TABLE tn (ts TIMESTAMP) AS VALUES (TIMESTAMP '2024-01-01 00:00:00')";
     ctx.sql(create).await.unwrap().collect().await.unwrap();
     for rhs in [
@@ -108,5 +113,47 @@ async fn zoned_literal_filter_leaves_the_column_uncast() {
         let out = pretty_format_batches(&batches).unwrap().to_string();
         let expected = "Filter: tn.ts > TimestampNanosecond(1685577600000000000, None)";
         assert!(out.contains(expected), "{rhs}\n{out}");
+    }
+}
+
+/// `UtcTimestampComparisonRule`: a microsecond column (Iceberg's `timestamp`)
+/// compared uncast; a column zoned elsewhere keeps its cast. Both count right.
+#[tokio::test]
+async fn utc_rule_unwraps_naive_columns_only() {
+    let ctx = sqe_catalog::engine_context(
+        sqe_catalog::engine_session_config(),
+        std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()),
+    );
+    for sql in [
+        "CREATE TABLE us AS SELECT arrow_cast(c, 'Timestamp(Microsecond, None)') AS ts \
+         FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00'), (TIMESTAMP '2022-01-01 00:00:00')) v(c)",
+        "CREATE TABLE amsterdam AS SELECT arrow_cast(c, \
+         'Timestamp(Microsecond, Some(\"Europe/Amsterdam\"))') AS ts \
+         FROM (VALUES (TIMESTAMP '2024-01-01 00:00:00')) v(c)",
+    ] {
+        ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    let text = |sql: String| {
+        let ctx = ctx.clone();
+        async move {
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            pretty_format_batches(&batches).unwrap().to_string()
+        }
+    };
+    let zoned = "CAST('2023-06-01 00:00:00' AS TIMESTAMP WITH TIME ZONE)";
+    let plan = text(format!("EXPLAIN SELECT * FROM us WHERE ts > {zoned}")).await;
+    let uncast = "Filter: us.ts > TimestampMicrosecond(1685577600000000, None)";
+    assert!(plan.contains(uncast), "\n{plan}");
+    let plan = text(format!(
+        "EXPLAIN SELECT * FROM amsterdam WHERE ts > {zoned}"
+    ))
+    .await;
+    assert!(!plan.contains("None)"), "the zone must stay\n{plan}");
+    for table in ["us", "amsterdam"] {
+        let out = text(format!(
+            "SELECT count(*) AS n FROM {table} WHERE ts > {zoned}"
+        ))
+        .await;
+        assert!(out.contains("| 1 |"), "{table}\n{out}");
     }
 }

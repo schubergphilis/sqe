@@ -67,10 +67,6 @@ impl OptimizerRule for TopRowNumberRule {
         Some(ApplyOrder::BottomUp)
     }
 
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -441,10 +437,6 @@ impl AggregateUDFImpl for TopRow {
             DataType::Struct(self.fields.clone()),
             false,
         )))
-    }
-
-    fn is_nullable(&self) -> bool {
-        false
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -971,14 +963,12 @@ mod tests {
 
     #[tokio::test]
     async fn anything_else_keeps_the_window() {
-        for keep in [
-            "rn <= 2",
-            "rn = 2",
-            "rn = 1 OR v > 100",
-            "rn > 0 AND rn = 1",
-        ] {
+        for keep in ["rn <= 2", "rn = 2", "rn = 1 OR v > 100"] {
             assert_same(&first_row("ts DESC, id", keep), false).await;
         }
+        // DataFusion 56 simplifies the conjunction to `rn = 1` before the
+        // rule runs, so it is the first row per partition and is rewritten.
+        assert_same(&first_row("ts DESC, id", "rn > 0 AND rn = 1"), true).await;
         // A string payload column.
         assert_same(
             "SELECT s FROM (SELECT s, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn \

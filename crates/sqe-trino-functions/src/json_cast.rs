@@ -404,13 +404,16 @@ fn mark_expr(expr: Expr, schema: &DFSchema) -> DFResult<Transformed<Expr>> {
         }
         any_json = true;
     }
-    let plain_string = expr.to_field(schema).is_ok_and(|(_, f)| {
+    // Wrapped even when the field already carries the marker: since
+    // DataFusion 56 `coalesce` copies its arguments' metadata, but the
+    // optimizer then simplifies it to a `CASE`, which drops it again.
+    let string = expr.to_field(schema).is_ok_and(|(_, f)| {
         matches!(
             f.data_type(),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) && !is_json_text(&f)
+        )
     });
-    if !any_json || !plain_string {
+    if !any_json || !string {
         return Ok(Transformed::no(expr));
     }
     static UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::from(JsonText)));

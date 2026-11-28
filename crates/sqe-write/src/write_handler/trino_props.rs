@@ -17,8 +17,8 @@ use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableRequirement, TableUpdate};
 use sqe_core::{SqeError, SqeErrorCode};
 use sqlparser::ast::{
-    CreateTableOptions, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, SqlOption,
-    Value,
+    CreateTableOptions, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, OrderBySort,
+    SqlOption, Value,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -727,7 +727,8 @@ fn sort_item(item: &str) -> sqe_core::Result<(String, SortDirection, NullOrder)>
              and NULLS FIRST or NULLS LAST"
         )));
     };
-    let asc = parsed.options.asc.unwrap_or(true);
+    // ASC unless DESC: `GenericDialect` never parses PostgreSQL's `USING <op>`.
+    let asc = !matches!(parsed.options.sort, Some(OrderBySort::Desc));
     let nulls_first = parsed.options.nulls_first.unwrap_or(asc);
     Ok((
         fold_unquoted_ident(id),

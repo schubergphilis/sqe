@@ -70,7 +70,7 @@ fn rewrite_leading_table(sql: &str) -> Option<String> {
         if i == first {
             out.push_str("SELECT * FROM");
         } else {
-            out.push_str(&t.to_string());
+            crate::token_scan::push_token(&mut out, t);
         }
     }
     Some(out)

@@ -29,6 +29,30 @@ pub(crate) fn tokenize(dialect: &dyn Dialect, sql: &str) -> sqe_core::Result<Vec
         .map_err(|e| parse_error(ParserError::TokenizerError(e.to_string())))
 }
 
+/// Append the source text of `tok`, for rewrites that rebuild SQL from a
+/// token stream. `Token`'s `Display` is not a round trip for a `--` comment:
+/// the tokenizer stops the comment before its newline and emits the newline
+/// as its own token, while `Display` writes the comment with a newline, so
+/// every rewritten comment gained a blank line (and a comment at the end of
+/// the input gained a newline).
+pub(crate) fn push_token(out: &mut String, tok: &Token) {
+    use sqlparser::tokenizer::Whitespace;
+    match tok {
+        Token::Whitespace(Whitespace::SingleLineComment { prefix, comment }) => {
+            out.push_str(prefix);
+            out.push_str(comment);
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The source text of `tok`; see [`push_token`].
+pub(crate) fn token_text(tok: &Token) -> String {
+    let mut out = String::new();
+    push_token(&mut out, tok);
+    out
+}
+
 fn is_significant(tok: &Token) -> bool {
     !matches!(tok, Token::Whitespace(_) | Token::EOF)
 }

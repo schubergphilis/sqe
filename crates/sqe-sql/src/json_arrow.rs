@@ -13,9 +13,9 @@
 //! array or map) of a higher-order function. A function argument is a whole
 //! expression, so the promotion is exact: the lambda the DuckDB dialect
 //! would have built has the argument as its body, with the `x -> R` at the
-//! bottom of its left spine replaced by `R`. `->` binds looser than
-//! everything except `NOT`, `AND` and `OR`, so only those, and other
-//! operators of the same precedence, can sit above it on that spine.
+//! bottom of its left spine replaced by `R`. The spine runs through every
+//! operator that binds looser than `->`: the binary operators and the
+//! predicates `IS ...`, `IN`, `BETWEEN` and `LIKE` (see `left_operand`).
 //!
 //! [`ArrowExecutionDialect`]: crate::front_door::ArrowExecutionDialect
 
@@ -104,19 +104,49 @@ fn promote(arg: &mut Expr) {
 /// return `x`. `None`, and `node` untouched, when the spine does not end in
 /// an arrow from a parameter list.
 fn splice(node: &mut Expr) -> Option<OneOrManyWithParens<LambdaFunctionParameter>> {
-    let Expr::BinaryOp { left, op, right } = node else {
-        return None;
-    };
-    if matches!(**left, Expr::BinaryOp { .. }) {
-        return splice(left);
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Arrow,
+        right,
+    } = node
+    {
+        if let Some(params) = parameters(left) {
+            let body = std::mem::replace(right.as_mut(), Expr::value(Value::Null));
+            *node = body;
+            return Some(params);
+        }
     }
-    if *op != BinaryOperator::Arrow {
-        return None;
+    splice(left_operand(node)?)
+}
+
+/// The left operand of an operator that can sit above `x -> R` on the left
+/// spine: every binary operator, and the postfix and infix predicates that
+/// bind looser than `->` (`IS [NOT] NULL`, `[NOT] IN`, `BETWEEN`, `LIKE`,
+/// ...). sqlparser 0.63 reads `x -> x IS NOT NULL` as `(x -> x) IS NOT
+/// NULL`, so the arrow is no longer always under a `BinaryOp`.
+fn left_operand(node: &mut Expr) -> Option<&mut Expr> {
+    match node {
+        Expr::BinaryOp { left, .. } => Some(left),
+        Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e)
+        | Expr::IsDistinctFrom(e, _)
+        | Expr::IsNotDistinctFrom(e, _) => Some(e),
+        Expr::InList { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::InUnnest { expr, .. }
+        | Expr::Between { expr, .. }
+        | Expr::Like { expr, .. }
+        | Expr::ILike { expr, .. }
+        | Expr::SimilarTo { expr, .. }
+        | Expr::RLike { expr, .. } => Some(expr),
+        _ => None,
     }
-    let params = parameters(left)?;
-    let body = std::mem::replace(right.as_mut(), Expr::value(Value::Null));
-    *node = body;
-    Some(params)
 }
 
 /// `x`, `(x)` or `(a, b)` as lambda parameters.
@@ -240,6 +270,10 @@ mod tests {
             "SELECT transform(a, n -> 'Mr ' || n) FROM t",
             "SELECT any_match(a, x -> x > 0 AND x < 5) FROM t",
             "SELECT all_match(a, x -> x IS NOT NULL OR x = 0) FROM t",
+            "SELECT filter(a, x -> x IS NULL) FROM t",
+            "SELECT filter(a, x -> x IN (1, 2)) FROM t",
+            "SELECT filter(a, x -> x BETWEEN 1 AND 2) FROM t",
+            "SELECT filter(a, x -> x LIKE 'a%' AND x IS NOT DISTINCT FROM 'b') FROM t",
             "SELECT transform(a, x -> x ->> 'id') FROM t",
             "SELECT reduce(a, 0, (s, x) -> s + x, s -> s) FROM t",
             "SELECT zip_with(a, b, (x, y) -> x * y) FROM t",

@@ -289,13 +289,8 @@ mod tests {
     /// `varchar` (#848).
     #[test]
     fn json_text_column_is_reported_as_json() {
-        let marked = Field::new("j", DataType::Utf8, true).with_metadata(
-            [(
-                sqe_trino_protocol::encode::JSON_TEXT_MARKER.to_string(),
-                "true".to_string(),
-            )]
-            .into(),
-        );
+        let marked = Field::new("j", DataType::Utf8, true)
+            .with_metadata([(sqe_trino_protocol::encode::JSON_TEXT_MARKER, "true")]);
         let schema = Schema::new(vec![marked, Field::new("s", DataType::Utf8, true)]);
         let types: Vec<String> = columns_for_schema(&schema)
             .into_iter()

@@ -3,8 +3,11 @@
 //! - `count_if(pred)`: aggregate that counts TRUE rows (ignores false + NULL).
 //! - `element_at(array|map, k)`: DataFusion binds `element_at` to `map_extract`,
 //!   which errors on arrays. This registers a type-dispatching UDF: 1-based
-//!   array indexing (negative from the end, out-of-bounds -> NULL) and map
-//!   lookup returning the scalar value.
+//!   array indexing (negative from the end, out-of-bounds -> NULL) and, on a
+//!   map, DataFusion's semantics: a list holding the value (`[]` for an absent
+//!   key). `trino_element_at` is the same function with Trino's map semantics,
+//!   the value itself (NULL for an absent key). The Trino front door renames
+//!   `element_at` to it, so each protocol keeps its own semantics.
 //! - `contains(array, x)`: DataFusion's `contains` is the string function.
 //!   This overrides it to dispatch: array membership (three-valued, NULL when
 //!   the element is absent but the array holds a NULL) and the original string
@@ -28,7 +31,8 @@ use datafusion::prelude::SessionContext;
 /// Register the functions defined in this module.
 pub fn register_coverage_fns(ctx: &SessionContext) {
     ctx.register_udaf(AggregateUDF::from(CountIf::new()));
-    ctx.register_udf(ScalarUDF::from(ElementAt));
+    ctx.register_udf(ScalarUDF::from(ElementAt { trino: false }));
+    ctx.register_udf(ScalarUDF::from(ElementAt { trino: true }));
     ctx.register_udf(ScalarUDF::from(Contains));
     ctx.register_udf(ScalarUDF::from(CosineSimilarity::default()));
     // Trino semantics: DataFusion's `cosine_distance` returns a small non-zero
@@ -138,12 +142,28 @@ impl Accumulator for CountIfAccumulator {
 
 // ─── element_at(array|map, k) ────────────────────────────────────────────────
 
+/// Name of the Trino-semantics variant. The same string as
+/// `sqe_core::TRINO_ELEMENT_AT`, which the Trino front door renames to; this
+/// crate does not depend on sqe-core, so a test pins the two together.
+pub const TRINO_ELEMENT_AT: &str = "trino_element_at";
+
+/// `element_at` on arrays (both modes) and maps. On a map, `trino` returns
+/// the value (NULL for an absent key); otherwise it returns DataFusion's
+/// `map_extract` shape, a list holding the value (`[]` for an absent key,
+/// NULL for a NULL map). The return type differs, so the two cannot be one
+/// function switched by session config: return types are resolved without it.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct ElementAt;
+struct ElementAt {
+    trino: bool,
+}
 
 impl ScalarUDFImpl for ElementAt {
     fn name(&self) -> &str {
-        "element_at"
+        if self.trino {
+            TRINO_ELEMENT_AT
+        } else {
+            "element_at"
+        }
     }
     fn signature(&self) -> &Signature {
         static SIG: std::sync::LazyLock<Signature> =
@@ -156,8 +176,15 @@ impl ScalarUDFImpl for ElementAt {
                 Ok(field.data_type().clone())
             }
             Some(DataType::Map(entries, _)) => match entries.data_type() {
-                // Map's entries is Struct([key, value]); return the value type.
-                DataType::Struct(fields) if fields.len() == 2 => Ok(fields[1].data_type().clone()),
+                // Map's entries is Struct([key, value]).
+                DataType::Struct(fields) if fields.len() == 2 => {
+                    let value = fields[1].data_type().clone();
+                    if self.trino {
+                        Ok(value)
+                    } else {
+                        Ok(DataType::List(Arc::new(Field::new_list_field(value, true))))
+                    }
+                }
                 other => Err(DataFusionError::Plan(format!(
                     "element_at: unexpected map entry type {other:?}"
                 ))),
@@ -177,7 +204,7 @@ impl ScalarUDFImpl for ElementAt {
             let values = list.values();
             // Trino coerces an `integer` index to `bigint`; integer literals
             // are `integer` since the literal-typing change.
-            if !keys.data_type().is_integer() {
+            if !keys.data_type().is_integer() && !keys.data_type().is_null() {
                 return Err(DataFusionError::Plan(
                     "element_at: array index must be an integer".into(),
                 ));
@@ -215,30 +242,26 @@ impl ScalarUDFImpl for ElementAt {
         }
 
         if let Some(map) = container.as_any().downcast_ref::<MapArray>() {
-            let map_keys = map.keys();
+            let found = map_lookup(map, &keys)?;
             let map_values = map.values();
-            let offsets = map.value_offsets();
-            let mut take_idx: Vec<Option<i64>> = Vec::with_capacity(rows);
-            for i in 0..rows {
-                if map.is_null(i) || keys.is_null(i) {
-                    take_idx.push(None);
-                    continue;
-                }
-                let wanted = ScalarValue::try_from_array(&keys, i)?;
-                let start = offsets[i] as usize;
-                let end = offsets[i + 1] as usize;
-                let mut found = None;
-                for k in start..end {
-                    if ScalarValue::try_from_array(map_keys, k)? == wanted {
-                        found = Some(k as i64);
-                        break;
-                    }
-                }
-                take_idx.push(found);
+            if self.trino {
+                let index_array = Int64Array::from(found);
+                let result = arrow::compute::take(map_values.as_ref(), &index_array, None)?;
+                return Ok(ColumnarValue::Array(result));
             }
-            let index_array = Int64Array::from(take_idx);
-            let result = arrow::compute::take(map_values.as_ref(), &index_array, None)?;
-            return Ok(ColumnarValue::Array(result));
+            // DataFusion's `map_extract` shape: one element per match, `[]`
+            // otherwise, NULL where the map is NULL.
+            let lengths = found.iter().map(|f| usize::from(f.is_some()));
+            let matched: Vec<i64> = found.iter().flatten().copied().collect();
+            let values =
+                arrow::compute::take(map_values.as_ref(), &Int64Array::from(matched), None)?;
+            let list = ListArray::try_new(
+                Arc::new(Field::new_list_field(map_values.data_type().clone(), true)),
+                arrow::buffer::OffsetBuffer::from_lengths(lengths),
+                values,
+                map.nulls().cloned(),
+            )?;
+            return Ok(ColumnarValue::Array(Arc::new(list)));
         }
 
         Err(DataFusionError::Plan(format!(
@@ -246,6 +269,39 @@ impl ScalarUDFImpl for ElementAt {
             container.data_type()
         )))
     }
+}
+
+/// Index into `map.values()` of the entry whose key equals `keys[i]`, per
+/// row; `None` for a NULL map, a NULL key or no match. The probe key is cast
+/// to the map's key type first, so an `integer` literal finds `bigint` keys
+/// and a `Utf8` literal finds `Utf8View` keys.
+fn map_lookup(map: &MapArray, keys: &ArrayRef) -> DFResult<Vec<Option<i64>>> {
+    let map_keys = map.keys();
+    let keys = if keys.data_type() != map_keys.data_type() && !keys.data_type().is_null() {
+        arrow::compute::cast(keys, map_keys.data_type())?
+    } else {
+        Arc::clone(keys)
+    };
+    let offsets = map.value_offsets();
+    let mut found_idx: Vec<Option<i64>> = Vec::with_capacity(map.len());
+    for i in 0..map.len() {
+        if map.is_null(i) || keys.is_null(i) {
+            found_idx.push(None);
+            continue;
+        }
+        let wanted = ScalarValue::try_from_array(&keys, i)?;
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        let mut found = None;
+        for k in start..end {
+            if ScalarValue::try_from_array(map_keys, k)? == wanted {
+                found = Some(k as i64);
+                break;
+            }
+        }
+        found_idx.push(found);
+    }
+    Ok(found_idx)
 }
 
 // ─── contains ────────────────────────────────────────────────────────────────
@@ -625,15 +681,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn trino_element_at_name_matches_the_front_door() {
+        assert_eq!(TRINO_ELEMENT_AT, sqe_core::TRINO_ELEMENT_AT);
+    }
+
     #[tokio::test]
-    async fn element_at_map_returns_scalar_value() {
+    async fn trino_element_at_map_returns_scalar_value() {
         assert_eq!(
-            one_i64("SELECT element_at(MAP(make_array('a','b'), make_array(1,2)), 'b')").await,
+            one_i64("SELECT trino_element_at(MAP(make_array('a','b'), make_array(1,2)), 'b')")
+                .await,
             Some(2)
         );
         assert_eq!(
-            one_i64("SELECT element_at(MAP(make_array('a'), make_array(1)), 'z')").await,
+            one_i64("SELECT trino_element_at(MAP(make_array('a'), make_array(1)), 'z')").await,
             None
+        );
+        // A present key holding NULL, and a NULL map.
+        assert_eq!(
+            one_i64(
+                "SELECT trino_element_at(MAP(make_array('a'), make_array(CAST(NULL AS BIGINT))), 'a')"
+            )
+            .await,
+            None
+        );
+        // The probe key is cast to the map's key type: an `integer` literal
+        // finds `bigint` keys, a `Utf8` literal finds `Utf8View` keys.
+        assert_eq!(
+            one_i64(
+                "SELECT trino_element_at(MAP(make_array(CAST(7 AS BIGINT)), make_array(70)), 7)"
+            )
+            .await,
+            Some(70)
+        );
+        assert_eq!(
+            one_i64(
+                "SELECT trino_element_at(MAP(make_array(arrow_cast('k', 'Utf8View')), make_array(5)), 'k')"
+            )
+            .await,
+            Some(5)
+        );
+        // Arrays index the same way in both modes.
+        assert_eq!(
+            one_i64("SELECT trino_element_at(make_array(10,20,30), -1)").await,
+            Some(30)
+        );
+    }
+
+    /// Rendered first value, `NULL` for a NULL.
+    async fn one_rendered(sql: &str) -> String {
+        let ctx = crate::duckdb_test_ctx();
+        register_coverage_fns(&ctx);
+        let b = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let col = b[0].column(0);
+        if col.is_null(0) {
+            "NULL".to_string()
+        } else {
+            arrow::util::display::array_value_to_string(col, 0).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn element_at_map_returns_a_list_like_map_extract() {
+        assert_eq!(
+            one_rendered("SELECT element_at(MAP(make_array('a','b'), make_array(1,2)), 'b')").await,
+            "[2]"
+        );
+        assert_eq!(
+            one_rendered("SELECT element_at(MAP(make_array('a'), make_array(1)), 'z')").await,
+            "[]"
+        );
+        // A present key holding NULL is a one-element list, not `[]`.
+        assert_eq!(
+            one_rendered(
+                "SELECT array_length(element_at(MAP(make_array('a'), make_array(CAST(NULL AS BIGINT))), 'a'))"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            one_rendered(
+                "SELECT element_at(MAP(make_array(CAST(7 AS BIGINT)), make_array(70)), 7)"
+            )
+            .await,
+            "[70]"
+        );
+        // Same type as DataFusion's own map_extract.
+        assert_eq!(
+            one_rendered(
+                "SELECT arrow_typeof(element_at(MAP(make_array('a'), make_array(1)), 'a')) \
+                     = arrow_typeof(map_extract(MAP(make_array('a'), make_array(1)), 'a'))"
+            )
+            .await,
+            "true"
         );
     }
 

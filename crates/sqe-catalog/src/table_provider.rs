@@ -605,7 +605,7 @@ impl TableProvider for SqeTableProvider {
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         state: &'life1 dyn Session,
-        projection: Option<&'life2 Vec<usize>>,
+        projection: Option<&'life2 [usize]>,
         filters: &'life3 [Expr],
         limit: Option<usize>,
     ) -> futures::future::BoxFuture<'async_trait, DFResult<Arc<dyn ExecutionPlan>>>
@@ -616,7 +616,7 @@ impl TableProvider for SqeTableProvider {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        self.scan_impl(state, projection.map(Vec::as_slice), filters, limit, &[])
+        self.scan_impl(state, projection, filters, limit, &[])
     }
 
     // Same desugared form as `scan`: `ScanArgs` hands out its borrows with
@@ -979,7 +979,7 @@ mod scan_statistics_tests {
         let ctx = SessionContext::new();
 
         let plan = provider
-            .scan(&ctx.state(), Some(&vec![1]), &[], None)
+            .scan(&ctx.state(), Some(&[1]), &[], None)
             .await
             .unwrap();
         assert_eq!(plan.schema().fields().len(), 1);

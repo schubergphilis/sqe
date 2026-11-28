@@ -1303,8 +1303,11 @@ impl TrinoQueryExecutor for QueryHandlerAdapter {
         prepared_sql: &str,
         kind: sqe_trino_compat::protocol::DescribeKind,
     ) -> Result<Vec<arrow_array::RecordBatch>, sqe_core::SqeError> {
+        // Mark the request as Trino so the engine applies the Trino-only
+        // rewrites (see `sqe_sql::WireDialect`).
+        let session = session.clone().with_trino_protocol();
         self.handler
-            .describe_prepared(session, prepared_sql, kind)
+            .describe_prepared(&session, prepared_sql, kind)
             .await
     }
 }
@@ -1329,6 +1332,10 @@ impl QueryHandlerAdapter {
             classify_normalized, pre_parse_pipeline, SqlFrontDoor, StatementKind, UserSql,
             WireDialect,
         };
+        // Mark the request as Trino so the engine applies the Trino-only
+        // rewrites (see `sqe_sql::WireDialect`) on every path, including the
+        // time-travel text the server hands over unnormalized.
+        let session = &session.clone().with_trino_protocol();
 
         self.rate_limiter
             .check(&session.user.username)
@@ -3691,8 +3698,15 @@ token_endpoint = "http://127.0.0.1:1/token"
         assert_eq!(json["node"]["role"], "coordinator");
         assert_eq!(json["node"]["version"], "0.1.0");
         // The real linked version, never a literal that goes stale.
-        assert_eq!(json["node"]["datafusionVersion"], datafusion::DATAFUSION_VERSION);
-        assert!(datafusion::DATAFUSION_VERSION.starts_with("55."), "{}", datafusion::DATAFUSION_VERSION);
+        assert_eq!(
+            json["node"]["datafusionVersion"],
+            datafusion::DATAFUSION_VERSION
+        );
+        assert!(
+            datafusion::DATAFUSION_VERSION.starts_with("56."),
+            "{}",
+            datafusion::DATAFUSION_VERSION
+        );
         assert_eq!(json["serving"]["mode"], "mcp-only");
         assert_eq!(json["serving"]["flightSqlPort"], serde_json::Value::Null);
         assert_eq!(json["serving"]["mcp"]["authMode"], "anonymous");

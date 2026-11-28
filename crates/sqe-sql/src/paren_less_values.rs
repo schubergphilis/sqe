@@ -110,7 +110,7 @@ fn wrap_bare_values(sql: &str) -> Option<String> {
         if prepend.contains(&i) {
             out.push('(');
         }
-        out.push_str(&t.to_string());
+        crate::token_scan::push_token(&mut out, t);
         if append.contains(&i) {
             out.push(')');
         }

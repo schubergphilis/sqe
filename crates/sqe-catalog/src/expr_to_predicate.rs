@@ -464,13 +464,8 @@ mod tests {
     #[test]
     fn a_geospatial_column_is_not_pushed_down() {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        let geo = Field::new("g", DataType::LargeBinary, true).with_metadata(
-            [(
-                "ARROW:extension:name".to_string(),
-                "geoarrow.wkb".to_string(),
-            )]
-            .into(),
-        );
+        let geo = Field::new("g", DataType::LargeBinary, true)
+            .with_metadata([("ARROW:extension:name", "geoarrow.wkb")]);
         let schema = Schema::new(vec![Field::new("a", DataType::Int64, true), geo]);
         let wkb = Expr::Literal(ScalarValue::LargeBinary(Some(vec![1, 2])), None);
         let on_geo = binary(col("g"), Operator::Eq, wkb);

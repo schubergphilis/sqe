@@ -17,7 +17,6 @@ pub mod identifier_fields;
 pub mod insert_paren_query;
 pub mod json_arrow;
 pub mod lateral_alias;
-pub mod merge_star;
 pub mod metadata;
 pub mod nested_row_cast;
 pub mod object_tags;
@@ -64,7 +63,6 @@ pub use identifier_fields::{try_parse_identifier_fields, IdentifierFieldsDdl};
 pub use insert_paren_query::rewrite_insert_paren_query;
 pub use json_arrow::promote_lambda_arguments;
 pub use lateral_alias::inline_lateral_alias;
-pub use merge_star::{rewrite_merge_star, MERGE_STAR_MARKER};
 pub use metadata::{
     is_metadata_query, qualify_information_schema, reads_information_schema, update_type,
     UpdateType,
