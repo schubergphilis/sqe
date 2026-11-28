@@ -179,6 +179,20 @@
     },
     {
       "description": [
+        "apache/spark in docker-compose.spark.yml is held on 4.1 to match iceberg-spark-runtime-4.1,",
+        "the newest Iceberg Spark runtime. Spark 4.3.0 with that jar fails every statement with an",
+        "AbstractMethodError on splitStatements, so the Spark interop suite goes 0 of 31.",
+        "A bot cannot see this: the container starts and the readiness probe passes.",
+        "Move the image and spark.jars.packages together when Iceberg ships a newer runtime."
+      ],
+      "matchManagers": ["docker-compose"],
+      "matchFileNames": ["docker-compose.spark.yml"],
+      "matchPackageNames": ["apache/spark"],
+      "allowedVersions": "<4.2",
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": [
         "Postgres (Ranger quickstarts, test stack) is held within one major: 17.x since",
         "2026-09-25, moved by hand from end-of-life 13 with the volume name carrying the",
         "major so old volumes are left unmounted. Renovate keeps 17.x patched and may not",
