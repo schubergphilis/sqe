@@ -645,6 +645,7 @@ role before it serves any content.
 | `/readyz` | Open (no auth) |
 | `/api/v1/status` | Open (no auth); status and role only |
 | `/api/v1/status/detail` | Bearer + admin role |
+| `POST /api/v1/catalogs/refresh` | Bearer + admin role or `auth.refresh_roles` role |
 
 The three open endpoints serve Kubernetes liveness/readiness probes and load-balancer
 health checks. They must not require credentials.
@@ -657,6 +658,9 @@ gets a `403 Forbidden`. An empty `admin_roles` list is fail-closed: every caller
 receives `403`, because `has_admin_role` returns `false` when the configured list is
 empty. Operators must configure at least one role to grant anyone dashboard access.
 
+The catalog refresh hook also accepts a role from `auth.refresh_roles`. That role
+opens the refresh hook and no other route or statement. The list is empty by default.
+
 ### Audit behavior
 
 Dashboard access attempts produce an OCSF Authentication event (`kind: auth`).
@@ -667,7 +671,8 @@ Two cases produce an audit line:
   `username`, `roles`, and any `subject`/`email`/`groups` claims carried in the token.
 - **Admin role missing** (`403 Forbidden`): an `auth` event with `status: failure`,
   `error_type: DashboardAccessDenied`, and the actual principal named in
-  `actor.username` (not "unknown").
+  `actor.username` (not "unknown"). The message names the missing role:
+  `admin role required`, or `catalog refresh role required` on the refresh hook.
 
 One case does NOT produce an audit line:
 

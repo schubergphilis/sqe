@@ -101,6 +101,7 @@ pub async fn build_auth_chain(config: &AuthConfig) -> sqe_core::Result<AuthChain
                         role_mappings: HashMap::new(),
                         external: None,
                         admin_roles: Vec::new(),
+                        refresh_roles: Vec::new(),
                     };
                     let auth = Authenticator::new(&legacy_config).await?;
                     Arc::new(auth)
@@ -317,6 +318,7 @@ mod tests {
                 role_mappings: HashMap::new(),
                 external: None,
                 admin_roles: Vec::new(),
+                refresh_roles: Vec::new(),
             };
             let err = match build_auth_chain(&config).await {
                 Ok(_) => panic!("unsupported mTLS must fail before building a fallback chain"),
@@ -348,6 +350,7 @@ mod tests {
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
+            refresh_roles: Vec::new(),
         };
         let err = match build_auth_chain(&config).await {
             Ok(_) => panic!("aws_iam with validate_with_sts = false must fail at startup"),
@@ -382,6 +385,7 @@ mod tests {
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
+            refresh_roles: Vec::new(),
         };
 
         let chain = build_auth_chain(&config).await.expect("should build chain");
@@ -424,6 +428,7 @@ mod tests {
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
+            refresh_roles: Vec::new(),
         };
 
         let chain = build_auth_chain(&config).await.expect("should build chain");
@@ -465,6 +470,7 @@ mod tests {
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
+            refresh_roles: Vec::new(),
         };
 
         let chain = build_auth_chain(&config).await.expect("should build chain");
@@ -499,6 +505,7 @@ mod tests {
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
+            refresh_roles: Vec::new(),
         };
 
         let chain = build_auth_chain(&config).await.expect("should build chain");
@@ -596,6 +603,7 @@ mod tests {
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
+            refresh_roles: Vec::new(),
         };
 
         let chain = build_auth_chain(&config).await.expect("should build chain");

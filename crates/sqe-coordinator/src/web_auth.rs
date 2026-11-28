@@ -1,16 +1,20 @@
-//! Bearer + admin guard for the operator dashboard (`web_ui`) routes.
+//! Bearer + role guards for the health-port routes: the operator dashboard
+//! (`web_ui`), `/api/v1/status/detail` and the catalog refresh hook.
 //!
 //! This module provides:
-//! - `GuardReject` -- the two rejection reasons for the guard.
-//! - `bearer_admin_identity` -- pure async function that validates an
-//!   `Authorization: Bearer <token>` header, calls the auth provider, and
-//!   checks that the resulting identity holds an admin role. Fully testable
-//!   without an HTTP stack.
+//! - `GuardReject` -- the rejection reasons for the guard.
+//! - `RoleGate` -- which role a route requires: an admin role, or (for
+//!   `POST /api/v1/catalogs/refresh` only) a refresh role or an admin role.
+//! - `bearer_admin_identity` / `bearer_identity_for` -- pure async functions
+//!   that validate an `Authorization: Bearer <token>` header, call the auth
+//!   provider, and check the resulting identity against the gate. Fully
+//!   testable without an HTTP stack.
 //! - `BearerAdminState` -- a small trait that the axum middleware is generic
 //!   over. `HealthState` in `crates/sqe-server/src/main.rs` implements this trait, keeping
 //!   `HealthState` and all its construction sites in the binary.
-//! - `require_admin_bearer` -- the axum `from_fn_with_state` middleware that
-//!   gates the `web_ui` route group.
+//! - `require_admin_bearer` / `require_refresh_bearer` -- the axum
+//!   `from_fn_with_state` middleware for the admin routes and the refresh
+//!   hook.
 //!
 //! `/healthz`, `/readyz`, and `/api/v1/status` are NOT gated: they are
 //! attached to the router before the `route_layer` is applied.
@@ -42,8 +46,47 @@ pub enum GuardReject {
     RateLimited,
 }
 
+/// Which role a guarded route requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleGate {
+    /// An `[auth] admin_roles` role (dashboard, status detail).
+    Admin,
+    /// An `[auth] refresh_roles` or `admin_roles` role. Only
+    /// `POST /api/v1/catalogs/refresh` uses this gate.
+    CatalogRefresh,
+}
+
+impl RoleGate {
+    fn allows(self, auth_cfg: &sqe_core::config::AuthConfig, roles: &[String]) -> bool {
+        match self {
+            RoleGate::Admin => auth_cfg.has_admin_role(roles),
+            RoleGate::CatalogRefresh => auth_cfg.has_refresh_role(roles),
+        }
+    }
+
+    /// The 403 body and the audit failure message.
+    pub fn denied_message(self) -> &'static str {
+        match self {
+            RoleGate::Admin => "admin role required",
+            RoleGate::CatalogRefresh => "catalog refresh role required",
+        }
+    }
+}
+
 /// Validate an `Authorization: Bearer <token>` header against the bearer
 /// provider and require an admin role. Reuses `config.auth.has_admin_role`.
+#[allow(clippy::result_large_err)] // see `bearer_identity_for`
+pub async fn bearer_admin_identity(
+    provider: &Arc<dyn AuthProvider>,
+    auth_cfg: &sqe_core::config::AuthConfig,
+    header: Option<&str>,
+    peer_ip: Option<&str>,
+) -> Result<Identity, (GuardReject, Option<Identity>)> {
+    bearer_identity_for(RoleGate::Admin, provider, auth_cfg, header, peer_ip).await
+}
+
+/// Validate an `Authorization: Bearer <token>` header against the bearer
+/// provider and require the role `gate` names.
 ///
 /// Returns the authenticated `Identity` on success, or `(GuardReject, Option<Identity>)`
 /// on failure. The `Option<Identity>` carries the resolved identity when the
@@ -59,7 +102,8 @@ pub enum GuardReject {
 // only adds an allocation on the rejection path. The size is inherent to
 // returning an identity, not to the error shape.
 #[allow(clippy::result_large_err)]
-pub async fn bearer_admin_identity(
+pub async fn bearer_identity_for(
+    gate: RoleGate,
     provider: &Arc<dyn AuthProvider>,
     auth_cfg: &sqe_core::config::AuthConfig,
     header: Option<&str>,
@@ -78,7 +122,7 @@ pub async fn bearer_admin_identity(
         sqe_auth::AuthError::RateLimited => (GuardReject::RateLimited, None),
         _ => (GuardReject::Unauthorized, None),
     })?;
-    if auth_cfg.has_admin_role(&identity.roles) {
+    if gate.allows(auth_cfg, &identity.roles) {
         Ok(identity)
     } else {
         Err((GuardReject::Forbidden, Some(identity)))
@@ -146,6 +190,16 @@ pub fn dashboard_audit_event(
     result: &Result<Identity, (GuardReject, Option<Identity>)>,
     client_ip: Option<String>,
 ) -> Option<AuditEvent> {
+    guard_audit_event(RoleGate::Admin, result, client_ip)
+}
+
+/// [`dashboard_audit_event`] for any [`RoleGate`]: a Forbidden outcome names
+/// the role the route required.
+pub fn guard_audit_event(
+    gate: RoleGate,
+    result: &Result<Identity, (GuardReject, Option<Identity>)>,
+    client_ip: Option<String>,
+) -> Option<AuditEvent> {
     let (actor, outcome) = match result {
         Ok(identity) => {
             let actor = Actor::from_parts(
@@ -173,7 +227,7 @@ pub fn dashboard_audit_event(
             let outcome = Outcome::Failure {
                 error_type: Some("DashboardAccessDenied".into()),
                 error_code: None,
-                message: Some("admin role required".into()),
+                message: Some(gate.denied_message().into()),
             };
             (actor, outcome)
         }
@@ -183,7 +237,7 @@ pub fn dashboard_audit_event(
             let outcome = Outcome::Failure {
                 error_type: Some("DashboardAccessDenied".into()),
                 error_code: None,
-                message: Some("admin role required".into()),
+                message: Some(gate.denied_message().into()),
             };
             (actor, outcome)
         }
@@ -225,6 +279,27 @@ pub async fn require_admin_bearer<S>(
     request: Request,
     next: Next,
 ) -> Response
+where
+    S: BearerAdminState,
+{
+    require_bearer(RoleGate::Admin, state, request, next).await
+}
+
+/// [`require_admin_bearer`] for `POST /api/v1/catalogs/refresh`: an
+/// `[auth] refresh_roles` role is enough, as is an admin role. Attach it to
+/// that route only; a refresh role opens nothing else.
+pub async fn require_refresh_bearer<S>(
+    State(state): State<Arc<S>>,
+    request: Request,
+    next: Next,
+) -> Response
+where
+    S: BearerAdminState,
+{
+    require_bearer(RoleGate::CatalogRefresh, state, request, next).await
+}
+
+async fn require_bearer<S>(gate: RoleGate, state: Arc<S>, request: Request, next: Next) -> Response
 where
     S: BearerAdminState,
 {
@@ -283,7 +358,8 @@ where
             .map(|a| a.ip().to_string())
             .unwrap_or_else(|_| ip.to_string())
     });
-    let result = bearer_admin_identity(
+    let result = bearer_identity_for(
+        gate,
         provider,
         auth_cfg,
         header,
@@ -317,7 +393,7 @@ where
             state.note_dashboard_success();
             if state.should_emit_success_audit(&identity.user_id) {
                 if let Some(audit) = state.audit() {
-                    if let Some(event) = dashboard_audit_event(&result, client_ip.clone()) {
+                    if let Some(event) = guard_audit_event(gate, &result, client_ip.clone()) {
                         audit.log_event(event);
                     }
                 }
@@ -325,7 +401,7 @@ where
         }
         Err((GuardReject::Forbidden, _)) => {
             if let Some(audit) = state.audit() {
-                if let Some(event) = dashboard_audit_event(&result, client_ip.clone()) {
+                if let Some(event) = guard_audit_event(gate, &result, client_ip.clone()) {
                     audit.log_event(event);
                 }
             }
@@ -341,7 +417,7 @@ where
             (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
         }
         Err((GuardReject::Forbidden, _)) => {
-            (StatusCode::FORBIDDEN, "admin role required").into_response()
+            (StatusCode::FORBIDDEN, gate.denied_message()).into_response()
         }
         Err((GuardReject::RateLimited, _)) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -440,6 +516,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(id.roles, vec!["admin".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn refresh_role_passes_refresh_gate_only() {
+        let p: Arc<dyn sqe_auth::AuthProvider> = Arc::new(StubProvider {
+            roles: vec!["refresher".into()],
+            ok: true,
+        });
+        let mut cfg = auth_cfg(&["admin"]);
+        cfg.refresh_roles = vec!["refresher".into()];
+        let tok = Some("Bearer tok");
+        let r = bearer_identity_for(RoleGate::CatalogRefresh, &p, &cfg, tok, None).await;
+        assert!(r.is_ok(), "refresh role must pass the refresh gate");
+        let r = bearer_admin_identity(&p, &cfg, tok, None).await;
+        assert!(matches!(r, Err((GuardReject::Forbidden, Some(_)))));
+        // With no refresh_roles configured the same token is refused.
+        let r = bearer_identity_for(
+            RoleGate::CatalogRefresh,
+            &p,
+            &auth_cfg(&["admin"]),
+            tok,
+            None,
+        )
+        .await;
+        assert!(matches!(r, Err((GuardReject::Forbidden, Some(_)))));
+    }
+
+    #[test]
+    fn refresh_gate_forbidden_audit_names_the_refresh_role() {
+        let result: Result<sqe_auth::Identity, (GuardReject, Option<sqe_auth::Identity>)> =
+            Err((GuardReject::Forbidden, Some(non_admin_identity())));
+        let event = guard_audit_event(RoleGate::CatalogRefresh, &result, None).expect("event");
+        let s = serde_json::to_string(&event).unwrap();
+        assert!(s.contains("catalog refresh role required"), "{s}");
     }
 
     // Helper: write one event via `dashboard_audit_event`, flush, read back JSONL.

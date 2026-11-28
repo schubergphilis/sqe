@@ -113,7 +113,7 @@ are stable and safe to scrape directly:
 ## Admin endpoints
 
 Mutating endpoints on the same port sit behind the same bearer + admin gate as
-the dashboard. Unlike the dashboard, they are **always registered**, whether or
+the dashboard; the refresh endpoint also takes a narrower refresh role (below). Unlike the dashboard, they are **always registered**, whether or
 not `metrics.web_ui` is on: they are control-plane hooks, not part of the
 read-only UI, and coupling catalog invalidation to "dashboard enabled" made the
 hook silently unavailable on a default deployment. The gate fails closed, so
@@ -128,8 +128,25 @@ binds a Polaris catalog, so a new workspace catalog is queryable at once. A
 pure-SQL client that only needs to refresh its own view can instead run `CALL
 system.refresh_catalog_cache()` (see [CALL procedures](../sql-reference/procedures.md)).
 
+The caller that refreshes is usually a service account, and it does not need
+an admin role. List its role in `[auth] refresh_roles` and it may call the
+refresh endpoint and nothing else: the dashboard, `/api/v1/status/detail` and
+every admin statement still answer 403 for it. An admin role may refresh too.
+The list is empty by default, so it grants nothing until you set it.
+
+```toml
+[auth]
+refresh_roles = ["catalog-refresher"]
+```
+
+Set the list in the TOML file. Like `admin_roles`, it has no environment
+override of its own: `SQE_AUTH__REFRESH_ROLES__0` can only replace an entry
+that the file already lists. A refresh-role holder can drop every user's
+cached session, which costs a rebuild on each user's next query. It returns no
+data.
+
 ```bash
-# Global refresh (admin bearer required):
+# Global refresh (admin or refresh-role bearer required):
 curl -XPOST -H "Authorization: Bearer $ADMIN_TOKEN" \
   http://coordinator:9091/api/v1/catalogs/refresh
 

@@ -866,7 +866,8 @@ async fn dashboard() -> Response {
 ///
 /// `/api/v1/catalogs/refresh` is a control-plane hook, not part of the
 /// read-only dashboard, so on a coordinator it registers regardless of
-/// `web_ui`, with its own `require_admin_bearer` layer. It used to live inside
+/// `web_ui`, with its own `require_refresh_bearer` layer (an admin role or an
+/// `[auth] refresh_roles` role). It used to live inside
 /// the `web_ui` group, where `metrics.web_ui = false` (the default, and
 /// TOML-only -- there is no `SQE_METRICS__*` override) silently removed the
 /// route while `/healthz` kept answering 200 on the same port. An operator
@@ -883,15 +884,22 @@ fn build_health_router(state: Arc<HealthState>) -> Router {
     // also wires no `bearer_provider`, so it would answer a permanent 401 --
     // either way the route would be a lie on a worker. Keep it off there.
     // The full status payload rides the same guard for the same reason.
+    // The refresh hook takes an `[auth] refresh_roles` role as well as an
+    // admin one, so it gets its own layer; that role opens nothing else.
     let app = if state.role == "coordinator" {
-        let admin_hooks = Router::new()
+        let refresh_hook = Router::new()
             .route("/api/v1/catalogs/refresh", post(api_catalogs_refresh))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                sqe_coordinator::web_auth::require_refresh_bearer::<HealthState>,
+            ));
+        let admin_hooks = Router::new()
             .route("/api/v1/status/detail", get(cluster_status))
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 sqe_coordinator::web_auth::require_admin_bearer::<HealthState>,
             ));
-        open.merge(admin_hooks)
+        open.merge(refresh_hook).merge(admin_hooks)
     } else {
         open
     };
@@ -4458,10 +4466,14 @@ token_endpoint = "http://127.0.0.1:1/token"
                     scopes: vec![],
                     token_binding: None,
                 }),
-                "user-tok" => Ok(sqe_auth::Identity {
+                "user-tok" | "refresh-tok" => Ok(sqe_auth::Identity {
                     user_id: "user".into(),
                     display_name: "User".into(),
-                    roles: vec!["analyst".into()],
+                    roles: if token == "refresh-tok" {
+                        vec!["catalog-refresher".into()]
+                    } else {
+                        vec!["analyst".into()]
+                    },
                     subject: None,
                     email: None,
                     groups: vec![],
@@ -4487,6 +4499,7 @@ token_endpoint = "http://127.0.0.1:1/token"
         let mut auth_cfg: sqe_core::config::AuthConfig =
             toml::from_str("").expect("empty auth config");
         auth_cfg.admin_roles = vec!["sqe-admin".into()];
+        auth_cfg.refresh_roles = vec!["catalog-refresher".into()];
         Arc::new(HealthState {
             ready: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
@@ -4698,7 +4711,7 @@ token_endpoint = "http://127.0.0.1:1/token"
         }
     }
 
-    // ── POST /api/v1/catalogs/refresh (admin-gated) ────────────────────────
+    // ── POST /api/v1/catalogs/refresh (admin or refresh role) ──────────────
 
     #[tokio::test]
     async fn catalogs_refresh_no_token_is_401() {
@@ -4760,6 +4773,45 @@ token_endpoint = "http://127.0.0.1:1/token"
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    /// `[auth] refresh_roles`: the refresh hook answers 200, every other
+    /// guarded route still answers 403 for the same token.
+    #[tokio::test]
+    async fn refresh_role_opens_only_the_refresh_hook() {
+        use tower::ServiceExt;
+        let send = |method: &str, uri: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", "Bearer refresh-tok")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let app = build_health_router(make_guarded_state());
+        let resp = app
+            .clone()
+            .oneshot(send("POST", "/api/v1/catalogs/refresh"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        for uri in ["/api/v1/status/detail", "/api/v1/overview", "/"] {
+            let resp = app.clone().oneshot(send("GET", uri)).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN, "{uri}");
+        }
+        // The default deployment (`web_ui = false`) is the one that calls it.
+        let app = build_health_router(make_guarded_state_with_web_ui(false));
+        let resp = app
+            .clone()
+            .oneshot(send("POST", "/api/v1/catalogs/refresh"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let resp = app
+            .oneshot(send("GET", "/api/v1/status/detail"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
     // ── /api/v1/catalogs/refresh with the dashboard OFF ────────────────────
@@ -4851,7 +4903,7 @@ token_endpoint = "http://127.0.0.1:1/token"
 
     /// The guard must FAIL CLOSED when no auth provider is wired. This is the
     /// load-bearing invariant of registering the hook unconditionally: the
-    /// route is now present on every deployment, so `require_admin_bearer` is
+    /// route is now present on every deployment, so `require_refresh_bearer` is
     /// the only thing standing in front of it. A future refactor that made the
     /// guard fail open would expose a control-plane endpoint by default.
     #[tokio::test]

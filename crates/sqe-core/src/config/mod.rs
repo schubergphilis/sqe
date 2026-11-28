@@ -6192,6 +6192,7 @@ partial_progress_batch = 5
                 role_mappings: std::collections::HashMap::new(),
                 external: None,
                 admin_roles: default_admin_roles(),
+                refresh_roles: Vec::new(),
             },
             catalog: CatalogConfig {
                 catalog_url: "https://polaris.example.com".to_string(),
@@ -9290,6 +9291,33 @@ audience = "polaris"
         let auth = auth_with_admin_roles(vec!["service_admin"]);
         let caller_roles = vec!["SERVICE_ADMIN".to_string()];
         assert!(!auth.has_admin_role(&caller_roles));
+    }
+
+    #[test]
+    fn refresh_role_grants_refresh_but_not_admin() {
+        let mut auth = auth_with_admin_roles(vec!["service_admin"]);
+        auth.refresh_roles = vec!["catalog_refresher".to_string()];
+        let caller_roles = vec!["catalog_refresher".to_string()];
+        assert!(auth.has_refresh_role(&caller_roles));
+        assert!(!auth.has_admin_role(&caller_roles));
+        // An admin may refresh too; a role in neither list may not.
+        assert!(auth.has_refresh_role(&["service_admin".to_string()]));
+        assert!(!auth.has_refresh_role(&["analyst".to_string()]));
+    }
+
+    #[test]
+    fn refresh_roles_default_empty_grants_nothing() {
+        let auth: AuthConfig = toml::from_str("").expect("empty auth config");
+        assert!(auth.refresh_roles.is_empty());
+        assert!(!auth.has_refresh_role(&["catalog_refresher".to_string()]));
+        assert!(!auth.has_refresh_role(&[]));
+    }
+
+    #[test]
+    fn refresh_roles_parse_from_toml() {
+        let auth: AuthConfig = toml::from_str(r#"refresh_roles = ["refresher"]"#).unwrap();
+        assert!(auth.has_refresh_role(&["refresher".to_string()]));
+        assert!(!auth.has_admin_role(&["refresher".to_string()]));
     }
 
     fn coord_with_secret(secret: &str) -> CoordinatorConfig {

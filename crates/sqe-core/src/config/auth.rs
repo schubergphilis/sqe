@@ -371,6 +371,12 @@ pub struct AuthConfig {
     /// `["service_admin", "catalog_admin"]`.
     #[serde(default = "default_admin_roles")]
     pub admin_roles: Vec<String>,
+    /// Roles that may call `POST /api/v1/catalogs/refresh` and nothing
+    /// else: no admin statement, no dashboard, no other admin route. For a
+    /// control-plane service account that only needs to tell SQE a catalog
+    /// changed. An `admin_roles` role may refresh as well. Default: empty.
+    #[serde(default)]
+    pub refresh_roles: Vec<String>,
 }
 
 pub(super) fn default_admin_roles() -> Vec<String> {
@@ -410,6 +416,16 @@ impl AuthConfig {
             .iter()
             .any(|r| self.admin_roles.iter().any(|admin| admin == r))
     }
+
+    /// Returns `true` if the given roles may refresh the catalog caches:
+    /// an `admin_roles` role or a `refresh_roles` role. Grants nothing
+    /// beyond the refresh endpoint.
+    pub fn has_refresh_role(&self, roles: &[String]) -> bool {
+        self.has_admin_role(roles)
+            || roles
+                .iter()
+                .any(|r| self.refresh_roles.iter().any(|refresh| refresh == r))
+    }
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -437,6 +453,8 @@ impl std::fmt::Debug for AuthConfig {
                     .as_ref()
                     .map(|e| format!("issuer={}", e.issuer)),
             )
+            .field("admin_roles", &self.admin_roles)
+            .field("refresh_roles", &self.refresh_roles)
             .finish()
     }
 }
