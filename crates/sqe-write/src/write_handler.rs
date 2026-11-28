@@ -14340,6 +14340,7 @@ s3_path_style = true
         mod format_version;
         mod schema_tag_projection;
         mod shape_replace;
+        mod tag_audit;
         mod tag_guard;
 
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};

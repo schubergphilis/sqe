@@ -337,6 +337,7 @@ impl StreamFinalizer {
             query_id: Some(self.query_id.to_string()),
             transaction: None,
             session: Some(self.scope.clone()),
+            tag_change: None,
             integrity: Default::default(),
         });
     }

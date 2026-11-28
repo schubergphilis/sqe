@@ -253,6 +253,7 @@ fn refuse(gate: &Gate, session: &Session, client_ip: Option<&str>, reason: &str)
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         });
     }

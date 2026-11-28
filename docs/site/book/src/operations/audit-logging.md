@@ -188,6 +188,7 @@ to an OCSF class before writing. The mapping is fixed at the kind level.
 | `session` | Authorize Session | 3003 | Identity & Access Management | 3 |
 | `grant` | Account Change | 3001 | Identity & Access Management | 3 |
 | `admin_ddl` | Entity Management | 3004 | Identity & Access Management | 3 |
+| `tag_change` | Entity Management | 3004 | Identity & Access Management | 3 |
 
 A policy denial (`policy_decision` kind with `Failure` outcome) maps to class 6005 with
 `status_id = 2`. This lets SIEM tools correlate policy denials alongside normal query
@@ -392,6 +393,7 @@ OCSF spool and OCSF file.
 | Result-cache hits (buffered path, `[query_cache] enabled`) | OCSF file + native sink | Same success record as the run that filled the entry |
 | Statements that fail at parse or planning (Flight SQL, Trino HTTP, streaming and buffered) | OCSF file + native sink | Failed `query` record (`status_id` 2); `statement_type` `unknown` when the SQL does not parse |
 | Transaction start and end (SQL `START TRANSACTION`, Trino HTTP) | OCSF file + native sink | `transaction` record; details under `unmapped.transaction` |
+| Tag writes (column, table, schema and catalog tags, masking policies, the tag table properties) | OCSF file + native sink | One `tag_change` record per changed object; details under `unmapped.tag_change` |
 
 A transaction writes two `transaction` records besides the records of its
 statements. The first goes out when the transaction's first statement runs, with
@@ -410,6 +412,52 @@ session id, groups or client address, because a transaction outlives the
 request that opened it and the coordinator ends some on its own (idle timeout,
 lifetime, shutdown). A transaction that ends without running a statement
 started nothing and writes no `transaction` record.
+
+### Tag changes
+
+A statement that changes tags writes its usual statement record and, once the
+change is committed, one `tag_change` record for each object whose tags
+changed. The statements are `SET TAGS` and `UNSET TAGS` on columns, the same on
+a table, schema or catalog, `SET` and `UNSET MASKING POLICY`, and `SET
+TBLPROPERTIES` on `sqe.column-tags` or `sqe.table-tags`. Their statement
+records carry the `statement_type` values `settags`, `setobjecttags`,
+`setmaskingpolicy` and `altertableprops`. Those labels are fixed, so a consumer
+can key on them.
+
+The `tag_change` record holds the actor, the object and the tags before and
+after:
+
+```json
+"tag_change": {
+  "scope": "column",
+  "source": "statement",
+  "action": "tag",
+  "catalog": "lake",
+  "namespace": ["sales"],
+  "table": "orders",
+  "column": "email",
+  "before": {},
+  "after": {"pii": "email"}
+}
+```
+
+`scope` is `column`, `table`, `schema` or `catalog`. `source` is `statement`
+for the tag statements and `property` for `SET TBLPROPERTIES`. `action` is
+`untag` when the write only removed tags, `tag` otherwise. A key-only tag has a
+`null` value. Column and table records also list the table under `resources`.
+
+The record carries no statement text. It joins to its statement record by
+`trace_id` and `session_id`. A refused write and a write that changes nothing
+write no `tag_change` record. A write that was committed while its statement
+still failed (the Ranger projection failed and so did the rollback) writes its
+record with `status_id` 2 and the statement's error.
+
+Some paths rewrite tags without a `tag_change` record in this release: `DROP
+COLUMN` and `RENAME COLUMN` carrying a column's tags along, `CREATE TABLE AS`
+with tag properties, and a schema change that re-keys column tags. Their
+statement records are written as usual.
+
+### Legacy entries and cache hits
 
 Secret-bearing statements keep the redacted legacy path. The entry is redacted
 once, before it is queued, so bearer tokens and catalog credentials embedded in the

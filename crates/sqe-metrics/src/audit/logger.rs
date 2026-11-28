@@ -214,6 +214,7 @@ impl From<AuditEntry> for AuditEvent {
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         }
     }
@@ -729,6 +730,7 @@ fn audit_resume_event(reason: &str) -> AuditEvent {
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: Integrity::default(),
     }
 }

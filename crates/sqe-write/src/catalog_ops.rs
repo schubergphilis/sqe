@@ -15,6 +15,7 @@ use tracing::{error, info};
 use sqe_catalog::schema_tags::SchemaTagState;
 use sqe_catalog::{SessionCatalog, TableMetadataCache};
 use sqe_core::json_columns::JsonColumnChange;
+use sqe_core::object_tags::TABLE_PROP_KEY;
 use sqe_core::{Session, SqeConfig, SqeError, SqeErrorCode};
 use sqe_sql::{BranchRetention, IdentifierFieldsDdl, PartitionEvolution, RefDdl, TableRef};
 use tracing::instrument;
@@ -39,6 +40,7 @@ use sqe_core::column_tags::{self, ColumnTagMap};
 use sqe_policy::tag_conflict_guard::TagConflictGuard;
 
 pub mod object_tags;
+pub mod tag_audit;
 mod tag_projection;
 
 pub(crate) use tag_projection::table_tag_keys;
@@ -88,6 +90,8 @@ pub struct CatalogOps {
     metrics: Option<Arc<sqe_metrics::MetricsRegistry>>,
     /// The projector came from `with_tag_projector`; `with_metrics` keeps it.
     projector_injected: bool,
+    /// Told about every committed tag write (`tag_audit`); `None` reports none.
+    tag_write_sink: Option<Arc<dyn tag_audit::TagWriteSink>>,
 }
 
 /// A table's live `sqe.column-tags`, or why it does not parse as a tag map.
@@ -106,6 +110,7 @@ impl CatalogOps {
             fixed_catalog: None,
             metrics: None,
             projector_injected: false,
+            tag_write_sink: None,
         }
     }
 
@@ -1827,19 +1832,20 @@ impl CatalogOps {
 
         // Held across the re-check, the commit and the Ranger projection;
         // `set_column_tags` takes the same lock for its read-merge-commit.
-        let checked = authorised_tag_columns.is_some()
-            || conflict_guard.is_some()
-            || self.tag_projector.enabled();
+        // Taken for any tag key, so the audit sees the tags it replaces.
         // Both maps are read by field id against the schema checked, so the
         // commit pins it (#920).
         let mut checked_schema_id = None;
+        let table_tags_after = updates.get(TABLE_PROP_KEY).cloned();
+        let column_tags_written = updates.contains_key(TAG_PROP_KEY);
         let tag_lock = match updates.get(TAG_PROP_KEY) {
-            Some(raw) if checked => {
+            raw if raw.is_some() || table_tags_after.is_some() => {
                 let table_lock = self.table_lock_for(&table_ident);
                 let held = table_lock.lock_owned().await;
-                if let Some((store, user, ns)) =
-                    authorised_tag_columns.and_then(|a| a.schema_use.as_ref())
-                {
+                // Only a column tag write is checked; a table tag write takes
+                // the lock for the audit's before value alone.
+                let guard = authorised_tag_columns.filter(|_| raw.is_some());
+                if let Some((store, user, ns)) = guard.and_then(|a| a.schema_use.as_ref()) {
                     // A store error grants nothing.
                     if !store.grants_schema_use(user, ns).await.unwrap_or(false) {
                         return Err(SqeError::Catalog(format!(
@@ -1850,10 +1856,10 @@ impl CatalogOps {
                 let table = session_catalog.load_table_for_write(&table_ident).await?;
                 let metadata = table.metadata();
                 let (properties, schema) = (metadata.properties(), metadata.current_schema());
-                checked_schema_id = Some(schema.schema_id());
+                checked_schema_id = raw.map(|_| schema.schema_id());
                 let live = match applied_column_tag_entries(properties, schema) {
                     Ok(live) => live,
-                    Err(_) if authorised_tag_columns.is_none() => ColumnTagMap::new(),
+                    Err(_) if guard.is_none() => ColumnTagMap::new(),
                     Err(e) => {
                         return Err(SqeError::Catalog(format!(
                             "403 Forbidden: {TAG_PROP_KEY} on '{table_ident}' is not a tag map \
@@ -1866,22 +1872,24 @@ impl CatalogOps {
                 // recorded with. A changed map is read by name (#920).
                 let mut after = properties.clone();
                 after.extend(updates.clone());
-                let wanted = match sqe_core::column_tags::parse(raw)
-                    .and_then(|_| applied_column_tag_entries(&after, schema))
-                {
-                    Ok(wanted) => Some(wanted),
+                let wanted = match raw.map(|r| {
+                    column_tags::parse(r).and_then(|_| applied_column_tag_entries(&after, schema))
+                }) {
+                    // A table tag write leaves the column tags as they are.
+                    None => None,
+                    Some(Ok(wanted)) => Some(wanted),
                     // An unrestricted writer may store a value that is not a
                     // tag map; reads of it deny everything (#840), so it
                     // creates no policy conflict to check.
-                    Err(_) if authorised_tag_columns.is_none() => None,
-                    Err(e) => {
+                    Some(Err(_)) if guard.is_none() => None,
+                    Some(Err(e)) => {
                         return Err(SqeError::Catalog(format!(
                             "403 Forbidden: {TAG_PROP_KEY} must be a JSON object of column to \
                              tag list ({e})"
                         )))
                     }
                 };
-                if let (Some(authorised), Some(wanted)) = (authorised_tag_columns, &wanted) {
+                if let (Some(authorised), Some(wanted)) = (guard, &wanted) {
                     let mut unauthorised = changed_tag_columns(&live, wanted);
                     unauthorised.retain(|c| !authorised.changed.contains(c));
                     let mut removed = removed_tag_columns(&live, wanted);
@@ -1899,14 +1907,15 @@ impl CatalogOps {
                     let (before, after) = (column_tags::keys(&live), column_tags::keys(wanted));
                     guard.check(&before, &after).await?;
                 }
-                Some((held, live, wanted))
+                let table_tags_before = properties.get(TABLE_PROP_KEY).cloned();
+                Some((held, live, wanted, table_tags_before))
             }
             _ => None,
         };
         // The tag change Ranger gets (#928): `(before, in flight, after)`. A
         // value that is not a tag map is not projected, as on load.
         let projection = match &tag_lock {
-            Some((_, live, Some(wanted))) if self.tag_projector.enabled() => {
+            Some((_, live, Some(wanted), _)) if self.tag_projector.enabled() => {
                 let (before, after) = (column_tags::keys(live), column_tags::keys(wanted));
                 let during = union_tag_keys(&before, &after);
                 Some((before, during, after))
@@ -2003,6 +2012,20 @@ impl CatalogOps {
             }
         }
         committed?;
+        if let Some((_, live, wanted, table_tags_before)) = &tag_lock {
+            let target = tag_audit::TagTarget::table(planner, &table_ident);
+            let table_tags = table_tags_after
+                .as_deref()
+                .map(|a| (table_tags_before.as_deref(), a));
+            // Not written: the column tags stay as they were.
+            let wanted = if column_tags_written {
+                wanted.as_ref()
+            } else {
+                Some(live)
+            };
+            let writes = target.property_writes(live, wanted, table_tags);
+            self.record_tag_writes(session, &writes, None);
+        }
         drop(tag_lock);
 
         // No metadata-cache eviction here: `commit_schema_update` now evicts
@@ -2247,12 +2270,17 @@ impl CatalogOps {
         // are visible to all users immediately. Still under `_guard`, so the
         // next serialized writer's `load_table` sees the fresh map.
         self.invalidate_table_all_tokens(&table_ident).await;
+        let catalog = self.planner_catalog(session, catalog_qualifier(&object_name));
+        let writes = tag_audit::TagTarget::table(catalog.clone(), &table_ident).column_writes(
+            tag_audit::TagSource::Statement,
+            &current,
+            &new_map,
+        );
 
         // Project into Ranger's tag store so OTHER engines see the association.
         // Still under `_guard`: the rollback below is part of the read-modify-write
         // sequence the lock protects.
         if self.tag_projector.enabled() {
-            let catalog = self.planner_catalog(session, catalog_qualifier(&object_name));
             if let Err(project_err) = self
                 .project_tags(&catalog, &table_ident, &current, &new_map)
                 .await
@@ -2279,7 +2307,8 @@ impl CatalogOps {
                     }
                     Err(revert_err) => {
                         self.invalidate_table_all_tokens(&table_ident).await;
-                        return Err(SqeError::with_code(
+                        // The tags stay committed: audited, as a failure.
+                        let err = SqeError::with_code(
                             SqeErrorCode::ExecutionFailed,
                             format!(
                                 "column tags were committed, the Ranger projection failed \
@@ -2290,11 +2319,14 @@ impl CatalogOps {
                              Ranger is reachable: the projection is idempotent and the \
                              property already carries the tag, so a repeat converges."
                             ),
-                        ));
+                        );
+                        self.record_tag_writes(session, &writes, Some(&err));
+                        return Err(err);
                     }
                 }
             }
         }
+        self.record_tag_writes(session, &writes, None);
         Ok(())
     }
 

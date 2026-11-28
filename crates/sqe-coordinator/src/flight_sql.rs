@@ -756,6 +756,7 @@ impl SqeFlightSqlService {
                 query_id: None,
                 transaction: None,
                 session: None,
+                tag_change: None,
                 integrity: sqe_metrics::audit::Integrity::default(),
             };
             audit.log_event(event);
@@ -798,6 +799,7 @@ impl SqeFlightSqlService {
                 query_id: None,
                 transaction: None,
                 session: None,
+                tag_change: None,
                 integrity: sqe_metrics::audit::Integrity::default(),
             };
             audit.log_event(event);

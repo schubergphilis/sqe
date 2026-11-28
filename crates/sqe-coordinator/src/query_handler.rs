@@ -546,6 +546,11 @@ impl QueryHandler {
         if let Some(ref m) = metrics {
             catalog_ops = catalog_ops.with_metrics(Arc::clone(m));
         }
+        if let Some(ref a) = audit {
+            let sink =
+                crate::tag_write_audit::AuditTagWriteSink::new(Arc::clone(a), config.clone());
+            catalog_ops = catalog_ops.with_tag_write_sink(Arc::new(sink));
+        }
         let mut write_handler = WriteHandler::new(config.clone())
             .with_catalog_discovery(Arc::new(crate::session_context::PolarisCatalogDiscovery));
         if let Some(ref m) = metrics {

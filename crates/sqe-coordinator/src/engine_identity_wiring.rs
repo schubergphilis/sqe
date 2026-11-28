@@ -235,6 +235,7 @@ impl ClientCredentialsToken {
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         });
     }
@@ -340,6 +341,7 @@ fn discovery_proof_event(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: Integrity::default(),
     }
 }
@@ -407,6 +409,7 @@ impl EngineAudit for SessionEngineAudit {
             query_id: None,
             transaction: None,
             session: None,
+            tag_change: None,
             integrity: Integrity::default(),
         });
     }

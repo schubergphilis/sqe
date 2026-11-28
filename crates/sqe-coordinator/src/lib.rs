@@ -66,6 +66,7 @@ pub mod streaming;
 pub(crate) mod suggest_bloom;
 pub(crate) mod system_runtime;
 pub use sqe_write::table_health;
+pub(crate) mod tag_write_audit;
 pub(crate) mod ticket_credentials;
 pub mod tls;
 pub mod transport;
@@ -200,6 +201,7 @@ pub fn maybe_warn_superdebug(
         query_id: None,
         transaction: None,
         session: None,
+        tag_change: None,
         integrity: sqe_metrics::audit::Integrity::default(),
     };
     audit.log_event(event);

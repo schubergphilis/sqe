@@ -22,6 +22,8 @@ use tracing::info;
 
 use crate::tag_load_observer::{schema_key, schema_lock_key};
 
+use super::tag_audit::{TagScope, TagSource, TagTarget};
+
 use super::{
     catalog_qualifier, keyed_lock, namespace_without_catalog, parse_object_name,
     resolve_table_ident, resolve_target_catalog, schema_catalog_qualifier, CatalogOps,
@@ -114,11 +116,28 @@ impl CatalogOps {
             "Authoring catalog tags"
         );
         let on = format!("catalog '{catalog}'");
+        // A version conflict calls the closure again on the re-read value;
+        // the last call's pair is the one committed.
+        let last = std::sync::Mutex::new(None);
         session_catalog
             .update_catalog_property(CATALOG_PROP_KEY, |raw| {
-                next_tags(raw, stmt, CATALOG_PROP_KEY, &on).map(Some)
+                let json = next_tags(raw, stmt, CATALOG_PROP_KEY, &on)?;
+                let pair = (raw.map(str::to_string), json.clone());
+                *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+                Ok(Some(json))
             })
-            .await
+            .await?;
+        let last = last.into_inner().unwrap_or_else(|e| e.into_inner());
+        let audited = last.and_then(|(before, after)| {
+            TagTarget::object(catalog.clone(), Vec::new()).object_write(
+                TagScope::Catalog,
+                TagSource::Statement,
+                before.as_deref(),
+                Some(&after),
+            )
+        });
+        self.record_tag_writes(session, Vec::from_iter(audited).as_slice(), None);
+        Ok(())
     }
 
     async fn set_table_tags(
@@ -146,6 +165,11 @@ impl CatalogOps {
             .get(TABLE_PROP_KEY)
             .map(String::as_str);
         let json = next_tags(raw, stmt, TABLE_PROP_KEY, &format!("table '{table_ident}'"))?;
+        let audited = TagTarget::table(
+            self.planner_catalog(session, catalog_qualifier(&object_name)),
+            &table_ident,
+        )
+        .object_write(TagScope::Table, TagSource::Statement, raw, Some(&json));
         info!(
             username = %session.user.username,
             table = %table_ident,
@@ -195,6 +219,7 @@ impl CatalogOps {
         // Every user's cached metadata, under the lock, so the next writer
         // and every reader see the new list.
         self.invalidate_table_all_tokens(&table_ident).await;
+        self.record_tag_writes(session, Vec::from_iter(audited).as_slice(), None);
         if let Some((catalog, before, after)) = &projection {
             if before.iter().any(|k| !after.contains(k)) {
                 // Add-or-update replaces the resource's tags, so a non-empty
@@ -245,6 +270,11 @@ impl CatalogOps {
             .map(String::as_str);
         let on = format!("schema '{}'", namespace.join("."));
         let json = next_tags(raw, stmt, SCHEMA_PROP_KEY, &on)?;
+        let audited = TagTarget::object(
+            self.planner_catalog(session, schema_catalog_qualifier(&object_name)),
+            namespace.clone().inner(),
+        )
+        .object_write(TagScope::Schema, TagSource::Statement, raw, Some(&json));
         info!(
             username = %session.user.username,
             namespace = ?namespace,
@@ -313,6 +343,7 @@ impl CatalogOps {
                 HashMap::from([(SCHEMA_PROP_KEY.to_string(), json)]),
             )
             .await?;
+        self.record_tag_writes(session, Vec::from_iter(audited).as_slice(), None);
         if let Some((catalog, _, after)) = &projection {
             if !same_set(&during, after) {
                 let prev = if after.is_empty() { &during[..] } else { &[] };
