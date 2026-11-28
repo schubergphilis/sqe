@@ -2449,21 +2449,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-iceberg"
-version = "0.10.1"
-dependencies = [
- "async-trait",
- "dashmap",
- "datafusion",
- "futures",
- "iceberg",
- "parquet",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "datafusion-macros"
 version = "56.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3882,6 +3867,22 @@ dependencies = [
  "sqlx",
  "strum 0.27.2",
  "tracing",
+]
+
+[[package]]
+name = "iceberg-datafusion"
+version = "0.12.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "dashmap",
+ "datafusion",
+ "futures",
+ "iceberg",
+ "parquet",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -7056,7 +7057,6 @@ dependencies = [
  "datafusion",
  "datafusion-expr",
  "datafusion-functions-json",
- "datafusion-iceberg",
  "datasketches",
  "flate2",
  "futures",
@@ -7068,6 +7068,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-catalog-s3tables",
  "iceberg-catalog-sql",
+ "iceberg-datafusion",
  "iceberg-storage-opendal",
  "moka",
  "object_store",
@@ -7119,9 +7120,9 @@ dependencies = [
  "clap",
  "datafusion",
  "datafusion-functions-json",
- "datafusion-iceberg",
  "iceberg",
  "iceberg-catalog-sql",
+ "iceberg-datafusion",
  "predicates",
  "rpassword",
  "rustyline",

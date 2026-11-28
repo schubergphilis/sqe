@@ -2319,8 +2319,7 @@ impl EmbeddedClient {
         let provider = datafusion_iceberg::IcebergStaticTableProvider::try_new_from_table_snapshot(
             iceberg_table,
             snapshot_id,
-        )
-        .await?;
+        )?;
         let n = NEXT_ALIAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let alias = format!("__sqe_ver_{n}");
         self.ctx.register_table(

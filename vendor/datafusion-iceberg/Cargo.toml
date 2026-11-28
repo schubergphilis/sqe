@@ -16,11 +16,12 @@
 # under the License.
 
 [workspace]
-# SQE vendored subset of apache/datafusion-iceberg @ b12e9871 (2026-09-24),
-# unmodified apart from pointing `iceberg` at SQE's vendored iceberg-rust.
-# sqllogictest and playground are not vendored.
+# SQE vendored subset of apache/datafusion-iceberg @ 73fc3bb (2026-11-26),
+# with `iceberg` pointed at SQE's vendored iceberg-rust. sqllogictest and
+# playground are not vendored; test-tools is, for the crate's own tests.
 members = [
     "crates/datafusion",
+    "crates/test-tools",
 ]
 resolver = "2"
 
@@ -29,14 +30,15 @@ edition = "2024"
 homepage = "https://datafusion.apache.org"
 license = "Apache-2.0"
 repository = "https://github.com/apache/datafusion-iceberg"
-version = "0.10.1"
+version = "0.12.0"
 
 [workspace.dependencies]
 anyhow = "1.0.72"
 async-trait = "0.1.89"
 datafusion = "56.0.0"
 datafusion-cli = "56.0.0"
-datafusion-iceberg = { path = "crates/datafusion" }
+iceberg-datafusion = { path = "crates/datafusion" }
+iceberg-datafusion-test-tools = { path = "crates/test-tools" }
 datafusion-sqllogictest = "56.0.0"
 iceberg = { path = "../iceberg-rust/crates/iceberg" }
 iceberg-catalog-rest = { path = "../iceberg-rust/crates/catalog/rest" }

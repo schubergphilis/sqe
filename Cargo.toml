@@ -109,8 +109,10 @@ iceberg-storage-opendal = { path = "vendor/iceberg-rust/crates/storage/opendal",
 # builds pass `--no-default-features --features rest` on sqe-catalog.
 iceberg-catalog-rest = { path = "vendor/iceberg-rust/crates/catalog/rest" }
 # DataFusion integration: apache/datafusion-iceberg (split out of
-# iceberg-rust on 2026-09-17, not published). Vendored unmodified.
-datafusion-iceberg = { path = "vendor/datafusion-iceberg/crates/datafusion" }
+# iceberg-rust on 2026-09-17, not published). Upstream renamed the package
+# to `iceberg-datafusion`; SQE keeps the `datafusion_iceberg` crate name.
+# SQE patches are listed in vendor/datafusion-iceberg/README.md.
+datafusion-iceberg = { package = "iceberg-datafusion", path = "vendor/datafusion-iceberg/crates/datafusion" }
 # Optional catalog backends, vendored from upstream apache/iceberg-rust
 # v0.9.0 alongside the RisingWave fork. Gated by cargo features in
 # sqe-catalog so a default REST-only build does not pull in AWS SDK,

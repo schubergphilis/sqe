@@ -18,13 +18,16 @@
 mod catalog;
 pub use catalog::*;
 
+mod config;
+pub use config::{IcebergDataFusionConfig, IcebergExecutionConfig};
+
 mod error;
 pub use error::*;
 
-pub mod physical_plan;
-mod schema;
-pub mod table;
-pub use table::table_provider_factory::IcebergTableProviderFactory;
-pub use table::*;
-
-pub(crate) mod task_writer;
+pub mod metadata;
+pub mod read;
+pub mod table_provider;
+pub use table_provider::{
+    IcebergCatalogTableProvider, IcebergStaticTableProvider, IcebergTableProviderFactory,
+};
+pub mod write;
