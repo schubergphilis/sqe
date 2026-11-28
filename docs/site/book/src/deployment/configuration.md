@@ -37,7 +37,7 @@ session_context_cache_ttl_secs = 60  # Per-user SessionContext cache TTL. Also t
                                 # passive backstop for catalog-set discovery: a
                                 # catalog created/rebound out-of-band appears within
                                 # this window. POST /api/v1/catalogs/refresh (health
-                                # port, admin) is the instant path. Lower = fresher
+                                # port, admin or refresh role) is the instant path. Lower = fresher
                                 # catalogs, more session rebuilds under concurrency.
 ticket_signing_key_file = ""        # Path to Ed25519 PKCS#8 private key for signing scan tickets
                                 # Empty: generate ephemeral key at boot (multi-coordinator needs this set).

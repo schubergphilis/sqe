@@ -414,7 +414,7 @@ A longer TTL needs a way to drop an entry when a table changes outside SQE. Thre
 
 - `CALL system.refresh_catalog_cache(table => 'glue.db.t')` drops that table's manifest, `schema => 'glue.db'` drops the database's; both also drop the caller's own session view, as the bare call always did. No privilege needed, and the cost is bounded by the scope named.
 - The MCP tool `refresh_metadata` is the same call with `catalog`, `schema` and `table` arguments, rate-limited per scope so a looping assistant cannot flood the metastore. A not-found answer from `list_tables`, `describe_table`, `get_table_ddl` or `sample_rows` ends with a hint to call it once.
-- `POST /api/v1/catalogs/refresh` (admin) drops every Hive manifest alongside the session and REST-catalog caches, for the out-of-band rebind case.
+- `POST /api/v1/catalogs/refresh` (admin or refresh role) drops every Hive manifest alongside the session and REST-catalog caches, for the out-of-band rebind case.
 
 
 ### The partition index is refreshed for you
