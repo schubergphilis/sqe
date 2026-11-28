@@ -623,16 +623,24 @@ mod tests {
         // the assertion.
     }
 
+    /// A fresh store directory per call. The clock alone is not unique:
+    /// macOS reports time in microseconds, and nextest starts each test in
+    /// its own process, so two tests could share a directory and see each
+    /// other's secrets. The process id and a per-process counter separate
+    /// them, and `create_dir` fails rather than reuse a directory.
     fn temp_secrets_dir() -> std::path::PathBuf {
-        // nosemgrep: opt.aikido.semgrep-rules.rust.lang.security.temp-dir -- test-only store dir holding fixture secrets, nanosecond-suffixed
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // nosemgrep: opt.aikido.semgrep-rules.rust.lang.security.temp-dir -- test-only store dir holding fixture secrets, unique per process and call
         let dir = std::env::temp_dir().join(format!(
-            "sqe-secrets-test-{}",
+            "sqe-secrets-test-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         dir
     }
 
