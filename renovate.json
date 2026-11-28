@@ -99,6 +99,16 @@
     },
     {
       "description": [
+        "DataFusion 56 depends on sqlparser 0.63, and SQE hands sqlparser AST types to DataFusion, so a standalone sqlparser minor bump creates two incompatible copies (the 0.64 proposal left in !1909 after !2001).",
+        "Keep 0.63 patch updates enabled. Lift this bound together with the DataFusion release that moves to the next sqlparser minor."
+      ],
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["sqlparser"],
+      "allowedVersions": "<0.64",
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": [
         "reqwest_legacy is the renamed reqwest 0.12 that the vendored iceberg-catalog-rest still",
         "builds on (vendor/iceberg-rust pins reqwest 0.12.12); SQE's own reqwest is 0.13. Cargo",
         "refuses two dependencies that resolve to the SAME crate version under different names",
