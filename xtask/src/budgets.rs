@@ -1,42 +1,36 @@
 //! `cargo xtask budgets`: size and structure budgets for the workspace.
 //!
 //! Build time and crate size here were brought down several times and grew
-//! back each time, because nothing held the result: `sqe-coordinator` was 35K
-//! lines in June 2026 and, counting `sqe-write` that was split out of it, 93K
-//! in November; three source files passed 12K lines,
-//! and a dependency edge that had been cut on purpose could return in any
+//! back each time, because nothing held the result: a dependency edge that had been cut on purpose could return in any
 //! merge request without anyone being asked. This command turns those numbers
 //! into budgets that live in `.config/budgets.json` and are checked on every
 //! merge request without compiling anything.
 //!
 //! What is budgeted:
 //!
-//! - lines per source file under `crates/*/src` (a default ceiling, plus one
-//!   recorded ceiling per file that is already over it);
 //! - the first-party dependencies of every crate. An edit to a crate rebuilds
 //!   every crate that reaches it, so each new edge lengthens somebody's
 //!   rebuild; the edges are an exact list;
 //! - packages in `Cargo.lock`, and crate names locked at more than one version.
 //!
 //! The rule that makes it a ratchet: this tool only ever lowers a budget.
-//! `--update` tightens ceilings to just above the current numbers and drops edges that no
-//! longer exist. Raising a ceiling, adding an edge or adding a crate is a hand
-//! edit of `.config/budgets.json`, so it shows up as its own line in review.
-//! A line budget with too much slack fails the check as well, so a file that
-//! shrinks cannot quietly grow back to its old size. The `Cargo.lock` budgets
-//! are upper bounds only.
+//! `--update` tightens the `Cargo.lock` ceilings to just above the current numbers and drops
+//! edges that no longer exist. Raising a ceiling, adding an edge or adding a
+//! crate is a hand edit of `.config/budgets.json`, so it shows up as its own
+//! line in review. The `Cargo.lock` budgets are upper bounds only.
 //!
-//! Crate line counts are reported but not capped: a crate total grows with
-//! every feature and its tests, so a per-crate ceiling turned each feature
-//! into a hand edit of the same line without bounding anything the file
-//! ceilings and the edge list do not already bound.
+//! Line counts, per crate and per source file, are reported but not capped.
+//! A per-crate ceiling turned each feature into a hand edit of the same line,
+//! and a per-file ceiling did the same for every fix in a large file, without
+//! bounding anything the edge list does not already bound. Long functions are
+//! split by moving them (CLAUDE.md), not by a line count.
 //!
 //! These budgets bound size and coupling. They do not measure compile time:
 //! that is dominated by trait-solving cost, which `scripts/compile-profile.sh`
 //! measures per crate.
 //!
 //! ```text
-//! cargo xtask budgets            report: every crate, files over the default
+//! cargo xtask budgets            report: every crate, the largest files
 //! cargo xtask budgets --check    non-zero exit on any breach (CI, pre-push)
 //! cargo xtask budgets --update   tighten budgets to just above the current numbers
 //! cargo xtask budgets --json     the report as JSON
@@ -54,14 +48,16 @@ use serde::{Deserialize, Serialize};
 const BUDGET_FILE: &str = ".config/budgets.json";
 
 /// Ceilings are recorded on these steps: the next boundary above the actual
-/// value plus one step of room. See [`ceiling`] and [`has_slack`].
-const FILE_STEP: usize = 250;
+/// value plus one step of room. See [`ceiling`].
 const LOCK_STEP: usize = 25;
 const DUPLICATE_STEP: usize = 5;
 
+/// How many of the largest source files the report lists.
+const LARGEST_FILES: usize = 20;
+
 #[derive(Parser)]
 pub struct Args {
-    /// Exit non-zero when a budget is exceeded, missing or has slack.
+    /// Exit non-zero when a budget is exceeded or missing.
     #[arg(long)]
     check: bool,
     /// Lower budgets to the current numbers. Never raises one.
@@ -78,10 +74,6 @@ pub struct Args {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budgets {
-    /// Ceiling for any source file that has no entry in `files`.
-    pub file_lines_default: usize,
-    /// Files already over the default, with their own ceiling.
-    pub files: BTreeMap<String, usize>,
     pub crates: BTreeMap<String, CrateBudget>,
     pub lock: LockBudget,
 }
@@ -104,7 +96,7 @@ pub struct LockBudget {
 /// What the tree looks like now.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Actual {
-    /// Repo-relative path -> lines, for every `.rs` under `crates/*/src`.
+    /// Repo-relative path -> lines, for every `.rs` under `crates/*/src`. Reported, not capped.
     pub files: BTreeMap<String, usize>,
     pub crates: BTreeMap<String, ActualCrate>,
     pub lock_packages: usize,
@@ -155,9 +147,8 @@ pub fn run(args: Args) -> Result<()> {
         print_report(&budgets, &actual);
     } else if problems.is_empty() {
         println!(
-            "==> budgets ok ({} crates, {} files over the default, {} locked packages)",
+            "==> budgets ok ({} crates, {} locked packages)",
             actual.crates.len(),
-            budgets.files.len(),
             actual.lock_packages
         );
     }
@@ -194,52 +185,9 @@ fn ceiling(actual: usize, step: usize) -> usize {
     round_up(actual, step) + step
 }
 
-/// A file with its own ceiling gives the entry up once it is a whole step
-/// under the default. A file that hovers around the default keeps its entry,
-/// so a small cleanup does not fail the check and the next fix does not need
-/// a hand edit to put the entry back.
-fn clear_of_default(lines: usize, default: usize) -> bool {
-    lines + FILE_STEP <= default
-}
-
-/// A ceiling is slack when it sits two steps or more above what `--update`
-/// would record.
-fn has_slack(actual: usize, limit: usize, step: usize) -> bool {
-    limit >= ceiling(actual, step) + 2 * step
-}
-
 /// Every way the tree is outside its budgets, as one line each.
 pub fn evaluate(b: &Budgets, a: &Actual) -> Vec<String> {
     let mut out = Vec::new();
-
-    for (file, &lines) in &a.files {
-        match b.files.get(file) {
-            Some(&limit) if lines > limit => {
-                out.push(format!(
-                    "{file}: {lines} lines, over its ceiling of {limit}"
-                ));
-            }
-            Some(_) => {}
-            None if lines > b.file_lines_default => out.push(format!(
-                "{file}: {lines} lines, over the {} default for a source file; split it",
-                b.file_lines_default
-            )),
-            None => {}
-        }
-    }
-    for (file, &limit) in &b.files {
-        match a.files.get(file) {
-            None => out.push(format!("{file}: has a ceiling but no longer exists; --update")),
-            Some(&lines) if clear_of_default(lines, b.file_lines_default) => out.push(format!(
-                "{file}: {lines} lines, back under the {} default; --update drops its entry",
-                b.file_lines_default
-            )),
-            Some(&lines) if has_slack(lines, limit, FILE_STEP) => out.push(format!(
-                "{file}: {lines} lines against a ceiling of {limit}; --update locks in the reduction"
-            )),
-            Some(_) => {}
-        }
-    }
 
     for (name, c) in &a.crates {
         let Some(cb) = b.crates.get(name) else {
@@ -286,14 +234,6 @@ pub fn evaluate(b: &Budgets, a: &Actual) -> Vec<String> {
 /// Lower every budget to just above the current numbers. Never raises a ceiling, adds an
 /// edge or adds a crate: those stay failures until someone edits the file.
 pub fn tighten(b: &mut Budgets, a: &Actual) {
-    let default = b.file_lines_default;
-    b.files.retain(|file, limit| match a.files.get(file) {
-        Some(&lines) if !clear_of_default(lines, default) => {
-            *limit = (*limit).min(ceiling(lines, FILE_STEP));
-            true
-        }
-        _ => false,
-    });
     b.crates.retain(|name, cb| match a.crates.get(name) {
         Some(c) => {
             cb.deps.retain(|d| c.deps.contains(d));
@@ -356,16 +296,11 @@ fn print_report(b: &Budgets, a: &Actual) {
         );
     }
 
-    println!("\nfiles over the {}-line default:", b.file_lines_default);
-    let mut files: Vec<_> = a
-        .files
-        .iter()
-        .filter(|(_, &lines)| lines > b.file_lines_default)
-        .collect();
-    files.sort_by(|x, y| y.1.cmp(x.1));
-    for (file, lines) in files {
-        let limit = b.files.get(file).map_or("-".to_string(), |l| l.to_string());
-        println!("  {lines:>6} / {limit:<6} {file}");
+    println!("\nlargest source files:");
+    let mut files: Vec<_> = a.files.iter().collect();
+    files.sort_by(|x, y| y.1.cmp(x.1).then_with(|| x.0.cmp(y.0)));
+    for (file, lines) in files.into_iter().take(LARGEST_FILES) {
+        println!("  {lines:>6} {file}");
     }
 
     println!(
@@ -532,8 +467,6 @@ mod tests {
         actual.files.insert("crates/top/src/lib.rs".into(), 500);
 
         let budgets = Budgets {
-            file_lines_default: 3000,
-            files: [("crates/top/src/big.rs".to_string(), 4500)].into(),
             crates: actual
                 .crates
                 .iter()
@@ -563,24 +496,22 @@ mod tests {
     #[test]
     fn growth_past_a_ceiling_is_reported_per_kind() {
         let (b, mut a) = tree();
-        a.files.insert("crates/top/src/big.rs".into(), 4501);
-        a.files.insert("crates/top/src/lib.rs".into(), 3001);
         a.lock_packages = 101;
         a.lock_duplicate_names = 6;
         let problems = evaluate(&b, &a);
-        assert_eq!(problems.len(), 4, "{problems:#?}");
-        assert!(problems[0].contains("big.rs: 4501 lines, over its ceiling of 4500"));
-        assert!(problems[1].contains("lib.rs: 3001 lines, over the 3000 default"));
-        assert!(problems[2].contains("101 packages in Cargo.lock"));
-        assert!(problems[3].contains("6 crate names locked at more than one version"));
+        assert_eq!(problems.len(), 2, "{problems:#?}");
+        assert!(problems[0].contains("101 packages in Cargo.lock"));
+        assert!(problems[1].contains("6 crate names locked at more than one version"));
     }
 
     #[test]
-    fn crate_line_counts_are_not_capped() {
+    fn line_counts_are_not_capped() {
         let (mut b, mut a) = tree();
         a.crates.get_mut("sql").unwrap().lines = 1_000_000;
+        a.files.insert("crates/top/src/big.rs".into(), 1_000_000);
         assert_eq!(evaluate(&b, &a), Vec::<String>::new());
         a.crates.get_mut("sql").unwrap().lines = 1;
+        a.files.remove("crates/top/src/big.rs");
         assert_eq!(evaluate(&b, &a), Vec::<String>::new());
         let before = b.clone();
         tighten(&mut b, &a);
@@ -613,19 +544,17 @@ mod tests {
     #[test]
     fn a_reduction_must_be_locked_in_and_update_does_it() {
         let (mut b, mut a) = tree();
-        a.files.insert("crates/top/src/big.rs".into(), 3600); // ceiling 4500
         a.crates.get_mut("top").unwrap().deps.remove("sql");
         a.lock_packages = 40; // ceiling 100
         let problems = evaluate(&b, &a);
-        // The file and the edge. A smaller Cargo.lock is not a failure.
-        assert_eq!(problems.len(), 2, "{problems:#?}");
+        // The edge. A smaller Cargo.lock is not a failure.
+        assert_eq!(problems.len(), 1, "{problems:#?}");
         assert!(
             problems.iter().all(|p| p.contains("--update")),
             "{problems:#?}"
         );
 
         tighten(&mut b, &a);
-        assert_eq!(b.files["crates/top/src/big.rs"], 4000);
         assert_eq!(b.crates["top"].deps, set(&["core"]));
         assert_eq!(b.lock.packages, 75);
         assert_eq!(evaluate(&b, &a), Vec::<String>::new());
@@ -633,48 +562,28 @@ mod tests {
 
     #[test]
     fn update_leaves_at_least_one_step_of_room() {
-        for lines in [3001, 3249, 3250, 3251] {
-            let room = ceiling(lines, FILE_STEP) - lines;
+        for packages in [801, 824, 825, 826] {
+            let room = ceiling(packages, LOCK_STEP) - packages;
             assert!(
-                (FILE_STEP..2 * FILE_STEP).contains(&room),
-                "{lines}: {room}"
+                (LOCK_STEP..2 * LOCK_STEP).contains(&room),
+                "{packages}: {room}"
             );
         }
     }
 
     #[test]
-    fn a_file_back_under_the_default_loses_its_entry() {
+    fn a_deleted_crate_loses_its_budget() {
         let (mut b, mut a) = tree();
-        // Just under the default the entry stays, with a ceiling to match.
-        a.files.insert("crates/top/src/big.rs".into(), 2800);
-        assert!(evaluate(&b, &a)[0].contains("--update locks in the reduction"));
-        tighten(&mut b, &a);
-        assert_eq!(b.files["crates/top/src/big.rs"], 3250);
-        assert_eq!(evaluate(&b, &a), Vec::<String>::new());
-
-        // A whole step under it, the entry goes.
-        a.files.insert("crates/top/src/big.rs".into(), 2750);
-        assert!(evaluate(&b, &a)[0].contains("back under the 3000 default"));
-        tighten(&mut b, &a);
-        assert!(b.files.is_empty());
-
-        // A deleted file and a deleted crate go the same way.
-        let (mut b, mut a) = tree();
-        a.files.remove("crates/top/src/big.rs");
         a.crates.remove("top");
-        assert_eq!(evaluate(&b, &a).len(), 2);
+        assert_eq!(evaluate(&b, &a).len(), 1);
         tighten(&mut b, &a);
         assert_eq!(evaluate(&b, &a), Vec::<String>::new());
     }
 
     #[test]
-    fn small_headroom_is_not_slack() {
-        // --update records 4500 for 4100 lines; two steps above that is slack.
-        assert!(!has_slack(4100, 4500, FILE_STEP));
-        assert!(!has_slack(4100, 4750, FILE_STEP));
-        assert!(has_slack(4100, 5000, FILE_STEP));
-        assert_eq!(round_up(4000, FILE_STEP), 4000);
-        assert_eq!(round_up(4001, FILE_STEP), 4250);
+    fn round_up_lands_on_the_step() {
+        assert_eq!(round_up(800, LOCK_STEP), 800);
+        assert_eq!(round_up(801, LOCK_STEP), 825);
     }
 
     #[test]

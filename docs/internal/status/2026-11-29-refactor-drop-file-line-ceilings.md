@@ -1,0 +1,5 @@
+**STATUS 2026-11-29: per-file line ceilings removed from the size budgets (`refactor/drop-file-line-ceilings`).**
+
+Owner decision (29 Nov), following the per-crate ceilings removed on 28 Nov: the per-file line ceilings go. A fix in any of the 21 large files raised its ceiling by hand, and two open MRs in the same file conflicted on that line. `Budgets` loses `file_lines_default` and `files`; both keys are gone from `.config/budgets.json` (the struct still denies unknown fields, so a stale key fails the parse). `evaluate` and `tighten` no longer read file lines; the file-only helpers (`FILE_STEP`, `clear_of_default`, `has_slack`) and their tests are gone. File line counts are still measured and the report prints the twenty largest. Still enforced by `cargo xtask budgets --check` (CI, pre-push hook, `make check-budgets`): the exact first-party edge list per crate and the `Cargo.lock` package and duplicate-name ceilings. Book page `development/crates.md`, `CLAUDE.md`, the Makefile help line and the CI script comment are updated to match.
+
+**NEXT:** none for this change.

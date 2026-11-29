@@ -1,28 +1,4 @@
 {
-  "file_lines_default": 3000,
-  "files": {
-    "crates/sqe-bench/src/generate/tpcds.rs": 5250,
-    "crates/sqe-catalog/src/hive/provider.rs": 3500,
-    "crates/sqe-catalog/src/iceberg_scan.rs": 5750,
-    "crates/sqe-catalog/src/rest_catalog.rs": 8500,
-    "crates/sqe-cli/src/embedded.rs": 5250,
-    "crates/sqe-coordinator/src/distributed_scan.rs": 4000,
-    "crates/sqe-coordinator/src/flight_sql.rs": 5100,
-    "crates/sqe-coordinator/src/maintenance.rs": 5750,
-    "crates/sqe-coordinator/src/maintenance_scheduler.rs": 4000,
-    "crates/sqe-coordinator/src/query_handler.rs": 10450,
-    "crates/sqe-core/src/config/mod.rs": 10200,
-    "crates/sqe-mcp/src/lib.rs": 5750,
-    "crates/sqe-policy/src/grants/ranger.rs": 4250,
-    "crates/sqe-server/src/main.rs": 5250,
-    "crates/sqe-sql/src/classifier.rs": 4250,
-    "crates/sqe-sql/src/trino_compat.rs": 3500,
-    "crates/sqe-trino-compat/src/server.rs": 7000,
-    "crates/sqe-worker/src/executor.rs": 3750,
-    "crates/sqe-worker/src/flight_service.rs": 3500,
-    "crates/sqe-write/src/catalog_ops.rs": 3850,
-    "crates/sqe-write/src/write_handler.rs": 16500
-  },
   "crates": {
     "sqe-auth": {
       "deps": [

@@ -250,15 +250,14 @@ The workspace carries budgets for its own size. They live in `.config/budgets.js
 
 | Budget | Rule |
 |---|---|
-| Lines per source file | 3,000 by default. A file already over it has its own recorded ceiling |
 | First-party dependencies | The exact list per crate. A new edge fails the check |
 | `Cargo.lock` | A ceiling on packages, and on crate names locked at more than one version |
 
-The tool only lowers a budget. `cargo xtask budgets --update` tightens ceilings and drops edges that are gone. Raising a ceiling, adding an edge or adding a crate is a hand edit of the budget file, so the growth is one visible line in review and the merge request says why it is worth it.
+The tool only lowers a budget. `cargo xtask budgets --update` tightens the `Cargo.lock` ceilings and drops edges that are gone. Raising a ceiling, adding an edge or adding a crate is a hand edit of the budget file, so the growth is one visible line in review and the merge request says why it is worth it.
 
-Ceilings are not exact. A file ceiling is recorded 250 to 500 lines above the file, so a bug fix does not trip the check. A file ceiling with much more room than that fails as well: a file that shrinks cannot grow back unnoticed. Crate totals are reported but not capped, because a crate grows with every feature and its tests. The `Cargo.lock` ceilings are upper bounds only, because a dependency update removes packages as often as it adds them.
+Line counts are reported but not capped, per crate or per file. A crate grows with every feature and its tests, and a ceiling per file turned every fix in a large file into a hand edit of the same line. Long functions are split by moving them at their seams instead. The `Cargo.lock` ceilings are upper bounds only, because a dependency update removes packages as often as it adds them.
 
-The edge list matters most. An edit to a crate rebuilds every crate that reaches it, and `sqe-core` is reached by sixteen. Run `cargo xtask budgets` without flags for the table: lines, dependencies and rebuild fan-out per crate, and every file over the default.
+The edge list matters most. An edit to a crate rebuilds every crate that reaches it, and `sqe-core` is reached by sixteen. Run `cargo xtask budgets` without flags for the table: lines, dependencies and rebuild fan-out per crate, and the largest source files.
 
 The budgets bound size and coupling. Compile time is a separate measurement, because most of it is trait solving and not line count. `scripts/compile-profile.sh <crate>` profiles one crate and names the functions that cost the most.
 

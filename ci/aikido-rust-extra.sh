@@ -44,8 +44,8 @@ cargo xtask matrix-report --min-percent 50
 # or a reason outside the vocabulary in xtask/src/test_groups.rs fails here.
 cargo xtask test-groups --check
 
-# Size and structure budgets (.config/budgets.json): lines per file,
-# the first-party dependency edges and the Cargo.lock size. Reads the tree and
+# Size and structure budgets (.config/budgets.json): the first-party
+# dependency edges and the Cargo.lock size. Reads the tree and
 # `cargo metadata --no-deps`; compiles nothing beyond xtask itself.
 cargo xtask budgets --check
 
