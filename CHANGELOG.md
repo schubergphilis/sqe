@@ -4,6 +4,135 @@ All notable changes to SQE are documented in this file.
 
 ## [Unreleased]
 
+## [0.60.0] — 2026-11-29
+
+### Added
+
+- Tag writes write a `tag_change` audit record (#958)
+
+    Column, table, schema and catalog tag statements, masking policies and
+    `SET TBLPROPERTIES` on the tag properties now write one `tag_change`
+    record per changed object, with the actor, the object and the tags
+    before and after (OCSF class 3004, `unmapped.tag_change`). The record
+    carries no statement text and joins its statement record by `trace_id`
+    and `session_id`. Refused and no-op writes record nothing.
+
+- `[auth] refresh_roles`: a role that may call only `POST /api/v1/catalogs/refresh`
+
+    A control-plane service account that tells SQE a catalog changed no longer
+    needs an `admin_roles` role. A role listed in `refresh_roles` passes the
+    refresh endpoint's guard and nothing else: the dashboard,
+    `/api/v1/status/detail` and every admin statement still answer 403 for it.
+    An admin role still refreshes. The list is empty by default, so existing
+    deployments behave as before. A refused request names the role it needed
+    ("catalog refresh role required") in the 403 body and the audit line.
+
+### Changed
+
+- Docs: plan for the DataFusion 56 upgrade
+
+    An OpenSpec change (`datafusion-56-upgrade`) lays out the move to DataFusion 56, arrow 60.1, object_store 0.14 and sqlparser 0.63, the vendor patches it lets us drop, a vendored datafusion-functions-json backport until upstream releases for DataFusion 56, and the semantics held per protocol: after the upgrade, `element_at` on a missing map key returns an empty list over Flight SQL and NULL over the Trino endpoint. No code changes yet.
+
+- Docs: plan to rebase the vendored iceberg-rust on apache main
+
+    An OpenSpec change (`iceberg-upstream-rebase`) moves `vendor/iceberg-rust` from apache main plus a merged RisingWave branch to apache main plus a patch ledger. Capabilities apache lacks are taken from open apache pull requests first, tested against SQE's suites, and from RisingWave only where nothing upstream exists. Function and benchmark parity with main is the merge bar. No code changes yet.
+
+- The security model page describes the write access check that runs before
+  the first file of a write, and how the outcome depends on where the write
+  credentials come from.
+
+- Iceberg manifests are read and written with apache-avro 0.23 and zstd 0.14
+
+    The vendored iceberg-rust moves from apache-avro 0.22 to 0.23, which builds on zstd 0.14. No zstd 0.13 is left in the dependency graph, so the relabeled `vendor/zstd` copy, its `[patch.crates-io]` entry and its advisory ignores are removed.
+
+- Engine: DataFusion 56, Arrow and Parquet 60, object_store 0.14 and sqlparser 0.63
+
+    The vendored iceberg-rust takes the upstream Arrow 60 bump, and datafusion-iceberg is moved to DataFusion 56 in place. `datafusion-functions-json` has no DataFusion 56 release yet, so a copy of 0.55.6 with the upstream DataFusion 56 change is vendored until it does. The vendored copies of `datafusion-physical-plan` and `object_store` are gone: their fixes ship upstream. A recursive CTE no longer needs SQE's planner workaround for a MIN or MAX in its recursive term.
+
+- Playground: the browser build moves to DataFusion 56 and object_store 0.14
+
+    object_store 0.14's `http` and `aws` features pull in a TLS stack that does not build for WebAssembly, so the browser build takes the `-base` features with `ring` and leaves TLS to the browser. The `getrandom` 0.2 and 0.3 entries a dependency update had moved to 0.4 are restored, so the lockfile resolves again.
+
+- `element_at` on a map follows the client protocol
+
+    Over Flight SQL (ADBC, JDBC, dbt) `element_at(map, key)` returns DataFusion's list of matches: `[]` for an absent key and NULL for a NULL map. Over the Trino HTTP protocol it keeps Trino's semantics and returns the value, or NULL when the key is absent. Array `element_at` is the Trino one on both protocols.
+
+- A naive `TIMESTAMP` compared with a `TIMESTAMP WITH TIME ZONE` is read in the session time zone, as Trino does
+
+    DataFusion 55 read the naive side as UTC.
+
+- Hive: a table whose integer or date partition key has a `__HIVE_DEFAULT_PARTITION__` directory accepts writes
+
+    The default partition reads as NULL on every scan path, and partition columns are nullable in the table schema.
+
+- A cast `->>` column is titled with its cast
+
+    `(j ->> 'a')::int` is titled `CAST(j ->> 'a' AS Int32)` where it was `j ->> 'a'`. Alias the column to keep a fixed name.
+
+- Vendored iceberg-rust rebased on apache main `b879b9626`
+
+    `vendor/iceberg-rust` now merges apache main at `b879b9626` (the last commit on Arrow 59) into the previous tree. Two open apache pull requests are applied at a pinned tip: the merging snapshot producer and manifest filter (#3564), and the retry on 401 / 419 (#3769), which replaces SQE's own refresh-after-401 patch. The SQE patch families are re-ported on top. Every earlier apache backport is now part of the base. Iceberg `binary` reads as Arrow `Binary` instead of `LargeBinary` (apache #2710). A geometry column without a CRS (`srid:0`) now reads as SRID 0 instead of 4326, since the Arrow export leaves its CRS out and tags the `OGC:CRS84` default explicitly. SQE turns off the REST client's new table cache (`rest-table-cache.max-entries=0`), because its own per-user metadata cache already revalidates with ETag and is invalidated on every write. The vendor README lists every layer, patch and dropped item.
+
+- Puffin NDV sidecars store the DataSketches compact theta image
+
+    With `datasketches` 0.7 the theta blob body is the compact image (serial version 3, ordered) that the Puffin spec names for `apache-datasketches-theta-v1`, so other DataSketches readers can parse it and read its estimate. The body no longer needs the `sqe.theta` property. Sidecars written earlier (raw retained hashes, with or without `sqe.theta`) are still read; INSERT, compaction and DELETE carry-forward rewrite them as compact images. Value hashing is unchanged, so SQE sketches do not yet union with sketches from other engines. A binary from before this change reads a compact body as raw hashes, so during a rolling upgrade let only upgraded writers emit statistics.
+
+- The vendored datafusion-iceberg (ATTACHed catalogs and the embedded CLI) is re-vendored from apache `main` at `73fc3bb`
+
+    Upstream builds against the same iceberg-rust as SQE's vendored copy. ATTACHed catalogs and the embedded CLI now read through upstream's `DataSource` scan with statistics, limit and projection pushdown, and the crate's own test suite runs against the vendored iceberg-rust. SQE's patches are carried over (failed-table skip, bounded table loads, NOT NULL check on insert, partitioned-insert fixes, bindable filter pushdown); three are dropped because upstream now covers them.
+
+- Tests: the integration stack and the hive-external-s3 quickstart run RustFS 1.0.7, pinned by version
+
+    The test S3 secret key is now `s3adminpw` (9 bytes) instead of `s3admin` (7 bytes), the value the other quickstarts already use, because RustFS 1.0.7 refuses a secret key shorter than 8 bytes. The compose files, bootstrap and benchmark scripts, test configs and integration tests move together. The access key stays `s3admin`. A test stack already running keeps the old image and key until it is recreated: run `docker compose -f docker-compose.test.yml down -v` once.
+
+- Size budgets no longer cap lines per crate
+
+    `cargo xtask budgets --check` drops the per-crate line ceilings from `.config/budgets.json`. Crate line counts still appear in the `cargo xtask budgets` report. The per-file line ceilings, the exact first-party dependency edges and the `Cargo.lock` ceilings stay enforced in CI, before every push and through `make check-budgets`.
+
+- Tests: a dbt-shaped MERGE, an UPDATE and a DELETE on a configured engine-credential catalog run through the write handler end to end (#934)
+
+    Each loads its target with the person's keys, reaches the catalog's write check as the person and fetches no engine keys. The test guards the write-target fix of 0.59.1 against a return of the refusal "the table was loaded with the engine's read keys".
+
+### Deprecated
+
+- `query.statistics_registry` is ignored
+
+    DataFusion 56 always consults its statistics registry, and SQE registers no providers there, so every operator reports its own statistics, as with the setting off. Setting it logs one warning; config files that carry it still load.
+
+### Fixed
+
+- A filter on a column whose type was widened (`int` to `long`, `float` to `double`, a wider decimal) keeps every matching row in files written before the change
+
+    The vendored iceberg-rust is refreshed to apache `main` at `90e454aa5`, which converts the filtered columns to the table's types before evaluating the filter. Before, a literal out of range for the old type became NULL and dropped every row. The refresh also takes upstream's lazy delete-file sizes, per-spec manifest grouping on append, and V2 manifests that leave out V3-only fields. SQE's vendor patches are carried over; OpenDAL stays at 0.58 until the metrics layer is ported to 0.59.
+
+- Tests: the catalog client-secret rotation tests no longer fail at random
+
+    The rotation tracker is process-wide and keyed by token endpoint, client id and scope. wiremock recycles mock servers between tests, so two tests sharing a client id could see each other's secret and report a rotation on a first resolve. Each test now uses its own client id.
+
+- Benchmarks: the Trino value comparison no longer reports differences between two correct answers
+
+    Several ranked queries had more than one correct result, so SQE and Trino could both be right and still differ. TPC-C `customer_balance` and `payment` and TPC-E `trade_result` now order on every projected column the sort key leaves open. The ClickBench generator gives every ranked dimension twelve heavy hitters with distinct sizes, so rank 10 and rank 11 always differ; a unit test checks the cut-off for every ranked query at SF1. ClickBench q17 (LIMIT without ORDER BY) is compared on row count only, through a `-- compare: row-count` header. The Trino client sends `X-Trino-Client-Capabilities: PARAMETRIC_DATETIME`, so Trino returns `timestamp(6)` values with all six digits instead of rounding them to milliseconds. q27 and q28 are recorded as expected-empty at SF1, where no group can pass `HAVING COUNT(*) > 100000`. The ClickBench data changes, so ClickBench timings from before this change are not comparable with timings after it.
+
+- Engine-credential unit tests no longer fail at random
+
+    The `rest_catalog::engine_credentials` tests took their mock catalogs from wiremock's server pool, so a test could get the URL an earlier test had used. The REST client cache and the per-user circuit breakers are process-wide and keyed by that URL, so the test inherited a stale client or an open breaker and failed before its credential fetch. The tests now start unpooled servers. Test-only change.
+
+- Tests: secret-store tests no longer share a directory under parallel runs
+
+    Each test's store directory was named after the clock, which macOS reports in microseconds, so two test processes could start in the same directory and see each other's secrets. The name now carries the process id and a per-process counter. Test-only; no runtime change.
+
+- Tests: the Spark interop stack runs Spark 4.1.3 again
+
+    A container-image update moved `docker-compose.spark.yml` to Spark 4.3.0, which cannot load the Iceberg Spark 4.1 runtime, so every interop statement failed. The image is back on 4.1.3, and Renovate holds it below 4.2 until Iceberg ships a newer Spark runtime.
+
+- Column tags: on a catalog with engine credentials, `ALTER TABLE ... SET/UNSET TAGS` by a person holding the tag privilege but no data grant is no longer refused by the catalog before the tag check runs (#946)
+
+    The tag write loaded the table through the write client, which asks the catalog for vended data credentials. It now loads the table's metadata only, as the person and without read delegation, then commits the tag properties as before.
+
+- Tests: the integration stack and the hive-external-s3 quickstart pin RustFS 1.0.4 instead of `latest`
+
+    RustFS 1.0.7, `latest` since 26 Nov 2026, refuses a secret key shorter than 8 bytes and exits at startup. The suites and the quickstart use the 7-byte `s3admin`, so `make test-integration` timed out waiting for RustFS.
+
 ## [0.59.1] — 2026-11-25
 
 ### Fixed
