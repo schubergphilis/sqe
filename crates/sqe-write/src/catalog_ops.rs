@@ -2220,7 +2220,7 @@ impl CatalogOps {
         let table_lock = self.table_lock_for(&table_ident);
         let _guard = table_lock.lock().await;
 
-        let table = session_catalog.load_table_for_write(&table_ident).await?;
+        let table = session_catalog.load_table_metadata(&table_ident).await?;
         // Resolved by field id (#920): the statement names current columns,
         // and the write records their ids from the schema it pins below.
         let live = crate::live_tags::LiveTags::read(table.metadata()).map_err(|e| {

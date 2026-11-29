@@ -237,6 +237,25 @@ impl SessionCatalog {
         }
     }
 
+    /// Load `table_ident` for a write that changes catalog metadata only
+    /// (tags): in engine mode the person's plain `loadTable`, without read
+    /// delegation, so a person who may see the table's metadata reaches the
+    /// tag privilege check without holding a data grant (#946). The table
+    /// holds no keys, carries the read-denied marker and is never cached.
+    /// Identical to [`Self::load_table_for_write`] outside engine mode.
+    pub async fn load_table_metadata(&self, table_ident: &TableIdent) -> sqe_core::Result<Table> {
+        if !self.uses_engine_identity() {
+            return self.load_table_for_write(table_ident).await;
+        }
+        use iceberg::Catalog as _;
+        let table = dispatch_catalog!(self.inner, load_table(table_ident))
+            .map_err(|e| super::classify_iceberg_catalog_error("Failed to load table", e))?;
+        let mut props = table.file_io().config().props().clone();
+        props.retain(|k, _| !is_vended_credential_key(k));
+        props.insert(READ_DENIED_PROP.to_string(), "true".to_string());
+        rebuild_with_props(&table, props)
+    }
+
     /// Re-run the gate for a cached engine-keyed table before it is served.
     /// A person whose grant was revoked since the table was cached must not
     /// keep reading with the keys cached for them. `Ok(true)` outside engine
@@ -490,12 +509,17 @@ mod tests {
     /// open breaker, that an earlier test left behind for the same URL.
     async fn mock_catalog(credentials: ResponseTemplate) -> MockServer {
         let server = MockServer::builder().start().await;
+        mount_catalog(&server, credentials).await;
+        server
+    }
+
+    async fn mount_catalog(server: &MockServer, credentials: ResponseTemplate) {
         Mock::given(method("GET"))
             .and(path("/v1/config"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "defaults": {}, "overrides": {"prefix": "wh"}
             })))
-            .mount(&server)
+            .mount(server)
             .await;
         let mut body: serde_json::Value = serde_json::from_str(LOAD_TABLE_RESPONSE).unwrap();
         body["config"] = serde_json::json!({
@@ -504,14 +528,13 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(ORDERS_PATH))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path(CREDENTIALS_PATH))
             .respond_with(credentials)
-            .mount(&server)
+            .mount(server)
             .await;
-        server
     }
 
     fn engine_keys(prefix: &str) -> ResponseTemplate {
@@ -718,6 +741,46 @@ mod tests {
             "the write load asks for vended keys"
         );
         assert!(hits(&server, CREDENTIALS_PATH).await.is_empty());
+    }
+
+    /// A tag write needs metadata only: where the catalog refuses the
+    /// delegated load (no data grant), the metadata load still succeeds,
+    /// asks for no delegation, no keys and no engine fetch.
+    #[tokio::test]
+    async fn engine_credential_metadata_load_needs_no_read_delegation() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::header_exists(
+                "x-iceberg-access-delegation",
+            ))
+            .and(path(ORDERS_PATH))
+            .respond_with(ResponseTemplate::new(403))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_catalog(&server, engine_keys("s3://warehouse/database")).await;
+        let (session, audit) = engine_session(&server, Some(false)).await;
+        assert!(
+            session.load_table_for_write(&orders()).await.is_err(),
+            "the delegated load is refused"
+        );
+        let table = session
+            .load_table_metadata(&orders())
+            .await
+            .expect("metadata load");
+        assert!(is_read_denied(&table));
+        assert!(!is_engine_keyed(&table));
+        assert!(!table
+            .file_io()
+            .config()
+            .props()
+            .contains_key("s3.access-key-id"));
+        let plain = hits(&server, ORDERS_PATH).await;
+        assert!(plain
+            .iter()
+            .any(|r| r.headers.get("x-iceberg-access-delegation").is_none()));
+        assert!(hits(&server, CREDENTIALS_PATH).await.is_empty());
+        assert!(audit.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
