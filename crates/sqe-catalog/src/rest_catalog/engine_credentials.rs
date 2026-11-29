@@ -507,9 +507,9 @@ mod tests {
     /// and the per-user circuit breakers are process-wide and keyed by the
     /// catalog URL, so a pooled server would hand this test the client, or the
     /// open breaker, that an earlier test left behind for the same URL.
-    async fn mock_catalog(credentials: ResponseTemplate) -> MockServer {
-        let server = MockServer::builder().start().await;
-        mount_catalog(&server, credentials).await;
+    async fn mock_catalog(credentials: ResponseTemplate) -> &'static MockServer {
+        let server = fresh_server().await;
+        mount_catalog(server, credentials).await;
         server
     }
 
@@ -535,6 +535,16 @@ mod tests {
             .respond_with(credentials)
             .mount(server)
             .await;
+    }
+
+    /// A server on a fresh port that stays bound until the test process
+    /// exits. A dropped server frees its port, and the OS may hand that port
+    /// to a later test's server: the shared HTTP client would then reuse a
+    /// pooled connection to the dead server, whose driving task died with
+    /// the earlier test's runtime, and the send fails with "error sending
+    /// request". Leaking keeps every test's URL unique in the process.
+    async fn fresh_server() -> &'static MockServer {
+        Box::leak(Box::new(MockServer::builder().start().await))
     }
 
     fn engine_keys(prefix: &str) -> ResponseTemplate {
@@ -593,13 +603,13 @@ mod tests {
     async fn rest_client_reloads_tables_without_vendor_cache() {
         use iceberg::Catalog;
         // Not pooled, for the reason given on `mock_catalog`.
-        let server = MockServer::builder().start().await;
+        let server = fresh_server().await;
         Mock::given(method("GET"))
             .and(path("/v1/config"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "defaults": {}, "overrides": {"prefix": "wh"}
             })))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path(ORDERS_PATH))
@@ -608,7 +618,7 @@ mod tests {
                     .insert_header("etag", "\"v1\"")
                     .set_body_raw(LOAD_TABLE_RESPONSE, "application/json"),
             )
-            .mount(&server)
+            .mount(server)
             .await;
         let props = HashMap::from([
             ("uri".to_string(), server.uri()),
@@ -623,7 +633,7 @@ mod tests {
         .expect("catalog");
         catalog.load_table(&orders()).await.expect("first load");
         catalog.load_table(&orders()).await.expect("second load");
-        let loads = hits(&server, ORDERS_PATH).await;
+        let loads = hits(server, ORDERS_PATH).await;
         assert_eq!(loads.len(), 2);
         for r in loads {
             assert!(
@@ -636,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn engine_credential_read_sends_no_delegation_and_uses_engine_keys() {
         let server = mock_catalog(engine_keys("s3://warehouse/database")).await;
-        let (session, audit) = engine_session(&server, Some(true)).await;
+        let (session, audit) = engine_session(server, Some(true)).await;
         let table = session.load_table(&orders()).await.expect("engine read");
         let props = table.file_io().config().props();
         assert_eq!(props["s3.access-key-id"], "ENGINE");
@@ -650,7 +660,7 @@ mod tests {
                 r.url.path()
             );
         }
-        let creds = hits(&server, CREDENTIALS_PATH).await;
+        let creds = hits(server, CREDENTIALS_PATH).await;
         assert_eq!(creds.len(), 1);
         assert_eq!(
             creds[0].headers.get("authorization").unwrap(),
@@ -665,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn engine_credential_denied_table_gets_no_keys_and_no_fetch() {
         let server = mock_catalog(engine_keys("s3://warehouse/database")).await;
-        let (session, audit) = engine_session(&server, Some(false)).await;
+        let (session, audit) = engine_session(server, Some(false)).await;
         let table = session
             .load_table(&orders())
             .await
@@ -678,7 +688,7 @@ mod tests {
             "no person keys either"
         );
         assert!(
-            hits(&server, CREDENTIALS_PATH).await.is_empty(),
+            hits(server, CREDENTIALS_PATH).await.is_empty(),
             "no engine fetch"
         );
         assert!(audit.0.lock().unwrap().is_empty());
@@ -687,15 +697,15 @@ mod tests {
     #[tokio::test]
     async fn engine_credential_without_a_gate_fails_the_load() {
         let server = mock_catalog(engine_keys("s3://warehouse/database")).await;
-        let (session, _) = engine_session(&server, None).await;
+        let (session, _) = engine_session(server, None).await;
         assert!(session.load_table(&orders()).await.is_err());
-        assert!(hits(&server, CREDENTIALS_PATH).await.is_empty());
+        assert!(hits(server, CREDENTIALS_PATH).await.is_empty());
     }
 
     #[tokio::test]
     async fn engine_credential_no_prefix_match_fails_and_is_audited() {
         let server = mock_catalog(engine_keys("s3://elsewhere/")).await;
-        let (session, audit) = engine_session(&server, Some(true)).await;
+        let (session, audit) = engine_session(server, Some(true)).await;
         let err = session
             .load_table(&orders())
             .await
@@ -714,7 +724,7 @@ mod tests {
     async fn engine_credential_catalog_refusal_has_no_fallback() {
         for status in [403, 404] {
             let server = mock_catalog(ResponseTemplate::new(status)).await;
-            let (session, audit) = engine_session(&server, Some(true)).await;
+            let (session, audit) = engine_session(server, Some(true)).await;
             assert!(session.load_table(&orders()).await.is_err(), "{status}");
             assert_eq!(audit.0.lock().unwrap().len(), 1);
         }
@@ -723,7 +733,7 @@ mod tests {
     #[tokio::test]
     async fn engine_credential_write_load_uses_the_delegated_client() {
         let server = mock_catalog(engine_keys("s3://warehouse/database")).await;
-        let (session, _) = engine_session(&server, Some(true)).await;
+        let (session, _) = engine_session(server, Some(true)).await;
         let table = session
             .load_table_for_write(&orders())
             .await
@@ -733,14 +743,14 @@ mod tests {
             "a write table never holds engine keys"
         );
         assert!(refuse_engine_keyed(&table, "write").is_ok());
-        let loads = hits(&server, ORDERS_PATH).await;
+        let loads = hits(server, ORDERS_PATH).await;
         assert!(
             loads
                 .iter()
                 .any(|r| r.headers.get("x-iceberg-access-delegation").is_some()),
             "the write load asks for vended keys"
         );
-        assert!(hits(&server, CREDENTIALS_PATH).await.is_empty());
+        assert!(hits(server, CREDENTIALS_PATH).await.is_empty());
     }
 
     /// A tag write needs metadata only: where the catalog refuses the
@@ -748,7 +758,7 @@ mod tests {
     /// asks for no delegation, no keys and no engine fetch.
     #[tokio::test]
     async fn engine_credential_metadata_load_needs_no_read_delegation() {
-        let server = MockServer::builder().start().await;
+        let server = fresh_server().await;
         Mock::given(method("GET"))
             .and(wiremock::matchers::header_exists(
                 "x-iceberg-access-delegation",
@@ -756,10 +766,10 @@ mod tests {
             .and(path(ORDERS_PATH))
             .respond_with(ResponseTemplate::new(403))
             .with_priority(1)
-            .mount(&server)
+            .mount(server)
             .await;
-        mount_catalog(&server, engine_keys("s3://warehouse/database")).await;
-        let (session, audit) = engine_session(&server, Some(false)).await;
+        mount_catalog(server, engine_keys("s3://warehouse/database")).await;
+        let (session, audit) = engine_session(server, Some(false)).await;
         assert!(
             session.load_table_for_write(&orders()).await.is_err(),
             "the delegated load is refused"
@@ -775,18 +785,18 @@ mod tests {
             .config()
             .props()
             .contains_key("s3.access-key-id"));
-        let plain = hits(&server, ORDERS_PATH).await;
+        let plain = hits(server, ORDERS_PATH).await;
         assert!(plain
             .iter()
             .any(|r| r.headers.get("x-iceberg-access-delegation").is_none()));
-        assert!(hits(&server, CREDENTIALS_PATH).await.is_empty());
+        assert!(hits(server, CREDENTIALS_PATH).await.is_empty());
         assert!(audit.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn engine_credential_reloader_path_fetches_fresh_engine_keys() {
         let server = mock_catalog(engine_keys("s3://warehouse/database")).await;
-        let (session, _) = engine_session(&server, Some(true)).await;
+        let (session, _) = engine_session(server, Some(true)).await;
         session.load_table(&orders()).await.unwrap();
         let table = session
             .load_table_uncached(&orders())
@@ -798,11 +808,11 @@ mod tests {
             "ENGINE"
         );
         assert_eq!(
-            hits(&server, CREDENTIALS_PATH).await.len(),
+            hits(server, CREDENTIALS_PATH).await.len(),
             2,
             "a key refresh per reload"
         );
-        for r in hits(&server, ORDERS_PATH).await {
+        for r in hits(server, ORDERS_PATH).await {
             assert!(r.headers.get("x-iceberg-access-delegation").is_none());
         }
     }
@@ -810,7 +820,7 @@ mod tests {
     #[tokio::test]
     async fn engine_credential_keyed_table_is_refused_for_writes() {
         let server = mock_catalog(engine_keys("s3://warehouse/database")).await;
-        let (session, _) = engine_session(&server, Some(true)).await;
+        let (session, _) = engine_session(server, Some(true)).await;
         let table = session.load_table(&orders()).await.unwrap();
         let err = session
             .check_write_access(&orders(), &table)
