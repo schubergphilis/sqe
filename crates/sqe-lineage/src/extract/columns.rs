@@ -8,11 +8,11 @@
 use crate::event::Transformation;
 use datafusion::common::Column;
 use datafusion::logical_expr::{
-    Aggregate, Expr, Join, LogicalPlan, Projection, Sort, TableScan, Union, Window,
+    Aggregate, Expr, Join, LogicalPlan, Projection, Sort, TableScan, Union, Unnest, Window,
 };
 use std::collections::HashSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnDep {
     pub catalog: String,
     pub schema: String,
@@ -149,6 +149,29 @@ fn column_index(plan: &LogicalPlan, col: &Column) -> Option<usize> {
     plan.schema().maybe_index_of_column(col)
 }
 
+/// Whether a dep says which rows reach an output (`INDIRECT`) rather than
+/// what flows into its value.
+fn is_indirect(dep: &ColumnDep) -> bool {
+    dep.transformation.kind == "INDIRECT"
+}
+
+/// A child's deps seen through a new step: each `DIRECT` dep takes
+/// `transformation`, each `INDIRECT` dep stays as it is. A join or group key
+/// that decided which rows an input column carried still only decided rows
+/// once that column is summed or computed on; re-tagging it would make the
+/// key a `DIRECT` input of the value.
+fn retag(deps: &[ColumnDep], transformation: &Transformation, out: &mut Vec<ColumnDep>) {
+    for dep in deps {
+        let mut dep = dep.clone();
+        if !is_indirect(&dep) {
+            dep.transformation = transformation.clone();
+        }
+        if !out.contains(&dep) {
+            out.push(dep);
+        }
+    }
+}
+
 /// Collect all column-ref deps for an expression by mapping each `&Column`
 /// referenced in the expression through the child trace.
 fn deps_for_refs(
@@ -165,15 +188,7 @@ fn deps_for_refs(
         let Some(child_deps) = child_trace.get(idx) else {
             continue;
         };
-        for dep in child_deps {
-            out.push(ColumnDep {
-                catalog: dep.catalog.clone(),
-                schema: dep.schema.clone(),
-                table: dep.table.clone(),
-                field: dep.field.clone(),
-                transformation: transformation.clone(),
-            });
-        }
+        retag(child_deps, transformation, &mut out);
     }
     out
 }
@@ -308,27 +323,11 @@ fn trace_join(j: &Join) -> ColumnTrace {
         for c in &refs {
             if let Some(idx) = column_index(j.left.as_ref(), c) {
                 if let Some(deps) = left_trace.get(idx) {
-                    for dep in deps {
-                        indirect.push(ColumnDep {
-                            catalog: dep.catalog.clone(),
-                            schema: dep.schema.clone(),
-                            table: dep.table.clone(),
-                            field: dep.field.clone(),
-                            transformation: join_t.clone(),
-                        });
-                    }
+                    retag(deps, &join_t, &mut indirect);
                 }
             } else if let Some(idx) = column_index(j.right.as_ref(), c) {
                 if let Some(deps) = right_trace.get(idx) {
-                    for dep in deps {
-                        indirect.push(ColumnDep {
-                            catalog: dep.catalog.clone(),
-                            schema: dep.schema.clone(),
-                            table: dep.table.clone(),
-                            field: dep.field.clone(),
-                            transformation: join_t.clone(),
-                        });
-                    }
+                    retag(deps, &join_t, &mut indirect);
                 }
             }
         }
@@ -444,6 +443,37 @@ fn trace_window(w: &Window, mut child_trace: ColumnTrace) -> ColumnTrace {
     out
 }
 
+/// Unnest column trace rule.
+///
+/// Output column i comes from input column `dependency_indices[i]`. A
+/// column the node unnests (a list or struct column) yields elements or
+/// fields of the input value: its `DIRECT` deps become TRANSFORMATION. Every
+/// other column is repeated per element and passes through unchanged.
+fn trace_unnest(u: &Unnest, child_trace: ColumnTrace) -> ColumnTrace {
+    let unnested: HashSet<usize> = u
+        .list_type_columns
+        .iter()
+        .map(|(idx, _)| *idx)
+        .chain(u.struct_type_columns.iter().copied())
+        .collect();
+    let transformed = direct_transformation();
+    u.dependency_indices
+        .iter()
+        .map(|&idx| {
+            let Some(deps) = child_trace.get(idx) else {
+                return Vec::new();
+            };
+            if unnested.contains(&idx) {
+                let mut out = Vec::new();
+                retag(deps, &transformed, &mut out);
+                out
+            } else {
+                deps.clone()
+            }
+        })
+        .collect()
+}
+
 /// Extension column trace rule (E11).
 ///
 /// Generic passthrough: walk into the (single) child plan and forward its
@@ -462,7 +492,7 @@ fn trace_extension(e: &datafusion::logical_expr::Extension) -> ColumnTrace {
         return trace_plan(inputs[0]);
     }
     record_untraced(format!("Extension({})", e.node.name()));
-    Vec::new()
+    no_deps(e.node.schema().fields().len())
 }
 
 thread_local! {
@@ -488,7 +518,6 @@ fn record_untraced(kind: String) {
 fn untraced_kind(plan: &LogicalPlan) -> String {
     use LogicalPlan::*;
     match plan {
-        Unnest(_) => "Unnest",
         RecursiveQuery(_) => "RecursiveQuery",
         Values(_) => "Values",
         EmptyRelation(_) => "EmptyRelation",
@@ -548,15 +577,26 @@ pub fn trace_plan(plan: &LogicalPlan) -> ColumnTrace {
             let child = trace_plan(w.input.as_ref());
             trace_window(w, child)
         }
+        LogicalPlan::Unnest(u) => {
+            let child = trace_plan(u.input.as_ref());
+            trace_unnest(u, child)
+        }
         LogicalPlan::Extension(e) => trace_extension(e),
-        // No rule for this node kind: empty trace, and the kind is recorded
+        // No rule for this node kind: no deps, and the kind is recorded
         // for the `sqe_lineageQuality` facet (review 610) so the consumer
         // sees "untraced", not "no source".
         other => {
             record_untraced(untraced_kind(other));
-            Vec::new()
+            no_deps(other.schema().fields().len())
         }
     }
+}
+
+/// A trace of `width` columns with no deps. An untraced node keeps its
+/// width: a join or union lines its children's traces up by position, so a
+/// shorter one would hand its columns' places to the next child's.
+fn no_deps(width: usize) -> ColumnTrace {
+    vec![Vec::new(); width]
 }
 
 #[cfg(test)]

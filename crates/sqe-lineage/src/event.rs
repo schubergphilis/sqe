@@ -84,7 +84,7 @@ pub struct SqeQueryFacet {
 
 /// Custom run facet `sqe_lineageQuality`. `complete` is false when at least
 /// one `LogicalPlan` node kind had no column-trace rule; `untraced` lists
-/// those kinds (deduplicated, in plan order), e.g. `["Unnest"]`. Output
+/// those kinds (deduplicated, in plan order), e.g. `["Values"]`. Output
 /// columns that depend on such a node are absent from `columnLineage`, not
 /// wrong, and this facet is how a consumer learns that.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,7 +280,7 @@ pub struct ColumnLineageInput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transformations: Vec<Transformation>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transformation {
     #[serde(rename = "type")]
     pub kind: String,
