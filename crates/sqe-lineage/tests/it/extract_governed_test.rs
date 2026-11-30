@@ -9,7 +9,7 @@
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::TableReference;
 use datafusion::datasource::{provider_as_source, MemTable};
-use datafusion::logical_expr::{col, dml::InsertOp, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{col, dml::InsertOp, lit, LogicalPlan, LogicalPlanBuilder};
 use sqe_lineage::extract;
 use std::sync::Arc;
 
@@ -138,8 +138,49 @@ fn the_namespace_only_table_key_matches_the_same_scan() {
 
 #[test]
 fn an_untraced_node_is_reported_in_the_quality_facet() {
-    // `Unnest` has no column-trace rule: its outputs get no dependencies.
-    // Before 610 the facet simply omitted them; now the run says why.
+    // `Values` has no column-trace rule: the trace stops there and its
+    // columns get no dependencies. Before 610 the facet simply omitted them;
+    // now the run says why. (The plan is built by hand: the wrapper takes
+    // the join's columns positionally, so the traced side comes last.)
+    let values = LogicalPlanBuilder::values(vec![vec![lit(1i64)]])
+        .unwrap()
+        .build()
+        .unwrap();
+    let plan = ctas_over_employees(|b| {
+        LogicalPlanBuilder::from(values)
+            .cross_join(b.project(vec![col("id")]).unwrap().build().unwrap())
+            .unwrap()
+    });
+    let extracted = extract::extract_lineage_governed(
+        &plan,
+        &lookup(),
+        &[],
+        &sqe_lineage::LineageScope::default(),
+    );
+    assert!(!extracted.quality.complete);
+    assert_eq!(extracted.quality.untraced, vec!["Values".to_string()]);
+    let cl = extracted.outputs[0]
+        .facets
+        .columnLineage
+        .as_ref()
+        .expect("facet is still emitted for what could be traced");
+    assert!(
+        cl.fields
+            .get("column1")
+            .is_none_or(|f| f.inputFields.is_empty()),
+        "nothing is guessed for the untraced column: {:?}",
+        cl.fields.get("column1")
+    );
+    // The untraced side keeps its width: `id` is not shifted onto column1.
+    let id = &cl.fields["id"].inputFields;
+    assert_eq!(id.len(), 1, "{id:?}");
+    assert_eq!(id[0].field, "id");
+}
+
+#[test]
+fn unnest_is_traced_through() {
+    // An unnested column holds elements of the list it came from
+    // (TRANSFORMATION); a column beside it is repeated per element (IDENTITY).
     let plan = ctas_over_employees(|b| {
         b.project(vec![col("id"), col("tags")])
             .unwrap()
@@ -152,18 +193,15 @@ fn an_untraced_node_is_reported_in_the_quality_facet() {
         &[],
         &sqe_lineage::LineageScope::default(),
     );
-    assert!(!extracted.quality.complete);
-    assert_eq!(extracted.quality.untraced, vec!["Unnest".to_string()]);
-    let cl = extracted.outputs[0]
-        .facets
-        .columnLineage
-        .as_ref()
-        .expect("facet is still emitted for what could be traced");
-    assert!(
-        cl.fields.is_empty(),
-        "nothing below the Unnest is traced through it; the facet says so instead of guessing: {:?}",
-        cl.fields.keys().collect::<Vec<_>>()
-    );
+    assert!(extracted.quality.complete, "{:?}", extracted.quality);
+    let cl = extracted.outputs[0].facets.columnLineage.as_ref().unwrap();
+    let subtype = |c: &str| {
+        let f = &cl.fields[c].inputFields;
+        assert_eq!(f.len(), 1, "{c}: {f:?}");
+        (f[0].field.clone(), f[0].transformations[0].subtype.clone())
+    };
+    assert_eq!(subtype("id"), ("id".into(), "IDENTITY".into()));
+    assert_eq!(subtype("tags"), ("tags".into(), "TRANSFORMATION".into()));
 }
 
 #[test]

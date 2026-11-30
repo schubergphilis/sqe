@@ -695,11 +695,11 @@ fn dml_insert_source_plan_traces_inputs() {
         panic!("expected LogicalPlan::Dml");
     }
 
-    // `trace_plan` on the Dml node itself returns an empty trace until E14
-    // wires `extract_lineage` to descend into the source subplan and project
-    // it onto the target schema.
+    // `trace_plan` on the Dml node itself traces nothing (`extract_lineage`
+    // descends into the source subplan instead); it keeps the node's width
+    // with no deps per column.
     let dml_trace = columns::trace_plan(&insert);
-    assert!(dml_trace.is_empty());
+    assert!(dml_trace.iter().all(Vec::is_empty), "{dml_trace:?}");
 }
 
 #[test]
