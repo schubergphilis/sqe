@@ -50,7 +50,7 @@ services:
   # adorsys/keycloak-config-cli applies _shared/keycloak/realm-iceberg.json
   # and substitutes $(env:NAME) placeholders (client secret, root password).
   keycloak-config:
-    image: adorsys/keycloak-config-cli:6.5.1-26
+    image: adorsys/keycloak-config-cli:6.6.0-26
     environment:
       KEYCLOAK_URL: http://keycloak:8080
       KEYCLOAK_USER: admin

@@ -46,7 +46,7 @@ services:
       start_period: 20s
 
   keycloak-config:
-    image: adorsys/keycloak-config-cli:6.5.1-26
+    image: adorsys/keycloak-config-cli:6.6.0-26
     environment:
       KEYCLOAK_URL: http://keycloak:8080
       KEYCLOAK_USER: admin
