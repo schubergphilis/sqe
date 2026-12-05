@@ -64,23 +64,23 @@ default:
 
 include:
   - project: '$CI_PROJECT_ROOT_NAMESPACE/aikido'
-    ref: 'af7e72c4424b52618c091e47d438bfea8e772e55'
+    ref: '1deddd0d5a70df8a855ffb36ab6589ecf7d4eefc'
     file: '/ci/templates/guardrails.yml'
   - project: '$CI_PROJECT_ROOT_NAMESPACE/aikido'
-    ref: 'af7e72c4424b52618c091e47d438bfea8e772e55'
+    ref: '1deddd0d5a70df8a855ffb36ab6589ecf7d4eefc'
     file: '/ci/templates/test-rust.yml'
   - project: '$CI_PROJECT_ROOT_NAMESPACE/aikido'
-    ref: 'af7e72c4424b52618c091e47d438bfea8e772e55'
+    ref: '1deddd0d5a70df8a855ffb36ab6589ecf7d4eefc'
     file: '/ci/templates/deploy.yml'
   - project: '$CI_PROJECT_ROOT_NAMESPACE/aikido'
-    ref: 'af7e72c4424b52618c091e47d438bfea8e772e55'
+    ref: '1deddd0d5a70df8a855ffb36ab6589ecf7d4eefc'
     file: '/ci/templates/release.yml'
   - project: '$CI_PROJECT_ROOT_NAMESPACE/aikido'
-    ref: 'af7e72c4424b52618c091e47d438bfea8e772e55'
+    ref: '1deddd0d5a70df8a855ffb36ab6589ecf7d4eefc'
     file: '/ci/templates/consumer-controls.yml'
 
 variables:
-  AIKIDO_SHARED_REF: "af7e72c4424b52618c091e47d438bfea8e772e55"
+  AIKIDO_SHARED_REF: "1deddd0d5a70df8a855ffb36ab6589ecf7d4eefc"
   AIKIDO_CARGO_SUPPLY_CHAIN_IN_TEST: "0"
   AIKIDO_DOCKERFILE: "Dockerfile.ci"
   AIKIDO_SCAN_BUILT_IMAGE_ONLY: "1"
