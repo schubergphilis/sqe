@@ -10,3 +10,9 @@
 # atomics use `try_update`, which 1.99 stabilized when it deprecated
 # `fetch_update`.
 channel = "1.100.1"
+# Install only what the build and the hooks use: the minimal profile skips
+# rust-docs (about 45,000 files per toolchain), and clippy and rustfmt are named
+# so pre-commit and pre-push find them. Cross targets are still added per
+# script (`rustup target add`).
+components = ["rustfmt", "clippy"]
+profile = "minimal"
