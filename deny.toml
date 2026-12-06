@@ -14,10 +14,12 @@
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
-    # paste (v1.0.15): unmaintained but feature-complete proc macro.
-    # Transitive dependency from arrow-flight, datafusion, parquet, tonic.
-    # No known vulnerability. Upstream migration pending.
-    "RUSTSEC-2024-0436",  # review-by 2026-12-25 owner=sqe-maintainers
+    # paste (v1.0.15): unmaintained but feature-complete proc macro, no known
+    # vulnerability. Reviewed 2026-12-06: the only path left is
+    # datafusion-functions-json (vendored, and the 0.56.0 release still uses
+    # it). datafusion-contrib/datafusion-functions-json#156 removes it; drop
+    # this entry with the release that carries it.
+    "RUSTSEC-2024-0436",  # review-by 2027-03-06 owner=sqe-maintainers
     # RSA is absent from Cargo.lock; the JWT provider explicitly uses AWS-LC.
     # Patched pyo3 0.29.2 is locked; old RSA/PyO3 ignores are removed from audit.
     # RUSTSEC-2026-0098/0099/0104 (rustls-webpki 0.101.7) were ignored while the
