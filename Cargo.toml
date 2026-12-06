@@ -234,7 +234,7 @@ hmac = "0.13"
 md-5 = "0.11"
 sha1 = "0.11"
 crc32fast = "1"
-murmur3 = "0.5"
+murmur3 = "0.6"
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 hex = "0.4"
 base64 = "0.23"
