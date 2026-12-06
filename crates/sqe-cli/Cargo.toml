@@ -41,6 +41,7 @@ sqlite-c = ["sqe-catalog/sql-sqlite", "dep:iceberg-catalog-sql"]
 [dependencies]
 sqe-core = { path = "../sqe-core" }
 sqe-catalog = { path = "../sqe-catalog", default-features = false, features = ["rest", "rest-sigv4", "hadoop", "hive-external", "sql-sqlite-rs"] }
+sqe-tvf = { path = "../sqe-tvf" }
 sqe-sql = { path = "../sqe-sql" }
 sqe-trino-functions = { path = "../sqe-trino-functions" }
 sqe-geo = { path = "../sqe-geo" }

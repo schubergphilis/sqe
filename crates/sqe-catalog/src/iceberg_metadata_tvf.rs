@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Each function is implemented as [`TableFunctionImpl`] — the same pattern
-//! as [`crate::read_parquet::ReadParquetFunction`].
+//! as `sqe_tvf::read_parquet::ReadParquetFunction`.
 //!
 //! An optional third argument names the catalog: the `"t$snapshots"` rewrite
 //! turns `cat.ns."t$snapshots"` into `table_snapshots('ns', 't', 'cat')`.

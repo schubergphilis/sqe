@@ -19,7 +19,7 @@
 //!
 //! The function implements [`TableFunctionImpl`] which DataFusion's planner
 //! calls during query planning. Because `call` is synchronous but schema
-//! inference is async we use `crate::runtime_bridge::block_on_compat` to
+//! inference is async we use `sqe_catalog::runtime_bridge::block_on_compat` to
 //! drive the async work, which works on both multi-thread and
 //! current-thread tokio runtimes (issue #83).
 
@@ -40,7 +40,7 @@ use tracing::debug;
 
 use sqe_core::config::{StorageConfig, TvfCaller};
 
-use crate::file_tvf_prepare::{PreparableTableFunction, PreparedProviders};
+use sqe_catalog::file_tvf_prepare::{PreparableTableFunction, PreparedProviders};
 
 /// Named keyword arguments accepted by `read_parquet()`.
 #[derive(Debug, Clone, Default)]
@@ -60,8 +60,8 @@ struct ReadParquetArgs {
 impl ReadParquetArgs {
     /// Project this struct onto the shared [`FileTvfArgs`] shape so the
     /// common register helpers (Azure / GCS) can be called.
-    fn as_file_tvf_args(&self) -> crate::file_tvf_common::FileTvfArgs {
-        crate::file_tvf_common::FileTvfArgs {
+    fn as_file_tvf_args(&self) -> sqe_catalog::file_tvf_common::FileTvfArgs {
+        sqe_catalog::file_tvf_common::FileTvfArgs {
             path: self.path.clone(),
             access_key: self.access_key.clone(),
             secret_key: self.secret_key.clone(),
@@ -79,13 +79,13 @@ impl ReadParquetArgs {
 /// Extract positional + named arguments from the raw `Expr` slice that
 /// DataFusion passes to [`TableFunctionImpl::call`].
 ///
-/// Delegates to [`crate::file_tvf_common::parse_file_tvf_args`] so both
+/// Delegates to [`sqe_catalog::file_tvf_common::parse_file_tvf_args`] so both
 /// named-arg form (`access_key => 'x'`) and the DF54 positional-literal form
 /// (`'access_key=x'`) are accepted for all storage credential keys.
 /// `read_parquet` has no format-specific extra args, so the `extra` closure
 /// always returns `false` (unknown keys produce a plan error).
 fn parse_args(exprs: &[Expr]) -> DFResult<ReadParquetArgs> {
-    let f = crate::file_tvf_common::parse_file_tvf_args("read_parquet", exprs, |_, _| false)?;
+    let f = sqe_catalog::file_tvf_common::parse_file_tvf_args("read_parquet", exprs, |_, _| false)?;
     Ok(ReadParquetArgs {
         path: f.path,
         access_key: f.access_key,
@@ -169,7 +169,7 @@ impl ReadParquetFunction {
         // filesystem / IMDS endpoint. Object-store paths are additionally
         // gated per caller identity (E2E-identity item 1): the engine's
         // static storage key must not read arbitrary `s3://` paths.
-        crate::file_tvf_common::enforce_tvf_path_policy(
+        sqe_catalog::file_tvf_common::enforce_tvf_path_policy(
             "read_parquet",
             &args.as_file_tvf_args(),
             &self.storage,
@@ -232,9 +232,9 @@ async fn build_listing_table(
     // dataset / model paths flow through the same httpfs path as raw
     // HTTPS URLs.
     let mut args_local;
-    let args = if crate::file_tvf_common::is_hf_path(&args.path) {
+    let args = if sqe_catalog::file_tvf_common::is_hf_path(&args.path) {
         args_local = args.clone();
-        let tmp = crate::file_tvf_common::resolve_hf_url(&args.path).ok_or_else(|| {
+        let tmp = sqe_catalog::file_tvf_common::resolve_hf_url(&args.path).ok_or_else(|| {
             datafusion::error::DataFusionError::Plan(format!(
                 "read_parquet: malformed HuggingFace URL '{}'",
                 args.path
@@ -250,7 +250,7 @@ async fn build_listing_table(
 
     // Create a temporary session context so we can register an object store
     // and then use it for schema inference.
-    let tmp_ctx = crate::scoped_table::inference_context(runtime_env)?;
+    let tmp_ctx = sqe_catalog::scoped_table::inference_context(runtime_env)?;
 
     if is_s3_path(&args.path) {
         let s3 = build_s3_store(args, storage)?;
@@ -280,18 +280,18 @@ async fn build_listing_table(
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(s3);
         tmp_ctx.register_object_store(&store_url, Arc::clone(&store));
         debug!(path = %args.path, "Registered S3 object store for read_parquet");
-    } else if crate::file_tvf_common::is_azure_path(&args.path) {
+    } else if sqe_catalog::file_tvf_common::is_azure_path(&args.path) {
         let common_args = args.as_file_tvf_args();
-        crate::file_tvf_common::register_azure_store_if_needed(
+        sqe_catalog::file_tvf_common::register_azure_store_if_needed(
             "read_parquet",
             &tmp_ctx,
             &common_args,
             storage,
         )?;
         debug!(path = %args.path, "Registered Azure object store for read_parquet");
-    } else if crate::file_tvf_common::is_gcs_path(&args.path) {
+    } else if sqe_catalog::file_tvf_common::is_gcs_path(&args.path) {
         let common_args = args.as_file_tvf_args();
-        crate::file_tvf_common::register_gcs_store_if_needed(
+        sqe_catalog::file_tvf_common::register_gcs_store_if_needed(
             "read_parquet",
             &tmp_ctx,
             &common_args,
@@ -302,7 +302,7 @@ async fn build_listing_table(
         // V10 httpfs: HTTPS / HTTP paths use the shared HttpStore
         // builder. Parquet metadata reads need range requests, which
         // object_store::http supports.
-        crate::file_tvf_common::register_http_store_if_needed(
+        sqe_catalog::file_tvf_common::register_http_store_if_needed(
             "read_parquet",
             &tmp_ctx,
             &args.path,
@@ -315,7 +315,7 @@ async fn build_listing_table(
 
     // Infer schema from the files (async — reads Parquet footers).
     let state = tmp_ctx.state();
-    crate::file_tvf_common::ensure_local_files_exist(
+    sqe_catalog::file_tvf_common::ensure_local_files_exist(
         "read_parquet",
         &state,
         &listing_url,
@@ -330,7 +330,7 @@ async fn build_listing_table(
         .with_schema(schema);
 
     let table = ListingTable::try_new(config)?;
-    Ok(crate::scoped_table::ScopedTable::bind(
+    Ok(sqe_catalog::scoped_table::ScopedTable::bind(
         Arc::new(table),
         tmp_ctx.runtime_env(),
     ))
@@ -407,7 +407,8 @@ fn s3_builder(args: &ReadParquetArgs, storage: &StorageConfig) -> DFResult<Amazo
     }
     // No static key: resolve through the AWS SDK chain (profile, SSO, IMDS).
     if access_key.is_empty() {
-        if let Some(provider) = crate::file_tvf_common::sdk_object_store_credentials_or_none() {
+        if let Some(provider) = sqe_catalog::file_tvf_common::sdk_object_store_credentials_or_none()
+        {
             builder = builder.with_credentials(provider);
         }
     }
@@ -820,7 +821,7 @@ mod tests {
         // list_files_cache is disabled so a directory relists per read.
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         let runtime = RuntimeEnvBuilder::new()
-            .with_cache_manager(crate::lazy_object_store::external_store_cache_config())
+            .with_cache_manager(sqe_catalog::lazy_object_store::external_store_cache_config())
             .build_arc()
             .unwrap();
         let ctx = SessionContext::new_with_config_rt(Default::default(), runtime);
@@ -897,7 +898,7 @@ mod tests {
         write_parquet_file(&file, 4);
         let fixed_runtime = RuntimeEnvBuilder::new()
             .with_cache_manager(
-                crate::lazy_object_store::external_store_cache_config()
+                sqe_catalog::lazy_object_store::external_store_cache_config()
                     .with_metadata_cache_limit(0)
                     .with_file_statistics_cache_limit(0),
             )

@@ -4,6 +4,7 @@ members = [
     "crates/sqe-core",
     "crates/sqe-auth",
     "crates/sqe-catalog",
+    "crates/sqe-tvf",
     "crates/sqe-sql",
     "crates/sqe-policy-api",
     "crates/sqe-policy",

@@ -28,6 +28,7 @@
         "sqe-sql",
         "sqe-trino-functions",
         "sqe-trino-protocol",
+        "sqe-tvf",
         "sqe-write"
       ]
     },
@@ -54,6 +55,7 @@
         "sqe-sql",
         "sqe-trino-compat",
         "sqe-trino-functions",
+        "sqe-tvf",
         "sqe-write"
       ]
     },
@@ -161,6 +163,12 @@
     },
     "sqe-trino-protocol": {
       "deps": []
+    },
+    "sqe-tvf": {
+      "deps": [
+        "sqe-catalog",
+        "sqe-core"
+      ]
     },
     "sqe-worker": {
       "deps": [

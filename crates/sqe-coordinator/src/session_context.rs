@@ -903,7 +903,7 @@ pub async fn create_session_context(
                 &ctx,
                 "read_parquet",
                 Arc::new(
-                    sqe_catalog::read_parquet::ReadParquetFunction::with_caller(
+                    sqe_tvf::read_parquet::ReadParquetFunction::with_caller(
                         config.storage.clone(),
                         tvf_caller.clone(),
                     )
@@ -921,7 +921,7 @@ pub async fn create_session_context(
                 &ctx,
                 "read_csv",
                 Arc::new(
-                    sqe_catalog::read_csv::ReadCsvFunction::with_caller(
+                    sqe_tvf::read_csv::ReadCsvFunction::with_caller(
                         config.storage.clone(),
                         tvf_caller.clone(),
                     )
@@ -932,7 +932,7 @@ pub async fn create_session_context(
                 &ctx,
                 "read_json",
                 Arc::new(
-                    sqe_catalog::read_json::ReadJsonFunction::with_caller(
+                    sqe_tvf::read_json::ReadJsonFunction::with_caller(
                         config.storage.clone(),
                         tvf_caller,
                     )
@@ -1826,7 +1826,7 @@ allowed_object_store_prefixes = ["s3://shared-landing/"]
         FileTableFunctions::register(
             &ctx,
             "read_parquet",
-            Arc::new(sqe_catalog::read_parquet::ReadParquetFunction::with_caller(
+            Arc::new(sqe_tvf::read_parquet::ReadParquetFunction::with_caller(
                 config.storage.clone(),
                 tvf_caller_for(&alice(), &flattened, "ws_b", true),
             )),

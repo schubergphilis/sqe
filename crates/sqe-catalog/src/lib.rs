@@ -34,7 +34,6 @@ pub mod parallel_scan;
 pub mod physical_to_predicate;
 pub mod pruning_stats;
 pub mod puffin_stats;
-pub mod read_csv;
 #[cfg(feature = "rest")]
 pub mod rest_catalog;
 pub mod runtime_bridge;
@@ -47,9 +46,6 @@ pub mod txn;
 pub mod vended_credentials;
 pub mod write_probe;
 pub use session_tuning::{engine_context, engine_session_config};
-pub mod read_json;
-mod read_json_buffer;
-pub mod read_parquet;
 pub mod scan_memory;
 #[cfg(feature = "rest")]
 pub mod schema_provider;
@@ -111,7 +107,7 @@ pub mod geo_prune;
 
 #[cfg(test)]
 mod parquet_delta_skip_tests;
-mod scoped_table;
+pub mod scoped_table;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 pub mod variant_prune;

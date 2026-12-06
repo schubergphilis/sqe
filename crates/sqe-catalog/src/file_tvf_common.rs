@@ -558,14 +558,12 @@ where
 /// where object_store keeps its own env/IMDS resolution. Gated here so the
 /// S3 builders below stay feature-independent.
 #[cfg(any(feature = "glue", feature = "s3tables"))]
-pub(crate) fn sdk_object_store_credentials_or_none() -> Option<object_store::aws::AwsCredentialProvider>
-{
+pub fn sdk_object_store_credentials_or_none() -> Option<object_store::aws::AwsCredentialProvider> {
     Some(crate::aws_config::sdk_object_store_credentials())
 }
 
 #[cfg(not(any(feature = "glue", feature = "s3tables")))]
-pub(crate) fn sdk_object_store_credentials_or_none() -> Option<object_store::aws::AwsCredentialProvider>
-{
+pub fn sdk_object_store_credentials_or_none() -> Option<object_store::aws::AwsCredentialProvider> {
     None
 }
 

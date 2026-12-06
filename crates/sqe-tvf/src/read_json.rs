@@ -63,12 +63,12 @@ use tracing::debug;
 use futures::future::BoxFuture;
 use sqe_core::config::{StorageConfig, TvfCaller};
 
-use crate::file_tvf_common::{
+use sqe_catalog::file_tvf_common::{
     parse_file_tvf_args, register_azure_store_if_needed, register_gcs_store_if_needed,
     register_http_store_if_needed, register_s3_store_if_needed, rewrite_hf_path_in_place,
     FileTvfArgs,
 };
-use crate::file_tvf_prepare::{PreparableTableFunction, PreparedProviders};
+use sqe_catalog::file_tvf_prepare::{PreparableTableFunction, PreparedProviders};
 
 const FN_NAME: &str = "read_json";
 
@@ -251,7 +251,7 @@ impl ReadJsonFunction {
 
         // Issue #10: TVF path / host policy check. Object-store paths are
         // additionally gated per caller identity (E2E-identity item 1).
-        crate::file_tvf_common::enforce_tvf_path_policy(
+        sqe_catalog::file_tvf_common::enforce_tvf_path_policy(
             FN_NAME,
             &args,
             &self.storage,
@@ -342,7 +342,7 @@ async fn build_json_listing_table(
 
     let listing_url = ListingTableUrl::parse(&args.path)?;
 
-    let tmp_ctx = crate::scoped_table::inference_context(runtime_env)?;
+    let tmp_ctx = sqe_catalog::scoped_table::inference_context(runtime_env)?;
     register_s3_store_if_needed(FN_NAME, &tmp_ctx, &args, storage, None)?;
     register_azure_store_if_needed(FN_NAME, &tmp_ctx, &args, storage)?;
     register_gcs_store_if_needed(FN_NAME, &tmp_ctx, &args, storage)?;
@@ -364,7 +364,7 @@ async fn build_json_listing_table(
     let listing_options = ListingOptions::new(Arc::new(format)).with_file_extension(extension);
 
     let state = tmp_ctx.state();
-    crate::file_tvf_common::ensure_local_files_exist(
+    sqe_catalog::file_tvf_common::ensure_local_files_exist(
         FN_NAME,
         &state,
         &listing_url,
@@ -380,7 +380,7 @@ async fn build_json_listing_table(
 
     let table = ListingTable::try_new(config)?;
     debug!(path = %args.path, "read_json: built ListingTable");
-    Ok(crate::scoped_table::ScopedTable::bind(
+    Ok(sqe_catalog::scoped_table::ScopedTable::bind(
         Arc::new(table),
         tmp_ctx.runtime_env(),
     ))
@@ -527,7 +527,7 @@ mod tests {
     /// Register `read_json` the way the engine does (through the file
     /// table-function registry, review 806), so `plan` can prepare it.
     fn register_json(ctx: &datafusion::prelude::SessionContext, storage: StorageConfig) {
-        crate::file_tvf_prepare::FileTableFunctions::register(
+        sqe_catalog::file_tvf_prepare::FileTableFunctions::register(
             ctx,
             "read_json",
             Arc::new(ReadJsonFunction::new(storage)),
@@ -540,7 +540,7 @@ mod tests {
         ctx: &datafusion::prelude::SessionContext,
         sql: &str,
     ) -> DFResult<datafusion::dataframe::DataFrame> {
-        crate::file_tvf_prepare::plan_sql(ctx, sql).await
+        sqe_catalog::file_tvf_prepare::plan_sql(ctx, sql).await
     }
 
     #[tokio::test]
@@ -559,12 +559,12 @@ mod tests {
         };
         let ctx = SessionContext::new();
         register_json(&ctx, storage);
-        let df = plan(&ctx, &format!(
-                "SELECT count(*) AS n FROM read_json('{}')",
-                path.display()
-            ))
-            .await
-            .unwrap();
+        let df = plan(
+            &ctx,
+            &format!("SELECT count(*) AS n FROM read_json('{}')", path.display()),
+        )
+        .await
+        .unwrap();
         let batches = df.collect().await.unwrap();
         // 2 rows expected.
         let n = batches[0]
@@ -592,12 +592,15 @@ mod tests {
         };
         let ctx = SessionContext::new();
         register_json(&ctx, storage);
-        let df = plan(&ctx, &format!(
+        let df = plan(
+            &ctx,
+            &format!(
                 "SELECT count(*) AS n FROM read_json('{}', 'format=array')",
                 path.display()
-            ))
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
         let n = df.collect().await.unwrap()[0]
             .column(0)
             .as_any()
@@ -626,7 +629,11 @@ mod tests {
         // reaches this TVF's `call()`, so `format => 'array'` here would
         // fail on an unrelated parser error instead of exercising the
         // policy gate.
-        let res = plan(&ctx, "SELECT * FROM read_json('/etc/shadow', 'format=array')").await;
+        let res = plan(
+            &ctx,
+            "SELECT * FROM read_json('/etc/shadow', 'format=array')",
+        )
+        .await;
         // Either plan-time or collect-time error; assert it errors and never reads.
         let err = match res {
             Err(e) => e.to_string(),
@@ -692,15 +699,15 @@ mod tests {
         // streaming path (`build_json_listing_table` +
         // `FileCompressionType::GZIP`), unlike `reads_gzipped_array` below
         // which forces the buffer path via `format => 'array'`.
-        let n = plan(&ctx, &format!(
-                "SELECT count(*) AS n FROM read_json('{}')",
-                path.display()
-            ))
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap()[0]
+        let n = plan(
+            &ctx,
+            &format!("SELECT count(*) AS n FROM read_json('{}')", path.display()),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()[0]
             .column(0)
             .as_any()
             .downcast_ref::<arrow_array::Int64Array>()
@@ -735,15 +742,18 @@ mod tests {
         // because this raw SessionContext hasn't gone through the
         // coordinator's named-TVF-arg rewrite; see
         // `buffer_path_rejects_local_secret` above for the full rationale.
-        let n = plan(&ctx, &format!(
+        let n = plan(
+            &ctx,
+            &format!(
                 "SELECT count(*) AS n FROM read_json('{}', 'format=array')",
                 path.display()
-            ))
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap()[0]
+            ),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()[0]
             .column(0)
             .as_any()
             .downcast_ref::<arrow_array::Int64Array>()
@@ -780,15 +790,15 @@ mod tests {
         register_json(&ctx, storage);
         // Zip always routes to the buffer path regardless of `format`, so no
         // positional arg is needed here (unlike the array case above).
-        let n = plan(&ctx, &format!(
-                "SELECT count(*) AS n FROM read_json('{}')",
-                path.display()
-            ))
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap()[0]
+        let n = plan(
+            &ctx,
+            &format!("SELECT count(*) AS n FROM read_json('{}')", path.display()),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap()[0]
             .column(0)
             .as_any()
             .downcast_ref::<arrow_array::Int64Array>()
@@ -815,12 +825,15 @@ mod tests {
         register_json(&ctx, storage);
         // `newline_delimited=false` is the legacy alias for `format=array`;
         // this locks the newline_delimited => framing::Array => buffer route.
-        let df = plan(&ctx, &format!(
+        let df = plan(
+            &ctx,
+            &format!(
                 "SELECT count(*) AS n FROM read_json('{}', 'newline_delimited=false')",
                 path.display()
-            ))
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
         let n = df.collect().await.unwrap()[0]
             .column(0)
             .as_any()
