@@ -219,7 +219,7 @@ services:
 
   # ── Polaris — Iceberg REST catalog, Ranger authorizer + Keycloak OIDC ─
   polaris:
-    image: apache/polaris:1.9.0
+    image: apache/polaris:1.9.1
     # The image sizes its heap at 80% of visible memory; uncapped that is the
     # whole Docker VM, and per-request S3 FileIO garbage grows until the VM's
     # OOM killer stops the JVM. Capped, it collects (live set < 200 MB).

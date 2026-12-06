@@ -35,7 +35,7 @@
 # Ranger plugin config files (ranger-spark-security.xml, ranger-spark-audit.xml)
 # are mounted from the host into /opt/spark/conf/ at runtime.
 
-FROM apache/spark:3.5.9-scala2.12-java17-ubuntu@sha256:5eb9236efcfee5e447d6fe30cf8376e2ca4f79671350ed89f990f9b3e84b954c
+FROM apache/spark:3.5.10-scala2.12-java17-ubuntu@sha256:41da384441fd153220c33f6a73f95a7b44ae0a2ecf188d57cf265eec465b9dd8
 
 USER root
 
