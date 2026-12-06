@@ -1,5 +1,6 @@
 # cargo-audit reads this file separately from cargo-deny's deny.toml.
-# Every retained exception has an unchanged review date and owner.
+# Every retained exception carries a review date and owner; keep them in step
+# with deny.toml.
 #
 # Removed on 2026-10-02: RUSTSEC-2023-0071 (rsa is absent from Cargo.lock,
 # including the explicitly selected AWS-LC JWT provider), and
@@ -19,8 +20,9 @@
 # `sqe-catalog/sql-sqlite` features. Drop the ignore with a sqlx release that
 # accepts libsqlite3-sys >= 0.39.
 #
-# paste 1.0.15 is an unmaintained proc macro with no known vulnerability;
-# upstream Arrow/DataFusion/tonic migration is still pending.
+# paste 1.0.15 is an unmaintained proc macro with no known vulnerability.
+# Reviewed 2026-12-06: only the vendored datafusion-functions-json still pulls
+# it; drop the ignore with the upstream release that removes it.
 #
 # RUSTSEC-2026-0542/0543/0555: humantime, chrono and chrono-tz were declared
 # unmaintained on 2026-11-17 (chronotope/chrono#1768), with no fixed release
@@ -29,7 +31,7 @@
 # to jiff or time.
 [advisories]
 ignore = [
-    "RUSTSEC-2024-0436",  # review-by 2026-12-25 owner=sqe-maintainers
+    "RUSTSEC-2024-0436",  # review-by 2027-03-06 owner=sqe-maintainers (paste; see deny.toml)
     "RUSTSEC-2026-0459",  # review-by 2027-01-09 owner=sqe-maintainers
     "RUSTSEC-2026-0542",  # review-by 2027-01-17 owner=sqe-maintainers
     "RUSTSEC-2026-0543",  # review-by 2027-01-17 owner=sqe-maintainers
