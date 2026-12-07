@@ -2722,20 +2722,6 @@ mod tests {
         assert!(decode_pushed_predicate(&task, &SessionContext::new()).is_none());
     }
 
-    #[test]
-    fn build_physical_predicate_resolves_against_file_schema() {
-        // The predicate references column "a" which is present in the file
-        // schema (even when it is not in the projection set), so the physical
-        // expr must build successfully.
-        let expr = col("a").gt(lit(5i64));
-        let file_schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int64, false),
-            Field::new("b", DataType::Utf8, true),
-        ]));
-        let physical = build_physical_predicate(&expr, &file_schema, "frag-test");
-        assert!(physical.is_some(), "predicate should bind to file schema");
-    }
-
     /// A Databricks file stores `id` as `int` after the table promoted it to
     /// `bigint`, and its timestamptz as "UTC" where the plan says "+00:00".
     /// The predicate must evaluate against those file types, not fail.

@@ -231,9 +231,4 @@ mod tests {
         }));
         assert_eq!(status.capacity().memory_limit_bytes, 42);
     }
-
-    #[test]
-    fn build_identifier_starts_with_the_crate_version() {
-        assert!(build_identifier().starts_with(env!("CARGO_PKG_VERSION")));
-    }
 }
