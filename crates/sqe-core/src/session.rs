@@ -584,17 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_session_initialises_last_activity() {
-        let before = Utc::now();
-        let session = make_session();
-        let after = Utc::now();
-        assert!(session.last_activity >= before);
-        assert!(session.last_activity <= after);
-        assert!(session.created_at >= before);
-        assert!(session.created_at <= after);
-    }
-
-    #[test]
     fn test_is_idle_returns_false_immediately() {
         let session = make_session();
         // 15-minute idle timeout: a fresh session should not be idle

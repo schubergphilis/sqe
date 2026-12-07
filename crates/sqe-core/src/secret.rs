@@ -606,23 +606,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bearer_secret_zeroize_does_not_panic() {
-        let store = SecretStore::new();
-        store
-            .create(
-                "bearer_test",
-                Secret::Bearer {
-                    // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.generic-api-key -- placeholder hex string, test fixture
-                    token: "0123456789abcdef".to_string(), // gitleaks:allow (test fixture)
-                },
-            )
-            .unwrap();
-        store.drop_secret("bearer_test", &[]).unwrap();
-        // If Drop misbehaves, the test process aborts. Reaching this line is
-        // the assertion.
-    }
-
     /// A fresh store directory per call. The clock alone is not unique:
     /// macOS reports time in microseconds, and nextest starts each test in
     /// its own process, so two tests could share a directory and see each

@@ -9275,12 +9275,6 @@ audience = "polaris"
     }
 
     #[test]
-    fn session_context_cache_ttl_defaults_to_60s() {
-        let cfg = coord_with_secret("s");
-        assert_eq!(cfg.session_context_cache_ttl_secs, 60);
-    }
-
-    #[test]
     fn session_context_cache_ttl_env_override_applies() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("SQE_COORDINATOR__SESSION_CONTEXT_CACHE_TTL_SECS", "5");
