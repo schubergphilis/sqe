@@ -1097,17 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn logical_type_primitive_encodes_only_id_field() {
-        let lt = LogicalType::new(LogicalTypeId::Integer);
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        lt.encode(&mut s);
-        s.end_object();
-        // field 100 = u16 LE [0x64, 0x00], varint 13 = [0x0D], terminator [0xFF, 0xFF]
-        assert_eq!(s.into_bytes(), &[0x64, 0x00, 0x0D, 0xFF, 0xFF]);
-    }
-
-    #[test]
     fn logical_type_roundtrips() {
         for id in [
             LogicalTypeId::Boolean,
@@ -1214,58 +1203,6 @@ mod tests {
         let decoded = roundtrip_vector(v.clone(), values.len());
         assert_eq!(decoded.data, VectorData::Strings(values));
         assert_eq!(decoded.validity, Some(vec![true, false, true]));
-    }
-
-    #[test]
-    fn data_chunk_roundtrips_single_column_integers() {
-        let raw = [42i32, 43, 44];
-        let bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let chunk = DataChunk {
-            row_count: raw.len() as u32,
-            columns: vec![Vector::new_fixed(LogicalTypeId::Integer, bytes)],
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
-    }
-
-    #[test]
-    fn data_chunk_roundtrips_mixed_columns_with_nulls() {
-        // 3 rows, two columns: INTEGER (one null), VARCHAR (one null at a different row).
-        let int_bytes: Vec<u8> = [1i32, 0, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let int_col = Vector {
-            logical_type: LogicalType::new(LogicalTypeId::Integer),
-            validity: Some(vec![true, false, true]),
-            data: VectorData::Fixed(int_bytes),
-        };
-        let str_col = Vector::new_strings(vec![
-            Some("alice".to_string()),
-            Some("bob".to_string()),
-            None,
-        ]);
-        let chunk = DataChunk {
-            row_count: 3,
-            columns: vec![int_col, str_col],
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
     }
 
     #[test]

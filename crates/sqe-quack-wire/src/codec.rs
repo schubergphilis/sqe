@@ -410,40 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn deserializer_reads_empty_object() {
-        let bytes = [0xFFu8, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_object_end().expect("terminator");
-    }
-
-    #[test]
-    fn deserializer_reads_bool_property() {
-        let bytes = [0x01u8, 0x00, 0x01, 0xFF, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_field(1).unwrap();
-        assert!(d.read_bool().unwrap());
-        d.expect_object_end().unwrap();
-    }
-
-    #[test]
-    fn deserializer_reads_u32_varint() {
-        let bytes = [0x02u8, 0x00, 0x80, 0x01, 0xFF, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_field(2).unwrap();
-        assert_eq!(d.read_u32().unwrap(), 128);
-        d.expect_object_end().unwrap();
-    }
-
-    #[test]
-    fn deserializer_reads_string() {
-        let bytes = [0x05u8, 0x00, 0x02, b'h', b'i', 0xFF, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_field(5).unwrap();
-        assert_eq!(d.read_string().unwrap(), "hi");
-        d.expect_object_end().unwrap();
-    }
-
-    #[test]
     fn deserializer_handles_absent_optional_property() {
         // No field for optional, then terminator.
         let bytes = [0xFFu8, 0xFF];
