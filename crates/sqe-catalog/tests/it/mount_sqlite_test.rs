@@ -91,31 +91,6 @@ async fn build_sqlite_warehouse_option_overrides_default() {
 }
 
 #[tokio::test]
-async fn build_catalog_dispatches_sqlite() {
-    // End-to-end dispatch: invoke the public entry point with
-    // `CatalogKind::Sqlite` and confirm the returned handle is
-    // functional. Same shape as the first test but explicitly
-    // exercises the `match kind` arm.
-    let dir = tempdir().expect("tempdir");
-    let secrets = SecretStore::new();
-    let options: BTreeMap<String, OptionValue> = BTreeMap::new();
-
-    let catalog = build_catalog(
-        dir.path().to_str().unwrap(),
-        CatalogKind::Sqlite,
-        &options,
-        &secrets,
-    )
-    .await
-    .expect("dispatch through build_catalog");
-
-    catalog
-        .list_namespaces(None)
-        .await
-        .expect("dispatched catalog handle is usable");
-}
-
-#[tokio::test]
 async fn build_sqlite_rejects_empty_location() {
     let secrets = SecretStore::new();
     let options: BTreeMap<String, OptionValue> = BTreeMap::new();

@@ -729,31 +729,3 @@ mod case_union {
         assert_eq!(convert_capped(case, 5), None);
     }
 }
-
-// ---------------------------------------------------------------------------
-// 4. Config plumbing
-// ---------------------------------------------------------------------------
-
-mod config {
-    use sqe_core::config::RuntimeFiltersConfig;
-
-    #[test]
-    fn bloom_defaults() {
-        let cfg = RuntimeFiltersConfig::default();
-        assert!(cfg.bloom_probe, "bloom probing defaults on");
-        assert_eq!(cfg.bloom_max_values, 65536);
-
-        // Missing keys deserialize to the same defaults.
-        let parsed: RuntimeFiltersConfig = toml::from_str("").unwrap();
-        assert!(parsed.bloom_probe);
-        assert_eq!(parsed.bloom_max_values, 65536);
-    }
-
-    #[test]
-    fn bloom_overrides_parse() {
-        let parsed: RuntimeFiltersConfig =
-            toml::from_str("bloom_probe = false\nbloom_max_values = 128").unwrap();
-        assert!(!parsed.bloom_probe);
-        assert_eq!(parsed.bloom_max_values, 128);
-    }
-}

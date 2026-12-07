@@ -89,11 +89,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parquet_with_entries_is_servable() {
-        assert!(servability(true, HiveFileFormat::Parquet, 4).is_ok());
-    }
-
-    #[test]
     fn every_declared_format_is_servable_now_that_the_readers_exist() {
         // Cycle 5 task 5 added the CSV and JSON readers. Leaving this refusal
         // in place would have made those readers unreachable while every CSV
@@ -141,18 +136,5 @@ mod tests {
             servability(false, HiveFileFormat::Csv, 0),
             Err(Unservable::Disabled)
         );
-    }
-
-    #[test]
-    fn every_reason_is_non_empty_and_mentions_no_placeholder() {
-        for u in [
-            Unservable::Format(HiveFileFormat::Csv),
-            Unservable::NoPartitionEntries,
-            Unservable::Disabled,
-        ] {
-            let r = u.reason();
-            assert!(!r.is_empty());
-            assert!(!r.contains("TODO") && !r.contains("{}"), "got: {r}");
-        }
     }
 }

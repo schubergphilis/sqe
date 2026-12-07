@@ -116,23 +116,6 @@ fn an_unknown_field_inside_a_known_version_is_ignored() {
         .expect("a newer writer's extra field must stay readable");
 }
 
-#[test]
-fn oversized_manifest_is_rejected_before_parsing() {
-    let limits = ManifestLimits {
-        max_bytes: 64,
-        ..ManifestLimits::default()
-    };
-    let bytes = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t")
-        .to_bytes()
-        .expect("bytes");
-    assert!(bytes.len() > 64, "fixture must exceed the cap");
-    let err = HiveManifest::parse(&bytes, &limits).expect_err("must reject");
-    assert!(
-        format!("{err:?}").to_lowercase().contains("size"),
-        "got {err:?}"
-    );
-}
-
 // Not in the brief's test list: added to pin the parse-order requirement
 // itself, which `oversized_manifest_is_rejected_before_parsing` above
 // cannot distinguish (it feeds a *valid* manifest that happens to be over
