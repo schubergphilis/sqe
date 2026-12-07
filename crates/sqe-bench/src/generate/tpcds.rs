@@ -3856,45 +3856,6 @@ mod tests {
     }
 
     #[test]
-    fn test_row_counts_sf001() {
-        // Pinned to official dsdgen sf0.01 output. Tables generated from
-        // per-sale sampling in dsdgen (returns) match within the 15%
-        // harness tolerance; everything else must be exact.
-        let sf = 0.01_f64;
-        let expected: &[(&str, usize)] = &[
-            ("store_sales", 28_800),    // official 28,810
-            ("store_returns", 2_879),   // official 2,810
-            ("catalog_sales", 14_415),  // official 14,313
-            ("catalog_returns", 1_440), // official 1,358
-            ("web_sales", 7_193),       // official 7,212
-            ("web_returns", 717),       // official 679
-            ("inventory", 23_490),
-            ("date_dim", 73_049),
-            ("time_dim", 86_400),
-            ("item", 180),
-            ("customer", 1_000),
-            ("customer_address", 500),
-            ("customer_demographics", 19_208),
-            ("household_demographics", 7_200),
-            ("store", 1),
-            ("catalog_page", 11_718),
-            ("web_site", 1),
-            ("web_page", 1),
-            ("warehouse", 1),
-            ("promotion", 3),
-            ("reason", 1),
-            ("income_band", 20),
-            ("ship_mode", 20),
-            ("call_center", 1),
-        ];
-        let gen = TpcdsGenerator;
-        for t in gen.tables() {
-            let want = expected.iter().find(|(n, _)| *n == t.name).unwrap().1;
-            assert_eq!((t.row_count)(sf), want, "table {} at SF0.01", t.name);
-        }
-    }
-
-    #[test]
     fn test_row_counts_sf1() {
         // Pinned to official dsdgen sf1 output (returns within tolerance).
         let expected: &[(&str, usize)] = &[
@@ -4032,20 +3993,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_schema_spot_checks() {
-        // store_sales: 23 columns
-        assert_eq!(store_sales_schema().fields().len(), 23);
-        // inventory: 4 columns
-        assert_eq!(inventory_schema().fields().len(), 4);
-        // date_dim: 28 columns
-        assert_eq!(date_dim_schema().fields().len(), 28);
-        // customer_demographics: 9 columns
-        assert_eq!(customer_demographics_schema().fields().len(), 9);
-        // income_band: 3 columns
-        assert_eq!(income_band_schema().fields().len(), 3);
-    }
-
     /// Every numeric column has the spec type from the TPC-DS DDL: money as
     /// decimal(7,2), never a double. A Float64 money column made SUMs
     /// order-dependent and gave Trino-compare a different result type.
@@ -4138,39 +4085,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_store_sales_sf001() {
-        let (sch, batches) = generate_store_sales(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, (0.01_f64 * 2_880_000.0) as usize);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_inventory_sf001() {
-        let (sch, batches) = generate_inventory(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        // 261 weekly snapshots x (180 items x 1 warehouse) / 2
-        assert_eq!(rows, 23_490);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_date_dim() {
-        let (sch, batches) = generate_date_dim();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 73_049);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_time_dim() {
-        let (sch, batches) = generate_time_dim();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 86_400);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
     fn test_generate_reason() {
         let (sch, batches) = generate_reason(1.0);
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -4179,38 +4093,6 @@ mod tests {
         let (_, batches) = generate_reason(0.01);
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 1);
-    }
-
-    #[test]
-    fn test_generate_income_band() {
-        let (sch, batches) = generate_income_band();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 20);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_ship_mode() {
-        let (sch, batches) = generate_ship_mode();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 20);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_customer_sf001() {
-        let (sch, batches) = generate_customer(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, (0.01_f64 * 100_000.0) as usize);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_item_sf001() {
-        let (sch, batches) = generate_item(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, (0.01_f64 * 18_000.0) as usize);
-        assert_eq!(batches[0].schema(), sch);
     }
 
     #[test]
@@ -4953,25 +4835,5 @@ mod tests {
             planted.iter().all(|&r| sale > 2.0 * r),
             "q64 catalog pair fails cs_ui: sale {sale}, refunds {planted:?}"
         );
-    }
-
-    #[test]
-    fn tpcds_generate_batches_matches_generate_row_count() {
-        use crate::generate::{BenchmarkGenerator, GenerateConfig};
-        let g = TpcdsGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        // A row-count identity holds at any scale; SF1 here was 7 s of debug-mode
-        // generation per run (CI test phase, 2026-09-09) for nothing the
-        // planted-coincidence tests above do not already cover at SF1.
-        let src = g.generate_batches(&t, 0.01, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

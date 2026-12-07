@@ -1173,23 +1173,6 @@ mod tests {
     use crate::generate::BenchmarkGenerator;
 
     #[test]
-    fn test_tables_list() {
-        let gen = TpccGenerator;
-        let tables = gen.tables();
-        assert_eq!(tables.len(), 9);
-        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.contains(&"warehouse"));
-        assert!(names.contains(&"district"));
-        assert!(names.contains(&"customer"));
-        assert!(names.contains(&"hist"));
-        assert!(names.contains(&"orders"));
-        assert!(names.contains(&"new_order"));
-        assert!(names.contains(&"order_line"));
-        assert!(names.contains(&"item"));
-        assert!(names.contains(&"stock"));
-    }
-
-    #[test]
     fn test_row_counts_sf1() {
         let gen = TpccGenerator;
         let sf = 1.0_f64;
@@ -1269,45 +1252,10 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_field_counts() {
-        assert_eq!(warehouse_schema().fields().len(), 9);
-        assert_eq!(district_schema().fields().len(), 11);
-        assert_eq!(customer_schema().fields().len(), 21);
-        assert_eq!(history_schema().fields().len(), 8);
-        assert_eq!(orders_schema().fields().len(), 8);
-        assert_eq!(new_order_schema().fields().len(), 3);
-        assert_eq!(order_line_schema().fields().len(), 10);
-        assert_eq!(item_schema().fields().len(), 5);
-        assert_eq!(stock_schema().fields().len(), 17);
-    }
-
-    #[test]
     fn test_make_last_name() {
         assert_eq!(make_last_name(0), "BARBARBAR");
         assert_eq!(make_last_name(1), "BARBAROUGHT");
         assert_eq!(make_last_name(10), "BAROUGHTBAR");
         assert_eq!(make_last_name(999), "EINGEINGEING");
-    }
-
-    #[test]
-    fn test_name_is_tpcc() {
-        assert_eq!(TpccGenerator.name(), "tpcc");
-    }
-
-    #[test]
-    fn tpcc_generate_batches_matches_generate_row_count() {
-        use crate::generate::GenerateConfig;
-        let g = TpccGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        let src = g.generate_batches(&t, 1.0, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

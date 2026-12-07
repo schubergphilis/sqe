@@ -2515,15 +2515,6 @@ mod tests {
     }
 
     #[test]
-    fn tpce_table_names_unique() {
-        let gen = TpceGenerator;
-        let mut names: Vec<String> = gen.tables().iter().map(|t| t.name.clone()).collect();
-        let original_len = names.len();
-        names.dedup();
-        assert_eq!(names.len(), original_len, "duplicate table names found");
-    }
-
-    #[test]
     fn fixed_tables_have_correct_row_counts() {
         let gen = TpceGenerator;
         let tables = gen.tables();

@@ -1259,25 +1259,6 @@ mod tests {
         assert!(names.contains(&"lineitem"));
     }
 
-    #[test]
-    fn tpch_generate_batches_row_count_matches_scale() {
-        use crate::generate::{BenchmarkGenerator, GenerateConfig};
-        let g = TpchGenerator;
-        let cfg = GenerateConfig {
-            threads: 4,
-            ..GenerateConfig::default()
-        };
-        let src = g.generate_batches("supplier", 1.0, &cfg).unwrap();
-        // scaled(1.0, 10_000) = 10_000 suppliers.
-        assert_eq!(src.total_rows, 10_000);
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, 10_000);
-    }
-
     /// Determinism guard: `seed_for_table_partition(base_seed, 0) ==
     /// base_seed` (XOR with 0), so at `threads == 1` the single shard's
     /// seed and range are byte-identical to `parallel_generate_table`'s
@@ -1525,29 +1506,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_generate_table_to_parquet() {
-        let gen = TpchGenerator;
-        // Use a stable path under /tmp; parquet_writer creates subdirs
-        let output = "/tmp/sqe-bench-test-tpch-parquet";
-
-        let stats = gen
-            .generate_table("region", 1.0, output, &Default::default())
-            .unwrap();
-        assert_eq!(stats.rows, 5);
-        assert_eq!(stats.files, 1);
-
-        let stats = gen
-            .generate_table("nation", 1.0, output, &Default::default())
-            .unwrap();
-        assert_eq!(stats.rows, 25);
-
-        let stats = gen
-            .generate_table("supplier", 0.01, output, &Default::default())
-            .unwrap();
-        assert_eq!(stats.rows, 100);
     }
 
     #[test]

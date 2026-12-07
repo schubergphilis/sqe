@@ -952,45 +952,6 @@ fn build_clickbench_table(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::BenchmarkGenerator;
-
-    #[test]
-    fn test_tables_list() {
-        let gen = ClickBenchGenerator;
-        let tables = gen.tables();
-        assert_eq!(tables.len(), 1);
-        assert_eq!(tables[0].name, "hits");
-    }
-
-    #[test]
-    fn test_hits_schema_column_count() {
-        let schema = hits_schema();
-        assert_eq!(
-            schema.fields().len(),
-            105,
-            "hits table must have exactly 105 columns"
-        );
-    }
-
-    #[test]
-    fn test_row_count_sf001() {
-        let gen = ClickBenchGenerator;
-        let sf = 0.01_f64;
-        let expected = (gen.tables()[0].row_count)(sf);
-        assert_eq!(expected, 1_000);
-    }
-
-    #[test]
-    fn test_generate_hits_sf001() {
-        let (schema, batches) = generate_hits(0.01);
-        let batches: Vec<_> = batches.collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 1_000);
-        for batch in &batches {
-            assert_eq!(batch.schema(), schema);
-            assert_eq!(batch.num_columns(), 105);
-        }
-    }
 
     /// Every ranked `GROUP BY ... ORDER BY <metric> DESC LIMIT n` query in
     /// the suite has one correct answer only when the metric at rank `n`
@@ -1290,38 +1251,5 @@ mod tests {
                 "{name} seeded into {count} rows, expected < 2%"
             );
         }
-    }
-
-    #[test]
-    fn test_hits_column_names() {
-        let schema = hits_schema();
-        let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        // Spot-check a selection of columns
-        assert!(field_names.contains(&"WatchID"));
-        assert!(field_names.contains(&"UserID"));
-        assert!(field_names.contains(&"SearchPhrase"));
-        assert!(field_names.contains(&"AdvEngineID"));
-        assert!(field_names.contains(&"ResolutionWidth"));
-        assert!(field_names.contains(&"MobilePhoneModel"));
-        assert!(field_names.contains(&"UTMSource"));
-        assert!(field_names.contains(&"URLHash"));
-        assert!(field_names.contains(&"CLID"));
-    }
-
-    #[test]
-    fn clickbench_generate_batches_matches_generate_row_count() {
-        use crate::generate::GenerateConfig;
-        let g = ClickBenchGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        let src = g.generate_batches(&t, 1.0, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

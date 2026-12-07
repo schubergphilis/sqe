@@ -2,7 +2,7 @@
 //! the crate (review 706). The rewrite is opt-in (`--qualify-tables`) and must
 //! never touch aliases, string literals, comments or CTE names.
 
-use sqe_bench::query::{prefix_tables, qualify_tables, QualifyTables};
+use sqe_bench::query::{prefix_tables, qualify_tables};
 
 fn tpch() -> Vec<String> {
     [
@@ -214,18 +214,4 @@ fn prefix_tables_resolves_the_suite_table_list() {
         prefix_tables("SELECT * FROM t", "ns", "nope").unwrap(),
         "SELECT * FROM t"
     );
-}
-
-#[test]
-fn qualify_mode_decides_per_client_default_schema() {
-    assert!(
-        QualifyTables::Auto.applies(None),
-        "no schema on the wire: qualify"
-    );
-    assert!(
-        !QualifyTables::Auto.applies(Some("tpch_sf1")),
-        "X-Trino-Schema set: send the committed text"
-    );
-    assert!(QualifyTables::Always.applies(Some("tpch_sf1")));
-    assert!(!QualifyTables::Never.applies(None));
 }

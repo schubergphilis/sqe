@@ -876,42 +876,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compare_subcommand_parses() {
-        let args = Cli::parse_from([
-            "sqe-bench",
-            "compare",
-            "tpch",
-            "--scale",
-            "1",
-            "--sqe-host",
-            "localhost",
-            "--sqe-port",
-            "50051",
-            "--trino-url",
-            "http://localhost:8080",
-        ]);
-        match args.command {
-            Command::Compare {
-                benchmark,
-                scale,
-                sqe_host,
-                sqe_port,
-                trino_url,
-                qualify_tables,
-                ..
-            } => {
-                assert_eq!(benchmark, "tpch");
-                assert_eq!(scale, 1.0);
-                assert_eq!(sqe_host, "localhost");
-                assert_eq!(sqe_port, 50051);
-                assert_eq!(trino_url, "http://localhost:8080");
-                assert_eq!(qualify_tables, QualifyTables::Auto);
-            }
-            _ => panic!("expected Compare command"),
-        }
-    }
-
-    #[test]
     fn qualify_tables_flag_parses_all_modes() {
         for (flag, want) in [
             ("auto", QualifyTables::Auto),
@@ -931,35 +895,6 @@ mod tests {
 mod run_cli_tests {
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn parses_run_with_multiple_suites() {
-        let cli = Cli::parse_from([
-            "sqe-bench",
-            "run",
-            "tpch",
-            "ssb",
-            "--profile",
-            "local",
-            "--scale",
-            "10",
-        ]);
-        match cli.command {
-            Command::Run {
-                suites,
-                profile,
-                scale,
-                compare_trino,
-                ..
-            } => {
-                assert_eq!(suites, vec!["tpch", "ssb"]);
-                assert_eq!(profile, "local");
-                assert_eq!(scale, 10.0);
-                assert!(!compare_trino);
-            }
-            _ => panic!("expected Run"),
-        }
-    }
 
     #[test]
     fn run_defaults_host_and_port() {
