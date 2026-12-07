@@ -340,61 +340,55 @@ mod tests {
     // --- credential detection short-circuits (chain-friendly) ---
 
     #[tokio::test]
-    async fn authenticate_skips_when_no_username() {
-        let p = provider_with("http://localhost:8080/token");
-        let creds = FlightCredentials {
-            username: None,
-            password: Some(SecretString::new("secret".to_string())),
-            ..Default::default()
-        };
-        assert!(matches!(
-            p.authenticate(&creds).await,
-            Err(AuthError::NotMyCredentials)
-        ));
-    }
+    async fn authenticate_skips_without_usable_password_credentials() {
+        let cases = vec![
+            (
+                "authenticate_skips_when_no_username",
+                FlightCredentials {
+                    username: None,
+                    password: Some(SecretString::new("secret".to_string())),
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticate_skips_when_no_password",
+                FlightCredentials {
+                    username: Some("sp-reader".to_string()),
+                    password: None,
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticate_skips_empty_username",
+                FlightCredentials {
+                    username: Some(String::new()),
+                    password: Some(SecretString::new("secret".to_string())),
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticate_skips_when_password_looks_like_jwt",
+                FlightCredentials {
+                    username: Some("sp-reader".to_string()),
+                    password: Some(SecretString::new(
+                        "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
+                    )),
+                    ..Default::default()
+                },
+            ),
+        ];
 
-    #[tokio::test]
-    async fn authenticate_skips_when_no_password() {
-        let p = provider_with("http://localhost:8080/token");
-        let creds = FlightCredentials {
-            username: Some("sp-reader".to_string()),
-            password: None,
-            ..Default::default()
-        };
-        assert!(matches!(
-            p.authenticate(&creds).await,
-            Err(AuthError::NotMyCredentials)
-        ));
-    }
-
-    #[tokio::test]
-    async fn authenticate_skips_empty_username() {
-        let p = provider_with("http://localhost:8080/token");
-        let creds = FlightCredentials {
-            username: Some(String::new()),
-            password: Some(SecretString::new("secret".to_string())),
-            ..Default::default()
-        };
-        assert!(matches!(
-            p.authenticate(&creds).await,
-            Err(AuthError::NotMyCredentials)
-        ));
-    }
-
-    #[tokio::test]
-    async fn authenticate_skips_when_password_looks_like_jwt() {
-        let p = provider_with("http://localhost:8080/token");
-        let creds = FlightCredentials {
-            username: Some("sp-reader".to_string()),
-            password: Some(SecretString::new(
-                "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
-            )),
-            ..Default::default()
-        };
-        assert!(matches!(
-            p.authenticate(&creds).await,
-            Err(AuthError::NotMyCredentials)
-        ));
+        let mut failures = Vec::new();
+        for (label, creds) in cases {
+            let p = provider_with("http://localhost:8080/token");
+            if !matches!(
+                p.authenticate(&creds).await,
+                Err(AuthError::NotMyCredentials)
+            ) {
+                failures.push(format!("{label}: expected NotMyCredentials"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]

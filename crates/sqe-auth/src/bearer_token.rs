@@ -1168,35 +1168,42 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
     }
 
     #[test]
-    fn extract_roles_nested() {
-        let claims = json!({
-            "realm_access": {
-                "roles": ["admin", "user"]
+    fn extract_roles_cases() {
+        let cases = vec![
+            (
+                "extract_roles_nested",
+                json!({"realm_access": {"roles": ["admin", "user"]}}),
+                "realm_access.roles",
+                vec!["admin", "user"],
+            ),
+            (
+                "extract_roles_flat",
+                json!({"groups": ["engineering", "platform"]}),
+                "groups",
+                vec!["engineering", "platform"],
+            ),
+            (
+                "extract_roles_missing_returns_empty",
+                json!({"sub": "alice"}),
+                "realm_access.roles",
+                vec![],
+            ),
+            (
+                "extract_roles_skips_non_strings",
+                json!({"roles": ["admin", 42, null, "user"]}),
+                "roles",
+                vec!["admin", "user"],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, claims, path, want) in cases {
+            let roles = BearerTokenProvider::extract_roles(&claims, path);
+            if roles != want {
+                failures.push(format!("{label}: got {roles:?}, want {want:?}"));
             }
-        });
-        let roles = BearerTokenProvider::extract_roles(&claims, "realm_access.roles");
-        assert_eq!(roles, vec!["admin", "user"]);
-    }
-
-    #[test]
-    fn extract_roles_flat() {
-        let claims = json!({"groups": ["engineering", "platform"]});
-        let roles = BearerTokenProvider::extract_roles(&claims, "groups");
-        assert_eq!(roles, vec!["engineering", "platform"]);
-    }
-
-    #[test]
-    fn extract_roles_missing_returns_empty() {
-        let claims = json!({"sub": "alice"});
-        let roles = BearerTokenProvider::extract_roles(&claims, "realm_access.roles");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_skips_non_strings() {
-        let claims = json!({"roles": ["admin", 42, null, "user"]});
-        let roles = BearerTokenProvider::extract_roles(&claims, "roles");
-        assert_eq!(roles, vec!["admin", "user"]);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -1769,14 +1776,24 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
         let (_handle, jwks_url) = start_jwks_server(build_jwks_json()).await;
         let provider = BearerTokenProvider::new(test_config(&jwks_url)).unwrap();
         let now = chrono::Utc::now().timestamp() as u64;
-        for nbf in [json!("99999999999"), json!(true), json!([]), json!({"time": now})] {
+        for nbf in [
+            json!("99999999999"),
+            json!(true),
+            json!([]),
+            json!({"time": now}),
+        ] {
             let claims = json!({"sub": "alice", "nbf": nbf, "exp": now + 3600});
             let creds = FlightCredentials {
                 bearer_token: Some(sqe_core::SecretString::new(build_signed_jwt(&claims))),
                 ..Default::default()
             };
-            assert!(matches!(provider.authenticate(&creds).await, Err(AuthError::AuthFailed(_))),
-                "validly signed malformed nbf must fail authentication: {nbf}");
+            assert!(
+                matches!(
+                    provider.authenticate(&creds).await,
+                    Err(AuthError::AuthFailed(_))
+                ),
+                "validly signed malformed nbf must fail authentication: {nbf}"
+            );
         }
     }
 
@@ -2290,187 +2307,168 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
         assert!(BearerTokenProvider::new(config).is_ok());
     }
 
-    // --- Issue #8: JWT audience required by default ---
-
+    /// Config guards on `BearerTokenProvider::new`: audience, issuer and the
+    /// JWKS transport are each required unless explicitly opted out.
     #[test]
-    fn new_rejects_missing_audience_by_default() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "http://localhost:0/jwks".to_string(),
-            audience: None,
-            allow_unbounded_audience: false,
-            ..Default::default()
-        };
-        match BearerTokenProvider::new(config) {
-            Err(AuthError::Internal(e)) => {
-                let msg = format!("{e}");
-                assert!(
-                    msg.contains("audience") || msg.contains("allow_unbounded_audience"),
-                    "error must mention audience guard: {msg}"
-                );
+    fn new_enforces_audience_issuer_and_https_jwks_guards() {
+        // Expected outcome per row: `None` = Ok; `Some((fragments, lowercase))` =
+        // `AuthError::Internal` whose message contains one of the fragments
+        // (after lowercasing it when the flag is set).
+        type Reject = Option<(&'static [&'static str], bool)>;
+        let cases: Vec<(&str, BearerTokenProviderConfig, Reject)> = vec![
+            // --- Issue #8: JWT audience required by default ---
+            (
+                "new_rejects_missing_audience_by_default",
+                BearerTokenProviderConfig {
+                    jwks_url: "http://localhost:0/jwks".to_string(),
+                    audience: None,
+                    allow_unbounded_audience: false,
+                    ..Default::default()
+                },
+                Some((&["audience", "allow_unbounded_audience"], false)),
+            ),
+            (
+                "new_rejects_empty_string_audience",
+                BearerTokenProviderConfig {
+                    jwks_url: "http://localhost:0/jwks".to_string(),
+                    audience: Some(String::new()),
+                    allow_unbounded_audience: false,
+                    ..Default::default()
+                },
+                Some((&["audience"], true)),
+            ),
+            (
+                "new_accepts_missing_audience_when_explicit_opt_in",
+                BearerTokenProviderConfig {
+                    jwks_url: "http://localhost:0/jwks".to_string(),
+                    audience: None,
+                    allow_unbounded_audience: true,
+                    allow_insecure_jwks: true,
+                    allow_unbounded_issuer: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "new_accepts_non_empty_audience_without_opt_in",
+                BearerTokenProviderConfig {
+                    jwks_url: "http://localhost:0/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    allow_unbounded_audience: false,
+                    allow_insecure_jwks: true,
+                    allow_unbounded_issuer: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+            // --- Finding 207: JWT issuer required by default ---
+            (
+                "new_rejects_missing_issuer_by_default",
+                BearerTokenProviderConfig {
+                    jwks_url: "https://idp.example.com/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: None,
+                    allow_unbounded_issuer: false,
+                    ..Default::default()
+                },
+                Some((&["issuer", "allow_unbounded_issuer"], false)),
+            ),
+            (
+                "new_rejects_empty_string_issuer",
+                BearerTokenProviderConfig {
+                    jwks_url: "https://idp.example.com/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: Some(String::new()),
+                    allow_unbounded_issuer: false,
+                    ..Default::default()
+                },
+                Some((&["issuer"], true)),
+            ),
+            (
+                "new_accepts_missing_issuer_when_explicit_opt_in",
+                BearerTokenProviderConfig {
+                    jwks_url: "https://idp.example.com/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: None,
+                    allow_unbounded_issuer: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "new_accepts_non_empty_issuer_without_opt_in",
+                BearerTokenProviderConfig {
+                    jwks_url: "https://idp.example.com/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: Some(TEST_ISSUER.to_string()),
+                    allow_unbounded_issuer: false,
+                    ..Default::default()
+                },
+                None,
+            ),
+            // --- AUTH-02: JWKS URL must be HTTPS unless explicitly opted in ---
+            (
+                "new_rejects_http_jwks_by_default",
+                BearerTokenProviderConfig {
+                    jwks_url: "http://idp.example.com/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: Some(TEST_ISSUER.to_string()),
+                    allow_unbounded_audience: false,
+                    allow_insecure_jwks: false,
+                    ..Default::default()
+                },
+                Some((&["https", "allow_insecure_jwks"], true)),
+            ),
+            (
+                "new_accepts_https_jwks_without_opt_in",
+                BearerTokenProviderConfig {
+                    jwks_url: "https://idp.example.com/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: Some(TEST_ISSUER.to_string()),
+                    allow_unbounded_audience: false,
+                    allow_insecure_jwks: false,
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "new_accepts_http_jwks_with_opt_in",
+                BearerTokenProviderConfig {
+                    jwks_url: "http://localhost:8080/jwks".to_string(),
+                    audience: Some("sqe".to_string()),
+                    issuer: Some(TEST_ISSUER.to_string()),
+                    allow_unbounded_audience: false,
+                    allow_insecure_jwks: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, config, want) in cases {
+            match (BearerTokenProvider::new(config), want) {
+                (Ok(_), None) => {}
+                (Err(AuthError::Internal(e)), Some((fragments, lowercase))) => {
+                    let msg = if lowercase {
+                        format!("{e}").to_lowercase()
+                    } else {
+                        format!("{e}")
+                    };
+                    if !fragments.iter().any(|f| msg.contains(f)) {
+                        failures.push(format!(
+                            "{label}: error {msg:?} names none of {fragments:?}"
+                        ));
+                    }
+                }
+                (Ok(_), Some(_)) => failures.push(format!("{label}: must be rejected")),
+                (Err(e), None) => failures.push(format!("{label}: must be accepted, got {e:?}")),
+                (Err(e), Some(_)) => failures.push(format!(
+                    "{label}: expected Internal config error, got {e:?}"
+                )),
             }
-            Err(other) => panic!("expected Internal config error, got: {other:?}"),
-            Ok(_) => panic!("must reject empty audience"),
         }
-    }
-
-    #[test]
-    fn new_rejects_empty_string_audience() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "http://localhost:0/jwks".to_string(),
-            audience: Some(String::new()),
-            allow_unbounded_audience: false,
-            ..Default::default()
-        };
-        match BearerTokenProvider::new(config) {
-            Err(AuthError::Internal(e)) => {
-                assert!(format!("{e}").to_lowercase().contains("audience"));
-            }
-            Err(other) => panic!("expected Internal config error, got: {other:?}"),
-            Ok(_) => panic!("must reject empty audience"),
-        }
-    }
-
-    #[test]
-    fn new_accepts_missing_audience_when_explicit_opt_in() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "http://localhost:0/jwks".to_string(),
-            audience: None,
-            allow_unbounded_audience: true,
-            allow_insecure_jwks: true,
-            allow_unbounded_issuer: true,
-            ..Default::default()
-        };
-        assert!(BearerTokenProvider::new(config).is_ok());
-    }
-
-    #[test]
-    fn new_accepts_non_empty_audience_without_opt_in() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "http://localhost:0/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            allow_unbounded_audience: false,
-            allow_insecure_jwks: true,
-            allow_unbounded_issuer: true,
-            ..Default::default()
-        };
-        assert!(BearerTokenProvider::new(config).is_ok());
-    }
-
-    // --- Finding 207: JWT issuer required by default ---
-
-    #[test]
-    fn new_rejects_missing_issuer_by_default() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "https://idp.example.com/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: None,
-            allow_unbounded_issuer: false,
-            ..Default::default()
-        };
-        match BearerTokenProvider::new(config) {
-            Err(AuthError::Internal(e)) => {
-                let msg = format!("{e}");
-                assert!(
-                    msg.contains("issuer") || msg.contains("allow_unbounded_issuer"),
-                    "error must mention the issuer guard: {msg}"
-                );
-            }
-            Err(other) => panic!("expected Internal config error, got: {other:?}"),
-            Ok(_) => panic!("must reject a missing issuer"),
-        }
-    }
-
-    #[test]
-    fn new_rejects_empty_string_issuer() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "https://idp.example.com/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: Some(String::new()),
-            allow_unbounded_issuer: false,
-            ..Default::default()
-        };
-        match BearerTokenProvider::new(config) {
-            Err(AuthError::Internal(e)) => {
-                assert!(format!("{e}").to_lowercase().contains("issuer"));
-            }
-            Err(other) => panic!("expected Internal config error, got: {other:?}"),
-            Ok(_) => panic!("must reject an empty issuer"),
-        }
-    }
-
-    #[test]
-    fn new_accepts_missing_issuer_when_explicit_opt_in() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "https://idp.example.com/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: None,
-            allow_unbounded_issuer: true,
-            ..Default::default()
-        };
-        assert!(BearerTokenProvider::new(config).is_ok());
-    }
-
-    #[test]
-    fn new_accepts_non_empty_issuer_without_opt_in() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "https://idp.example.com/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: Some(TEST_ISSUER.to_string()),
-            allow_unbounded_issuer: false,
-            ..Default::default()
-        };
-        assert!(BearerTokenProvider::new(config).is_ok());
-    }
-
-    // --- AUTH-02: JWKS URL must be HTTPS unless explicitly opted in ---
-
-    #[test]
-    fn new_rejects_http_jwks_by_default() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "http://idp.example.com/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: Some(TEST_ISSUER.to_string()),
-            allow_unbounded_audience: false,
-            allow_insecure_jwks: false,
-            ..Default::default()
-        };
-        match BearerTokenProvider::new(config) {
-            Err(AuthError::Internal(e)) => {
-                let msg = format!("{e}").to_lowercase();
-                assert!(
-                    msg.contains("https") || msg.contains("allow_insecure_jwks"),
-                    "error must mention the https/jwks guard: {msg}"
-                );
-            }
-            Err(other) => panic!("expected Internal config error, got: {other:?}"),
-            Ok(_) => panic!("must reject http jwks_url without opt-in"),
-        }
-    }
-
-    #[test]
-    fn new_accepts_https_jwks_without_opt_in() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "https://idp.example.com/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: Some(TEST_ISSUER.to_string()),
-            allow_unbounded_audience: false,
-            allow_insecure_jwks: false,
-            ..Default::default()
-        };
-        assert!(BearerTokenProvider::new(config).is_ok());
-    }
-
-    #[test]
-    fn new_accepts_http_jwks_with_opt_in() {
-        let config = BearerTokenProviderConfig {
-            jwks_url: "http://localhost:8080/jwks".to_string(),
-            audience: Some("sqe".to_string()),
-            issuer: Some(TEST_ISSUER.to_string()),
-            allow_unbounded_audience: false,
-            allow_insecure_jwks: true,
-            ..Default::default()
-        };
-        assert!(BearerTokenProvider::new(config).is_ok());
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------

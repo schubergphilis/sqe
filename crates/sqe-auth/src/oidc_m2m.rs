@@ -239,33 +239,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_rejects_empty_token_endpoint() {
-        let cfg = OidcM2mConfig::new("", "client", "secret");
-        assert!(OidcM2mProvider::new(cfg).is_err());
+    fn new_validates_config() {
+        // (label, token endpoint, client id, client secret, expect ok)
+        let cases = [
+            (
+                "new_rejects_empty_token_endpoint",
+                "",
+                "client",
+                "secret",
+                false,
+            ),
+            (
+                "new_rejects_empty_client_id",
+                "https://idp.test/token",
+                "",
+                "secret",
+                false,
+            ),
+            (
+                "new_accepts_valid_config",
+                "https://idp.test/token",
+                "client",
+                "secret",
+                true,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, endpoint, client_id, secret, want_ok) in cases {
+            let cfg = OidcM2mConfig::new(endpoint, client_id, secret);
+            if OidcM2mProvider::new(cfg).is_ok() != want_ok {
+                failures.push(format!("{label}: expected ok={want_ok}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn new_rejects_empty_client_id() {
-        let cfg = OidcM2mConfig::new("https://idp.test/token", "", "secret");
-        assert!(OidcM2mProvider::new(cfg).is_err());
-    }
-
-    #[test]
-    fn new_accepts_valid_config() {
-        let cfg = OidcM2mConfig::new("https://idp.test/token", "client", "secret");
-        assert!(OidcM2mProvider::new(cfg).is_ok());
-    }
-
-    #[test]
-    fn config_defaults_refresh_skew_to_60s() {
+    fn config_defaults() {
         let cfg = OidcM2mConfig::new("https://idp.test/token", "c", "s");
-        assert_eq!(cfg.refresh_skew, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn config_defaults_request_timeout_to_5s() {
-        let cfg = OidcM2mConfig::new("https://idp.test/token", "c", "s");
-        assert_eq!(cfg.request_timeout, Duration::from_secs(5));
+        let mut failures = Vec::new();
+        if cfg.refresh_skew != Duration::from_secs(60) {
+            failures.push("config_defaults_refresh_skew_to_60s".to_string());
+        }
+        if cfg.request_timeout != Duration::from_secs(5) {
+            failures.push("config_defaults_request_timeout_to_5s".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]

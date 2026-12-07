@@ -236,21 +236,44 @@ mod tests {
     }
 
     #[test]
-    fn auth_error_display_not_my_credentials() {
-        let err = AuthError::NotMyCredentials;
-        assert_eq!(err.to_string(), "credentials not handled by this provider");
-    }
+    fn auth_error_display_texts() {
+        // (label, error, expected text, exact match?)
+        let cases = vec![
+            (
+                "auth_error_display_not_my_credentials",
+                AuthError::NotMyCredentials,
+                "credentials not handled by this provider",
+                true,
+            ),
+            (
+                "auth_error_display_auth_failed",
+                AuthError::AuthFailed("bad password".to_string()),
+                "authentication failed: bad password",
+                true,
+            ),
+            (
+                "auth_error_display_internal",
+                AuthError::Internal(anyhow::anyhow!("connection refused")),
+                "connection refused",
+                false,
+            ),
+        ];
 
-    #[test]
-    fn auth_error_display_auth_failed() {
-        let err = AuthError::AuthFailed("bad password".to_string());
-        assert_eq!(err.to_string(), "authentication failed: bad password");
-    }
-
-    #[test]
-    fn auth_error_display_internal() {
-        let err = AuthError::Internal(anyhow::anyhow!("connection refused"));
-        assert!(err.to_string().contains("connection refused"));
+        let mut failures = Vec::new();
+        for (label, err, want, exact) in cases {
+            let got = err.to_string();
+            let ok = if exact {
+                got == want
+            } else {
+                got.contains(want)
+            };
+            if !ok {
+                failures.push(format!(
+                    "{label}: got {got:?}, want {want:?} (exact={exact})"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

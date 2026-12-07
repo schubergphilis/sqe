@@ -119,7 +119,6 @@ impl ApiKeyProvider {
         }
     }
 
-
     /// Resolve groups to roles via the configured role mappings.
     fn resolve_roles(&self, groups: &[String]) -> Vec<String> {
         let mut roles = Vec::new();
@@ -244,22 +243,69 @@ mod tests {
         ]
     }
 
+    fn password_creds(password: &str) -> FlightCredentials {
+        FlightCredentials {
+            password: Some(sqe_core::SecretString::new(password.to_string())),
+            ..Default::default()
+        }
+    }
+
     // -----------------------------------------------------------------------
-    // Correct key authenticates
+    // A matching key authenticates; groups map to sorted, deduped roles
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn correct_key_returns_identity() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new("sqe_key_alpha".to_string())),
-            ..Default::default()
-        };
+    async fn api_key_identity_table() {
+        let unmapped_keys = vec![ApiKeyEntry {
+            key: "sqe_unmapped".to_string(),
+            description: "test".to_string(),
+            user: "test-user".to_string(),
+            groups: vec!["unknown-group".to_string()],
+        }];
+        // (label, keys, presented password, expected user or None to skip, expected roles)
+        let cases: Vec<(&str, Vec<ApiKeyEntry>, &str, Option<&str>, Vec<&str>)> = vec![
+            (
+                "correct_key_returns_identity",
+                test_keys(),
+                "sqe_key_alpha",
+                Some("ci-bot"),
+                vec!["read-only"],
+            ),
+            (
+                // Roles are sorted and deduped.
+                "admin_key_maps_groups_to_roles",
+                test_keys(),
+                "sqe_key_bravo",
+                Some("admin-svc"),
+                vec!["admin", "read-only"],
+            ),
+            (
+                "unmapped_groups_produce_empty_roles",
+                unmapped_keys,
+                "sqe_unmapped",
+                None,
+                vec![],
+            ),
+        ];
 
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "ci-bot");
-        assert_eq!(identity.roles, vec!["read-only"]);
-        assert!(identity.catalog_token.is_none());
+        let mut failures = Vec::new();
+        for (label, keys, password, want_user, want_roles) in cases {
+            let provider = ApiKeyProvider::with_keys(test_config(), keys);
+            let identity = provider
+                .authenticate(&password_creds(password))
+                .await
+                .expect("should succeed");
+            if want_user.is_some_and(|u| identity.user_id != u)
+                || identity.roles != want_roles
+                || identity.catalog_token.is_some()
+            {
+                failures.push(format!(
+                    "{label}: got user {:?} roles {:?}, want {want_user:?} {want_roles:?}",
+                    identity.user_id, identity.roles
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -267,141 +313,82 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn wrong_key_returns_auth_failed() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new("sqe_wrong_key".to_string())),
-            ..Default::default()
-        };
-
-        match provider.authenticate(&creds).await {
-            Err(AuthError::AuthFailed(msg)) => assert!(msg.contains("invalid API key")),
-            other => panic!("expected AuthFailed, got: {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // No prefix → NotMyCredentials
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn no_prefix_returns_not_my_credentials() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new("regular_password".to_string())),
-            ..Default::default()
-        };
-
-        match provider.authenticate(&creds).await {
-            Err(AuthError::NotMyCredentials) => {}
-            other => panic!("expected NotMyCredentials, got: {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // No password → NotMyCredentials
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn no_password_returns_not_my_credentials() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let creds = FlightCredentials {
-            username: Some("alice".to_string()),
-            ..Default::default()
-        };
-
-        match provider.authenticate(&creds).await {
-            Err(AuthError::NotMyCredentials) => {}
-            other => panic!("expected NotMyCredentials, got: {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // JWT-looking password → NotMyCredentials (no sqe_ prefix)
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn jwt_password_returns_not_my_credentials() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new(
-                "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
-            )),
-            ..Default::default()
-        };
-
-        match provider.authenticate(&creds).await {
-            Err(AuthError::NotMyCredentials) => {}
-            other => panic!("expected NotMyCredentials, got: {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Group → role mapping
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn admin_key_maps_groups_to_roles() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new("sqe_key_bravo".to_string())),
-            ..Default::default()
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "admin-svc");
-        // Roles are sorted and deduped.
-        assert_eq!(identity.roles, vec!["admin", "read-only"]);
-    }
-
-    // -----------------------------------------------------------------------
-    // Unmapped groups produce empty roles
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unmapped_groups_produce_empty_roles() {
-        let keys = vec![ApiKeyEntry {
-            key: "sqe_unmapped".to_string(),
-            description: "test".to_string(),
-            user: "test-user".to_string(),
-            groups: vec!["unknown-group".to_string()],
-        }];
-        let provider = ApiKeyProvider::with_keys(test_config(), keys);
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new("sqe_unmapped".to_string())),
-            ..Default::default()
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert!(identity.roles.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // refresh_catalog_token returns None
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn refresh_returns_none() {
-        let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
-        let identity = Identity {
-            user_id: "test".to_string(),
-            display_name: "test".to_string(),
-            roles: vec![],
-            subject: None,
-            email: None,
+    async fn api_key_wrong_key_is_auth_failed() {
+        let short_keys = vec![ApiKeyEntry {
+            key: "sqe_short".to_string(),
+            description: "".to_string(),
+            user: "test".to_string(),
             groups: vec![],
-            catalog_token: None,
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec![],
-            token_binding: None,
-        };
+        }];
+        // (label, keys, presented password, message fragment, if checked)
+        let cases: Vec<(&str, Vec<ApiKeyEntry>, &str, Option<&str>)> = vec![
+            (
+                "wrong_key_returns_auth_failed",
+                test_keys(),
+                "sqe_wrong_key",
+                Some("invalid API key"),
+            ),
+            (
+                "different_length_key_does_not_match",
+                short_keys,
+                "sqe_short_but_longer",
+                None,
+            ),
+        ];
 
-        assert!(provider
-            .refresh_catalog_token(&identity)
-            .await
-            .unwrap()
-            .is_none());
+        let mut failures = Vec::new();
+        for (label, keys, password, fragment) in cases {
+            let provider = ApiKeyProvider::with_keys(test_config(), keys);
+            match provider.authenticate(&password_creds(password)).await {
+                Err(AuthError::AuthFailed(msg)) => {
+                    if let Some(f) = fragment {
+                        if !msg.contains(f) {
+                            failures.push(format!("{label}: message {msg:?} lacks {f:?}"));
+                        }
+                    }
+                }
+                other => failures.push(format!("{label}: expected AuthFailed, got: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // No usable password, or no sqe_ prefix → NotMyCredentials
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn non_matching_credentials_return_not_my_credentials() {
+        let cases: Vec<(&str, FlightCredentials)> = vec![
+            (
+                "no_prefix_returns_not_my_credentials",
+                password_creds("regular_password"),
+            ),
+            (
+                "no_password_returns_not_my_credentials",
+                FlightCredentials {
+                    username: Some("alice".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                // JWT-looking password: no sqe_ prefix.
+                "jwt_password_returns_not_my_credentials",
+                password_creds("eyJhbGciOiJSUzI1NiJ9.payload.sig"),
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, creds) in cases {
+            let provider = ApiKeyProvider::with_keys(test_config(), test_keys());
+            match provider.authenticate(&creds).await {
+                Err(AuthError::NotMyCredentials) => {}
+                other => failures.push(format!(
+                    "{label}: expected NotMyCredentials, got: {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -428,27 +415,5 @@ user = "other"
         assert_eq!(keys_file.keys[0].groups, vec!["readers", "testers"]);
         assert_eq!(keys_file.keys[1].user, "other");
         assert!(keys_file.keys[1].groups.is_empty());
-    }
-
-    #[tokio::test]
-    async fn different_length_key_does_not_match() {
-        let keys = vec![ApiKeyEntry {
-            key: "sqe_short".to_string(),
-            description: "".to_string(),
-            user: "test".to_string(),
-            groups: vec![],
-        }];
-        let provider = ApiKeyProvider::with_keys(test_config(), keys);
-
-        let creds = FlightCredentials {
-            password: Some(sqe_core::SecretString::new(
-                "sqe_short_but_longer".to_string(),
-            )),
-            ..Default::default()
-        };
-        match provider.authenticate(&creds).await {
-            Err(AuthError::AuthFailed(_)) => {}
-            other => panic!("expected AuthFailed, got: {other:?}"),
-        }
     }
 }

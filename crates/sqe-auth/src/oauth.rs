@@ -146,26 +146,29 @@ mod tests {
         assert!(result.is_ok(), "Expected Ok with accept_invalid_certs=true");
     }
 
-    /// Constructing an `OAuthClient` with an empty token endpoint is allowed —
-    /// the URL is only used when `get_token()` is called, not during construction.
+    /// Constructing an `OAuthClient` with empty inputs is allowed: the URL is
+    /// only used when `get_token()` is called, and the server rejects bad
+    /// credentials, not the client constructor.
     #[test]
-    fn new_allows_empty_token_endpoint() {
-        let result = OAuthClient::new("", "client", "secret", false);
-        assert!(
-            result.is_ok(),
-            "Construction should succeed even with an empty endpoint"
-        );
-    }
+    fn new_allows_empty_inputs() {
+        // (label, token endpoint, client id, client secret)
+        let cases = [
+            ("new_allows_empty_token_endpoint", "", "client", "secret"),
+            (
+                "new_allows_empty_credentials",
+                "http://localhost/token",
+                "",
+                "",
+            ),
+        ];
 
-    /// Constructing an `OAuthClient` with empty credentials is allowed — the
-    /// server rejects bad creds, not the client constructor.
-    #[test]
-    fn new_allows_empty_credentials() {
-        let result = OAuthClient::new("http://localhost/token", "", "", false);
-        assert!(
-            result.is_ok(),
-            "Construction should succeed even with empty client_id/secret"
-        );
+        let mut failures = Vec::new();
+        for (label, endpoint, client_id, secret) in cases {
+            if let Err(e) = OAuthClient::new(endpoint, client_id, secret, false) {
+                failures.push(format!("{label}: construction must succeed, got {e:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -------------------------------------------------------------------------

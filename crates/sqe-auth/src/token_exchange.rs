@@ -446,20 +446,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_jwt_payload_not_a_jwt() {
-        assert!(TokenExchangeProvider::decode_jwt_payload("not-a-jwt").is_none());
-    }
+    fn decode_jwt_payload_rejects_malformed() {
+        let non_json = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"not json");
+        let cases = [
+            ("decode_jwt_payload_not_a_jwt", "not-a-jwt".to_string()),
+            (
+                "decode_jwt_payload_invalid_base64",
+                "header.!!!invalid!!!.sig".to_string(),
+            ),
+            (
+                "decode_jwt_payload_non_json",
+                format!("header.{non_json}.sig"),
+            ),
+        ];
 
-    #[test]
-    fn decode_jwt_payload_invalid_base64() {
-        assert!(TokenExchangeProvider::decode_jwt_payload("header.!!!invalid!!!.sig").is_none());
-    }
-
-    #[test]
-    fn decode_jwt_payload_non_json() {
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"not json");
-        let token = format!("header.{payload}.sig");
-        assert!(TokenExchangeProvider::decode_jwt_payload(&token).is_none());
+        let mut failures = Vec::new();
+        for (label, token) in cases {
+            if TokenExchangeProvider::decode_jwt_payload(&token).is_some() {
+                failures.push(format!("{label}: expected None"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -515,61 +522,59 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn extract_roles_default_claim_path() {
-        let claims = serde_json::json!({
-            "realm_access": {
-                "roles": ["admin", "user", "data_engineer"]
+    fn extract_roles_cases() {
+        // (label, claims, claim path, expected roles)
+        let cases: Vec<(&str, serde_json::Value, &str, Vec<&str>)> = vec![
+            (
+                "extract_roles_default_claim_path",
+                serde_json::json!({
+                    "realm_access": { "roles": ["admin", "user", "data_engineer"] }
+                }),
+                "realm_access.roles",
+                vec!["admin", "user", "data_engineer"],
+            ),
+            (
+                "extract_roles_flat_claim",
+                serde_json::json!({ "groups": ["engineering", "platform"] }),
+                "groups",
+                vec!["engineering", "platform"],
+            ),
+            (
+                "extract_roles_deeply_nested",
+                serde_json::json!({
+                    "resource_access": { "sqe": { "roles": ["viewer", "editor"] } }
+                }),
+                "resource_access.sqe.roles",
+                vec!["viewer", "editor"],
+            ),
+            (
+                "extract_roles_missing_claim",
+                serde_json::json!({ "sub": "alice" }),
+                "realm_access.roles",
+                vec![],
+            ),
+            (
+                "extract_roles_partial_path",
+                serde_json::json!({ "realm_access": { "other": "value" } }),
+                "realm_access.roles",
+                vec![],
+            ),
+            (
+                "extract_roles_skips_non_string_values",
+                serde_json::json!({ "roles": ["admin", 42, null, "user"] }),
+                "roles",
+                vec!["admin", "user"],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, claims, path, want) in cases {
+            let got = TokenExchangeProvider::extract_roles(&claims, path);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        });
-        let roles = TokenExchangeProvider::extract_roles(&claims, "realm_access.roles");
-        assert_eq!(roles, vec!["admin", "user", "data_engineer"]);
-    }
-
-    #[test]
-    fn extract_roles_flat_claim() {
-        let claims = serde_json::json!({
-            "groups": ["engineering", "platform"]
-        });
-        let roles = TokenExchangeProvider::extract_roles(&claims, "groups");
-        assert_eq!(roles, vec!["engineering", "platform"]);
-    }
-
-    #[test]
-    fn extract_roles_deeply_nested() {
-        let claims = serde_json::json!({
-            "resource_access": {
-                "sqe": {
-                    "roles": ["viewer", "editor"]
-                }
-            }
-        });
-        let roles = TokenExchangeProvider::extract_roles(&claims, "resource_access.sqe.roles");
-        assert_eq!(roles, vec!["viewer", "editor"]);
-    }
-
-    #[test]
-    fn extract_roles_missing_claim() {
-        let claims = serde_json::json!({ "sub": "alice" });
-        let roles = TokenExchangeProvider::extract_roles(&claims, "realm_access.roles");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_partial_path() {
-        let claims = serde_json::json!({
-            "realm_access": { "other": "value" }
-        });
-        let roles = TokenExchangeProvider::extract_roles(&claims, "realm_access.roles");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_skips_non_string_values() {
-        let claims = serde_json::json!({
-            "roles": ["admin", 42, null, "user"]
-        });
-        let roles = TokenExchangeProvider::extract_roles(&claims, "roles");
-        assert_eq!(roles, vec!["admin", "user"]);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -605,59 +610,62 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn subject_token_from_bearer() {
-        let creds = FlightCredentials {
-            bearer_token: Some(sqe_core::SecretString::new("my-bearer-token".to_string())),
-            password: Some(sqe_core::SecretString::new("my-password".to_string())),
-            ..Default::default()
-        };
-        // bearer_token takes priority.
-        assert_eq!(
-            TokenExchangeProvider::extract_subject_token(&creds),
-            Some("my-bearer-token".to_string())
-        );
-    }
+    fn subject_token_cases() {
+        let secret = |s: &str| sqe_core::SecretString::new(s.to_string());
+        // (label, creds, expected subject token)
+        let cases: Vec<(&str, FlightCredentials, Option<&str>)> = vec![
+            (
+                // bearer_token takes priority.
+                "subject_token_from_bearer",
+                FlightCredentials {
+                    bearer_token: Some(secret("my-bearer-token")),
+                    password: Some(secret("my-password")),
+                    ..Default::default()
+                },
+                Some("my-bearer-token"),
+            ),
+            (
+                "subject_token_from_password",
+                FlightCredentials {
+                    bearer_token: None,
+                    password: Some(secret("my-password-token")),
+                    ..Default::default()
+                },
+                Some("my-password-token"),
+            ),
+            (
+                "subject_token_empty_bearer_falls_back_to_password",
+                FlightCredentials {
+                    bearer_token: Some(sqe_core::SecretString::default()),
+                    password: Some(secret("fallback-password")),
+                    ..Default::default()
+                },
+                Some("fallback-password"),
+            ),
+            (
+                "subject_token_none_when_no_credentials",
+                FlightCredentials::default(),
+                None,
+            ),
+            (
+                "subject_token_none_when_both_empty",
+                FlightCredentials {
+                    bearer_token: Some(sqe_core::SecretString::default()),
+                    password: Some(sqe_core::SecretString::default()),
+                    ..Default::default()
+                },
+                None,
+            ),
+        ];
 
-    #[test]
-    fn subject_token_from_password() {
-        let creds = FlightCredentials {
-            bearer_token: None,
-            password: Some(sqe_core::SecretString::new("my-password-token".to_string())),
-            ..Default::default()
-        };
-        assert_eq!(
-            TokenExchangeProvider::extract_subject_token(&creds),
-            Some("my-password-token".to_string())
-        );
-    }
-
-    #[test]
-    fn subject_token_empty_bearer_falls_back_to_password() {
-        let creds = FlightCredentials {
-            bearer_token: Some(sqe_core::SecretString::default()),
-            password: Some(sqe_core::SecretString::new("fallback-password".to_string())),
-            ..Default::default()
-        };
-        assert_eq!(
-            TokenExchangeProvider::extract_subject_token(&creds),
-            Some("fallback-password".to_string())
-        );
-    }
-
-    #[test]
-    fn subject_token_none_when_no_credentials() {
-        let creds = FlightCredentials::default();
-        assert!(TokenExchangeProvider::extract_subject_token(&creds).is_none());
-    }
-
-    #[test]
-    fn subject_token_none_when_both_empty() {
-        let creds = FlightCredentials {
-            bearer_token: Some(sqe_core::SecretString::default()),
-            password: Some(sqe_core::SecretString::default()),
-            ..Default::default()
-        };
-        assert!(TokenExchangeProvider::extract_subject_token(&creds).is_none());
+        let mut failures = Vec::new();
+        for (label, creds, want) in cases {
+            let got = TokenExchangeProvider::extract_subject_token(&creds);
+            if got.as_deref() != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------

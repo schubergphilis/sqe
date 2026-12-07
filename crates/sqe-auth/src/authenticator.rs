@@ -462,30 +462,49 @@ mod tests {
     // Backend selection logic
     // -------------------------------------------------------------------------
 
-    /// When `token_endpoint` is set and `keycloak_url` is empty, the engine
-    /// must select the OAuth2 `client_credentials` backend.
+    /// Backend selection and refresh-buffer propagation: the buffer comes from
+    /// the config whichever backend is chosen.
     #[tokio::test]
-    async fn backend_selection_client_credentials_when_token_endpoint_set() {
-        let config = client_creds_config();
-        let auth = Authenticator::new(&config)
-            .await
-            .expect("should construct with client_credentials config");
-        // The refresh buffer is propagated from the config
-        assert_eq!(auth.refresh_buffer_secs(), 120);
-    }
+    async fn authenticator_refresh_buffer_table() {
+        let mut oidc_with_endpoint = oidc_config();
+        // Also set token_endpoint: keycloak_url takes precedence (the engine
+        // falls back to the OIDC password-grant backend because the condition
+        // requires `keycloak_url.is_empty()`).
+        oidc_with_endpoint.token_endpoint = "http://example.com/token".to_string();
+        let mut oidc_buffer_42 = oidc_config();
+        oidc_buffer_42.token_refresh_buffer_secs = 42;
+        let cases = vec![
+            (
+                // `token_endpoint` set and `keycloak_url` empty selects the
+                // OAuth2 `client_credentials` backend.
+                "backend_selection_client_credentials_when_token_endpoint_set",
+                client_creds_config(),
+                120,
+            ),
+            (
+                "backend_selection_oidc_when_keycloak_url_set",
+                oidc_with_endpoint,
+                60,
+            ),
+            (
+                "refresh_buffer_secs_propagated_from_config",
+                oidc_buffer_42,
+                42,
+            ),
+        ];
 
-    /// When `keycloak_url` is set (even with a non-empty token_endpoint), the
-    /// engine falls back to the OIDC password-grant backend because the condition
-    /// requires `keycloak_url.is_empty()`.
-    #[tokio::test]
-    async fn backend_selection_oidc_when_keycloak_url_set() {
-        let mut config = oidc_config();
-        // Also set token_endpoint — keycloak_url takes precedence
-        config.token_endpoint = "http://example.com/token".to_string();
-        let auth = Authenticator::new(&config)
-            .await
-            .expect("should construct with OIDC config");
-        assert_eq!(auth.refresh_buffer_secs(), 60);
+        let mut failures = Vec::new();
+        for (label, config, want) in cases {
+            match Authenticator::new(&config).await {
+                Ok(auth) if auth.refresh_buffer_secs() == want => {}
+                Ok(auth) => failures.push(format!(
+                    "{label}: buffer {}, want {want}",
+                    auth.refresh_buffer_secs()
+                )),
+                Err(e) => failures.push(format!("{label}: construct failed: {e:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Plain OIDC config (no token_endpoint) must succeed.
@@ -509,17 +528,5 @@ mod tests {
             auth.get_cached_token("nonexistent-session").is_none(),
             "Cache should be empty after construction"
         );
-    }
-
-    // -------------------------------------------------------------------------
-    // refresh_buffer_secs propagation
-    // -------------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn refresh_buffer_secs_propagated_from_config() {
-        let mut config = oidc_config();
-        config.token_refresh_buffer_secs = 42;
-        let auth = Authenticator::new(&config).await.unwrap();
-        assert_eq!(auth.refresh_buffer_secs(), 42);
     }
 }

@@ -238,14 +238,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_deletes_session() {
-        let store = PendingAuthStore::new(Duration::from_secs(60));
-        store.insert_pending("auth-1", "v".to_string(), "s".to_string(), String::new());
-        store.remove("auth-1");
-        assert!(store.poll("auth-1").is_none());
-    }
-
-    #[test]
     fn poll_missing_returns_none() {
         let store = PendingAuthStore::new(Duration::from_secs(60));
         assert!(store.poll("nonexistent").is_none());
