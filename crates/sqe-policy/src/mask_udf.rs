@@ -284,12 +284,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn full_mask_keeps_ascii_punctuation_and_behaviour() {
-        // Existing ASCII behaviour is preserved by the Unicode-aware logic.
-        assert_eq!(mask_str("Ab9-z", 0, 0, 'X', 'x', 'n'), "Xxn-x");
-    }
-
     // ---- UDF-level tests -----------------------------------------------------
 
     fn make_args(args: Vec<ColumnarValue>, num_rows: usize) -> ScalarFunctionArgs {

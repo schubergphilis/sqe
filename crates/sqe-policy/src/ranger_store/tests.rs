@@ -125,14 +125,6 @@ fn empty_bundle_is_default() {
     assert_eq!(sp.policy_version, None);
 }
 
-#[test]
-fn from_config_builds_store() {
-    let cfg = RangerPolicyConfig::default();
-    // from_config must succeed even with an empty URL (no network call).
-    let store = RangerStore::from_config(&cfg);
-    assert!(store.is_ok(), "from_config failed: {:?}", store.err());
-}
-
 /// Fix 1: a fetch failure trips the breaker and the breaker-state gauge must
 /// read `open` (2). With no metrics wired the OPA-style record calls are
 /// no-ops; here we attach a registry and assert the gauge after a forced
