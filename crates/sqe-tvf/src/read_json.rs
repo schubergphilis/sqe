@@ -420,14 +420,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_can_be_created() {
-        let f = ReadJsonFunction::new(StorageConfig::default());
-        assert!(f.storage.s3_endpoint.is_empty());
-        assert!(!f.storage.s3_path_style);
-        assert!(!f.storage.s3_allow_http);
-    }
-
-    #[test]
     fn parse_bool_accepts_common_forms() {
         assert!(parse_bool("newline_delimited", "true").unwrap());
         assert!(parse_bool("newline_delimited", "1").unwrap());

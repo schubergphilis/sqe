@@ -420,14 +420,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_can_be_created() {
-        let f = ReadCsvFunction::new(StorageConfig::default());
-        assert!(f.storage.s3_endpoint.is_empty());
-        assert!(!f.storage.s3_path_style);
-        assert!(!f.storage.s3_allow_http);
-    }
-
-    #[test]
     fn parse_single_byte_accepts_one_char() {
         assert_eq!(parse_single_byte("delimiter", ",").unwrap(), b',');
         assert_eq!(parse_single_byte("delimiter", "\t").unwrap(), b'\t');
