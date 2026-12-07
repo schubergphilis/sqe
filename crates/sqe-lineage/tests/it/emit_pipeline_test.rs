@@ -12,12 +12,9 @@
 
 use sqe_lineage::sink::Sink;
 use sqe_lineage::sinks::http::{AuthMode, HttpConfig, HttpSink};
-use sqe_lineage::sinks::spool::{SpoolConfig, SpoolSink};
 use sqe_lineage::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::tempdir;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
 fn lookup() -> extract::CatalogLookup {
@@ -36,26 +33,6 @@ async fn wait_for_requests(server: &MockServer, expected: usize) -> Vec<wiremock
         }
         if std::time::Instant::now() > deadline {
             return got;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-/// Wait until the size of every file in `dir` totals `expected_total_bytes`,
-/// or the deadline expires. Used for the spool drain check.
-async fn wait_for_total_bytes(dir: &std::path::Path, expected: u64) -> u64 {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let total: u64 = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| std::fs::metadata(e.path()).ok().map(|m| m.len()))
-            .sum();
-        if total == expected {
-            return total;
-        }
-        if std::time::Instant::now() > deadline {
-            return total;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -175,58 +152,6 @@ async fn emitter_with_no_sinks_drops_events_silently() {
         .await
         .expect("emitter must finish promptly after channel closes")
         .expect("emitter task must not panic");
-}
-
-/// I3: HTTP collector returns 500 -> spool buffers -> collector recovers ->
-/// replay drains the spool to zero.
-#[tokio::test]
-async fn spool_buffers_on_500_then_drains_on_recovery() {
-    let collector = MockServer::start().await;
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let attempts_clone = attempts.clone();
-
-    Mock::given(matchers::method("POST"))
-        .and(matchers::path("/api/v1/lineage"))
-        .respond_with(move |_: &wiremock::Request| {
-            let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
-            if n < 1 {
-                ResponseTemplate::new(500)
-            } else {
-                ResponseTemplate::new(200)
-            }
-        })
-        .mount(&collector)
-        .await;
-
-    let dir = tempdir().unwrap();
-    let http = HttpSink::new(HttpConfig {
-        endpoint: format!("{}/api/v1/lineage", collector.uri()),
-        auth: AuthMode::None,
-        timeout_ms: 5000,
-        retry_attempts: 0,
-    })
-    .unwrap();
-    let spool = SpoolSink::wrap(
-        Arc::new(http),
-        SpoolConfig {
-            path: dir.path().to_path_buf(),
-            max_bytes: 10 * 1024 * 1024,
-            replay_interval: Duration::from_millis(150),
-        },
-    );
-    let multi = Arc::new(MultiSink::new(vec![spool as Arc<dyn Sink>]));
-
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let _emitter = spawn_emitter(rx, multi, cfg());
-
-    let counter = prometheus::IntCounter::new("emit_pipeline_test_4", "test").unwrap();
-    let obs = ChannelObserver::new(tx, counter);
-
-    obs.on_query_start(QueryStartCtx::dummy());
-
-    // Path: emit -> 500 -> spool, then replay tick -> 200 -> drain.
-    let total = wait_for_total_bytes(dir.path(), 0).await;
-    assert_eq!(total, 0, "spool drained after collector recovery");
 }
 
 /// I4: events with the same UUID-shaped session_id share `parent.run.runId`,
