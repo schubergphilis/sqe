@@ -35,7 +35,7 @@
 //!
 //! The TVF wraps DataFusion 53's [`CsvFormat`] in a [`ListingTable`], using
 //! the runtime-flavor-aware `block_on_compat` bridge from
-//! `crate::runtime_bridge` (issue #83) so the call works on both multi-thread
+//! `sqe_catalog::runtime_bridge` (issue #83) so the call works on both multi-thread
 //! and current-thread tokio runtimes.
 //! Hf:// URLs are resolved to HTTPS upstream; S3 stores get registered on
 //! demand from inline credentials or [`StorageConfig`] defaults.
@@ -55,12 +55,12 @@ use tracing::debug;
 use futures::future::BoxFuture;
 use sqe_core::config::{StorageConfig, TvfCaller};
 
-use crate::file_tvf_common::{
+use sqe_catalog::file_tvf_common::{
     parse_file_tvf_args, register_azure_store_if_needed, register_gcs_store_if_needed,
     register_http_store_if_needed, register_s3_store_if_needed, rewrite_hf_path_in_place,
     FileTvfArgs,
 };
-use crate::file_tvf_prepare::{PreparableTableFunction, PreparedProviders};
+use sqe_catalog::file_tvf_prepare::{PreparableTableFunction, PreparedProviders};
 
 const FN_NAME: &str = "read_csv";
 
@@ -251,7 +251,7 @@ impl ReadCsvFunction {
         // Issue #10: TVF path / host policy check before object-store
         // construction. Object-store paths are additionally gated per
         // caller identity (E2E-identity item 1).
-        crate::file_tvf_common::enforce_tvf_path_policy(
+        sqe_catalog::file_tvf_common::enforce_tvf_path_policy(
             FN_NAME,
             &args,
             &self.storage,
@@ -344,7 +344,7 @@ async fn build_csv_listing_table(
 
     let listing_url = ListingTableUrl::parse(&args.path)?;
 
-    let tmp_ctx = crate::scoped_table::inference_context(runtime_env)?;
+    let tmp_ctx = sqe_catalog::scoped_table::inference_context(runtime_env)?;
     register_s3_store_if_needed(FN_NAME, &tmp_ctx, &args, storage, None)?;
     register_azure_store_if_needed(FN_NAME, &tmp_ctx, &args, storage)?;
     register_gcs_store_if_needed(FN_NAME, &tmp_ctx, &args, storage)?;
@@ -393,7 +393,7 @@ async fn build_csv_listing_table(
     let listing_options = ListingOptions::new(Arc::new(format)).with_file_extension(extension);
 
     let state = tmp_ctx.state();
-    crate::file_tvf_common::ensure_local_files_exist(
+    sqe_catalog::file_tvf_common::ensure_local_files_exist(
         FN_NAME,
         &state,
         &listing_url,
@@ -409,7 +409,7 @@ async fn build_csv_listing_table(
 
     let table = ListingTable::try_new(config)?;
     debug!(path = %args.path, "read_csv: built ListingTable");
-    Ok(crate::scoped_table::ScopedTable::bind(
+    Ok(sqe_catalog::scoped_table::ScopedTable::bind(
         Arc::new(table),
         tmp_ctx.runtime_env(),
     ))

@@ -15,7 +15,7 @@ use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use std::sync::Arc;
 
-pub(crate) fn inference_context(parent: Option<&RuntimeEnv>) -> Result<SessionContext> {
+pub fn inference_context(parent: Option<&RuntimeEnv>) -> Result<SessionContext> {
     let mut builder = RuntimeEnvBuilder::new()
         .with_cache_manager(crate::lazy_object_store::external_store_cache_config());
     if let Some(parent) = parent {
@@ -29,15 +29,12 @@ pub(crate) fn inference_context(parent: Option<&RuntimeEnv>) -> Result<SessionCo
 }
 
 #[derive(Debug)]
-pub(crate) struct ScopedTable {
+pub struct ScopedTable {
     inner: Arc<dyn TableProvider>,
     runtime: Arc<RuntimeEnv>,
 }
 impl ScopedTable {
-    pub(crate) fn bind(
-        inner: Arc<dyn TableProvider>,
-        runtime: Arc<RuntimeEnv>,
-    ) -> Arc<dyn TableProvider> {
+    pub fn bind(inner: Arc<dyn TableProvider>, runtime: Arc<RuntimeEnv>) -> Arc<dyn TableProvider> {
         Arc::new(Self { inner, runtime })
     }
 }

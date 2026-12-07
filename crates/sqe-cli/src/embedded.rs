@@ -436,7 +436,7 @@ pub fn build_embedded_context_with_mask(
         &ctx,
         "read_parquet",
         Arc::new(
-            sqe_catalog::read_parquet::ReadParquetFunction::with_caller(
+            sqe_tvf::read_parquet::ReadParquetFunction::with_caller(
                 tvf_storage.clone(),
                 tvf_caller.clone(),
             )
@@ -447,7 +447,7 @@ pub fn build_embedded_context_with_mask(
         &ctx,
         "read_csv",
         Arc::new(
-            sqe_catalog::read_csv::ReadCsvFunction::with_caller(
+            sqe_tvf::read_csv::ReadCsvFunction::with_caller(
                 tvf_storage.clone(),
                 tvf_caller.clone(),
             )
@@ -458,7 +458,7 @@ pub fn build_embedded_context_with_mask(
         &ctx,
         "read_json",
         Arc::new(
-            sqe_catalog::read_json::ReadJsonFunction::with_caller(
+            sqe_tvf::read_json::ReadJsonFunction::with_caller(
                 tvf_storage.clone(),
                 tvf_caller.clone(),
             )

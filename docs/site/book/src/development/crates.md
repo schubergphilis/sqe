@@ -15,6 +15,7 @@ graph TB
     COORD --> WRITE["sqe-write"]
     COORD --> AUTH["sqe-auth"]
     COORD --> CAT["sqe-catalog"]
+    COORD --> TVF["sqe-tvf"]
     COORD --> SQL["sqe-sql"]
     COORD --> POLICY["sqe-policy"]
     COORD --> PLANNER["sqe-planner"]
@@ -33,6 +34,8 @@ graph TB
     WRITE --> CORE
 
     AUTH --> CORE
+    TVF --> CAT
+    TVF --> CORE
     CAT --> POLICYAPI["sqe-policy-api"]
     CAT --> CORE
     SQL --> CORE
@@ -48,6 +51,7 @@ graph TB
     MCP --> SQL
 
     CLI --> CORE
+    CLI --> TVF
 
     style SERVER fill:#6f9,stroke:#333
     style CLI fill:#6f9,stroke:#333
@@ -89,6 +93,18 @@ Iceberg REST catalog client (wraps iceberg-rust).
 | `credential_vending.rs` | Extract S3 credentials from Polaris table load response |
 | `iceberg_scan.rs` | Iceberg scan configuration |
 | `info_schema.rs` | Virtual `information_schema` (tables, schemata, columns) |
+| `file_tvf_prepare.rs` | Planning entry point (`plan_sql`, `create_logical_plan`) and per-statement preparation of file table functions |
+| `file_tvf_common.rs` | File table function arguments, path policy, object store registration |
+
+### sqe-tvf
+
+File table functions, built on the `sqe-catalog` helpers above. The coordinator and the embedded CLI register them.
+
+| Module | Contents |
+|---|---|
+| `read_parquet.rs` | `ReadParquetFunction`: `read_parquet(path, ...)` over local, S3, Azure, GCS, HTTP and Hugging Face paths |
+| `read_csv.rs` | `ReadCsvFunction`: `read_csv(path, ...)` |
+| `read_json.rs`, `read_json_buffer.rs` | `ReadJsonFunction`: `read_json(path, ...)`, NDJSON and JSON arrays, plain or compressed (gzip, zstd, bz2, xz, zip) |
 
 ### sqe-sql
 

@@ -300,6 +300,7 @@ Full archive in [`docs/site/blog/`](docs/site/blog/).
 | `sqe-sql` | SQL parser, statement classifier, GRANT/REVOKE |
 | `sqe-auth` | Pluggable auth chain (10 providers), token cache |
 | `sqe-catalog` | Iceberg REST client, caching, scan execution |
+| `sqe-tvf` | File table functions: `read_parquet`, `read_csv`, `read_json` |
 | `sqe-policy` | Policy enforcement (passthrough, in-memory, Apache Ranger) |
 | `sqe-planner` | Plan splitting, star-schema reorder, join strategy |
 | `sqe-coordinator` | Flight SQL server, query handler, Trino HTTP |

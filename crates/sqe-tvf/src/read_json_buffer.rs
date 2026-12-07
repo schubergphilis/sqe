@@ -28,11 +28,11 @@ use object_store::{ObjectStore, ObjectStoreExt};
 
 use sqe_core::config::StorageConfig;
 
-use crate::file_tvf_common::{
+use crate::read_json::{JsonCompression, JsonFraming};
+use sqe_catalog::file_tvf_common::{
     register_azure_store_if_needed, register_gcs_store_if_needed, register_http_store_if_needed,
     register_s3_store_if_needed, FileTvfArgs,
 };
-use crate::read_json::{JsonCompression, JsonFraming};
 
 const FN_NAME: &str = "read_json";
 
@@ -229,11 +229,11 @@ pub(crate) async fn build_buffer_table(
     runtime_env: Option<&RuntimeEnv>,
 ) -> DFResult<Arc<dyn TableProvider>> {
     let mut args = args.clone();
-    crate::file_tvf_common::rewrite_hf_path_in_place(FN_NAME, &mut args)?;
+    sqe_catalog::file_tvf_common::rewrite_hf_path_in_place(FN_NAME, &mut args)?;
 
     let listing_url = ListingTableUrl::parse(&args.path)?;
 
-    let tmp_ctx = crate::scoped_table::inference_context(runtime_env)?;
+    let tmp_ctx = sqe_catalog::scoped_table::inference_context(runtime_env)?;
     register_s3_store_if_needed(FN_NAME, &tmp_ctx, &args, storage, None)?;
     register_azure_store_if_needed(FN_NAME, &tmp_ctx, &args, storage)?;
     register_gcs_store_if_needed(FN_NAME, &tmp_ctx, &args, storage)?;

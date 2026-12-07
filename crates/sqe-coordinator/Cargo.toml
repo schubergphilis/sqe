@@ -48,6 +48,7 @@ path = "src/lib.rs"
 sqe-core = { path = "../sqe-core" }
 sqe-auth = { path = "../sqe-auth" }
 sqe-catalog = { path = "../sqe-catalog" }
+sqe-tvf = { path = "../sqe-tvf" }
 sqe-compaction = { path = "../sqe-compaction" }
 sqe-write = { path = "../sqe-write" }
 sqe-sql = { path = "../sqe-sql" }

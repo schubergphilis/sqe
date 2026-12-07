@@ -13,12 +13,13 @@
 use std::path::{Path, PathBuf};
 
 /// Crates whose production code plans SQL.
-const CRATES: [&str; 7] = [
+const CRATES: [&str; 8] = [
     "sqe-coordinator",
     "sqe-write",
     "sqe-cli",
     "sqe-server",
     "sqe-catalog",
+    "sqe-tvf",
     "sqe-mcp",
     "sqe-trino-compat",
 ];

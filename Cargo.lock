@@ -7062,7 +7062,6 @@ dependencies = [
  "datafusion-expr",
  "datafusion-functions-json",
  "datasketches",
- "flate2",
  "futures",
  "hex",
  "iceberg",
@@ -7107,7 +7106,6 @@ dependencies = [
  "uuid",
  "wiremock",
  "workspace-hack",
- "zip",
 ]
 
 [[package]]
@@ -7137,6 +7135,7 @@ dependencies = [
  "sqe-sql",
  "sqe-trino-functions",
  "sqe-trino-protocol",
+ "sqe-tvf",
  "sqe-write",
  "sqlparser",
  "tempfile",
@@ -7227,6 +7226,7 @@ dependencies = [
  "sqe-sql",
  "sqe-trino-compat",
  "sqe-trino-functions",
+ "sqe-tvf",
  "sqe-worker",
  "sqe-write",
  "sqlparser",
@@ -7666,6 +7666,32 @@ dependencies = [
  "url",
  "wiremock",
  "workspace-hack",
+]
+
+[[package]]
+name = "sqe-tvf"
+version = "0.60.0"
+dependencies = [
+ "arrow",
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "datafusion",
+ "datafusion-expr",
+ "flate2",
+ "futures",
+ "object_store",
+ "parquet",
+ "serde",
+ "serde_json",
+ "sqe-catalog",
+ "sqe-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "workspace-hack",
+ "zip",
 ]
 
 [[package]]
