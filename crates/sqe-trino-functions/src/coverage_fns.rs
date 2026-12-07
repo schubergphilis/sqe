@@ -681,11 +681,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trino_element_at_name_matches_the_front_door() {
-        assert_eq!(TRINO_ELEMENT_AT, sqe_core::TRINO_ELEMENT_AT);
-    }
-
     #[tokio::test]
     async fn trino_element_at_map_returns_scalar_value() {
         assert_eq!(

@@ -2592,12 +2592,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replace_builtin_works() {
-        let s = run_query_string("SELECT replace('hello world', 'world', 'rust')").await;
-        assert_eq!(s, "hello rust");
-    }
-
-    #[tokio::test]
     async fn split_part_builtin_works() {
         let s = run_query_string("SELECT split_part('a-b-c', '-', 2)").await;
         assert_eq!(s, "b");

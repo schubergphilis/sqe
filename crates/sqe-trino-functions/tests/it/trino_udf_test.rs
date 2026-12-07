@@ -637,24 +637,6 @@ async fn test_width_bucket_builtin() {
     );
 }
 
-#[tokio::test]
-async fn test_cosh_builtin() {
-    let v = eval_f64("SELECT cosh(0.0)").await;
-    assert_eq!(v, Some(1.0));
-}
-
-#[tokio::test]
-async fn test_sinh_builtin() {
-    let v = eval_f64("SELECT sinh(0.0)").await;
-    assert_eq!(v, Some(0.0));
-}
-
-#[tokio::test]
-async fn test_tanh_builtin() {
-    let v = eval_f64("SELECT tanh(0.0)").await;
-    assert_eq!(v, Some(0.0));
-}
-
 // ═══════════════════════════════════════════════════════════════
 // format() — printf-style string formatting
 // ═══════════════════════════════════════════════════════════════

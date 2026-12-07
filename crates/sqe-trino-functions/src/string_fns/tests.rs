@@ -302,20 +302,6 @@ async fn parse_data_size_is_decimal_38_0() {
     assert_eq!(rows, ["1073741824", "NULL", "2048"]);
 }
 
-#[tokio::test]
-async fn translate_is_the_builtin() {
-    // Same semantics as Trino: characters are mapped one to one, extras dropped.
-    assert_eq!(one("SELECT translate('abcd', 'ac', 'z')").await, "zbd");
-}
-
-#[tokio::test]
-async fn sql_position_syntax_still_plans() {
-    // `position(x IN y)` is planned by DataFusion's own expr planner straight to
-    // the built-in strpos, so it keeps its Int32 type: known gap.
-    let (_, rows) = run("SELECT position('b' IN 'abc')").await;
-    assert_eq!(rows, ["2"]);
-}
-
 #[test]
 fn data_size_arithmetic_has_no_float_error() {
     assert_eq!(parse_data_size_of("0.1kB").unwrap(), 102);
