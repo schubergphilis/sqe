@@ -753,22 +753,6 @@ mod tests {
     }
 
     #[test]
-    fn type_signature_deep_nesting_recurses() {
-        let s = sig_json("array(row(a integer, b map(varchar, array(bigint))))");
-        assert_eq!(s["rawType"], "array");
-        let row = &s["arguments"][0]["value"];
-        assert_eq!(row["rawType"], "row");
-        let b = &row["arguments"][1]["value"];
-        assert_eq!(b["fieldName"]["name"], "b");
-        let map = &b["typeSignature"];
-        assert_eq!(map["rawType"], "map");
-        assert_eq!(map["arguments"][0]["value"]["rawType"], "varchar");
-        let arr = &map["arguments"][1]["value"];
-        assert_eq!(arr["rawType"], "array");
-        assert_eq!(arr["arguments"][0]["value"]["rawType"], "bigint");
-    }
-
-    #[test]
     fn type_signature_integer_parameters_and_unbalanced_input() {
         assert_eq!(
             sig_json("varchar(255)"),

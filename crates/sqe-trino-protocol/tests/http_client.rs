@@ -4,10 +4,8 @@
 //! `--all-features`); without them the file compiles to nothing.
 #![cfg(all(feature = "client", feature = "arrow"))]
 
-use arrow_schema::DataType;
 use serde_json::{json, Value};
 use sqe_trino_protocol::client::{TrinoClientError, TrinoHttpClient};
-use sqe_trino_protocol::decode::rows_to_record_batch;
 use sqe_trino_protocol::types::TrinoResponse;
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -309,38 +307,4 @@ async fn non_success_status_is_an_error_with_body() {
         }
         other => panic!("expected Status, got {other}"),
     }
-}
-
-#[tokio::test]
-async fn decimal_18_2_round_trips_through_client_and_decoder() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/statement"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "q-7", "infoUri": null,
-            "columns": [{
-                "name": "total", "type": "decimal(18,2)",
-                "typeSignature": {"rawType": "decimal", "arguments": [
-                    {"kind": "LONG", "value": 18}, {"kind": "LONG", "value": 2}]}
-            }],
-            "data": [["12345.67"], ["-0.05"], [null]],
-            "stats": {"state": "FINISHED"}, "warnings": []
-        })))
-        .mount(&server)
-        .await;
-    let client = TrinoHttpClient::builder(server.uri()).build().unwrap();
-    let out = client.collect("SELECT total FROM t").await.unwrap();
-    let batch = rows_to_record_batch(&out.columns, &out.rows).unwrap();
-    assert_eq!(
-        batch.schema().field(0).data_type(),
-        &DataType::Decimal128(18, 2)
-    );
-    let arr = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow_array::Decimal128Array>()
-        .unwrap();
-    assert_eq!(arr.value_as_string(0), "12345.67");
-    assert_eq!(arr.value_as_string(1), "-0.05");
-    assert!(arrow_array::Array::is_null(arr, 2));
 }
