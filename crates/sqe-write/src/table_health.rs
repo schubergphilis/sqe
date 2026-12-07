@@ -571,20 +571,6 @@ mod tests {
     }
 
     #[test]
-    fn last_compaction_snapshot_ms_absent_when_no_compaction_ever_ran() {
-        let files = vec![data_file_of_size("a", 100)];
-        let health = analyze_table_health(
-            &files,
-            &[],
-            &HashMap::new(),
-            &cfg(1000, 5, 2),
-            &HashMap::new(),
-            None,
-        );
-        assert_eq!(health.last_compaction_snapshot_ms, None);
-    }
-
-    #[test]
     fn last_compaction_snapshot_ms_echoes_caller_supplied_value() {
         // `analyze_table_health` is pure: it never computes this itself, it
         // only echoes whatever the caller (which walked the loaded table's

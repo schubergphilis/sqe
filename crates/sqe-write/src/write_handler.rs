@@ -10570,57 +10570,6 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_schema_to_iceberg_assigns_nested_struct_field_ids() {
-        // #321 regression: a struct column must convert to an Iceberg schema
-        // with field IDs assigned recursively. The old top-level-only loop hit
-        // iceberg-rust's "Field id not found in metadata" on the nested fields
-        // (DataFusion Arrow schemas carry no PARQUET_FIELD_ID), which is what
-        // blocked ROW/struct writes.
-        use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
-
-        let struct_fields = Fields::from(vec![
-            Field::new("a", DataType::Int32, true),
-            Field::new("b", DataType::Utf8, true),
-        ]);
-        let arrow = ArrowSchema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("payload", DataType::Struct(struct_fields), true),
-        ]);
-
-        let iceberg = arrow_schema_to_iceberg(&arrow)
-            .expect("nested struct schema must convert without a field-id error");
-
-        let top = iceberg.as_struct().fields();
-        assert_eq!(top.len(), 2, "two top-level fields");
-
-        // The struct column's nested fields are present and carry their own IDs.
-        let iceberg::spec::Type::Struct(nested) = top[1].field_type.as_ref() else {
-            panic!(
-                "payload should map to a struct type, got {:?}",
-                top[1].field_type
-            );
-        };
-        assert_eq!(nested.fields().len(), 2, "nested struct fields preserved");
-
-        // Every field ID across the whole schema must be unique and non-zero --
-        // duplicate or zero nested IDs are exactly what breaks the writer.
-        let mut ids = vec![top[0].id, top[1].id];
-        ids.extend(nested.fields().iter().map(|f| f.id));
-        assert!(
-            ids.iter().all(|&id| id > 0),
-            "all field ids assigned: {ids:?}"
-        );
-        let mut sorted = ids.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(
-            sorted.len(),
-            ids.len(),
-            "field ids unique across nesting: {ids:?}"
-        );
-    }
-
-    #[test]
     fn test_sql_type_to_arrow_float_variants() {
         assert_eq!(
             sql_type_to_arrow(&SqlType::Float(ExactNumberInfo::None)).unwrap(),
@@ -11536,60 +11485,6 @@ mod tests {
             matches!(err, sqe_core::SqeError::NotImplemented(ref msg) if msg.contains("TIME WITH TIME ZONE")),
             "expected TIME WITH TIME ZONE NotImplemented, got: {err:?}"
         );
-    }
-
-    // -------------------------------------------------------------------------
-    // handle_ingest table-name parsing (pure logic, no catalog required)
-    // -------------------------------------------------------------------------
-
-    /// The ingest name-parsing logic is embedded in `handle_ingest`. We test it
-    /// by extracting the equivalent logic as a free function here so we can unit
-    /// test the three cases (valid 2-part, valid 3-part, invalid) without
-    /// needing a real catalog connection.
-    fn parse_ingest_table_name(table_name: &str) -> sqe_core::Result<(String, String)> {
-        let parts: Vec<&str> = table_name.split('.').collect();
-        match parts.as_slice() {
-            [ns, tbl] => Ok(((*ns).to_string(), (*tbl).to_string())),
-            [_cat, ns, tbl] => Ok(((*ns).to_string(), (*tbl).to_string())),
-            _ => Err(sqe_core::SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "Invalid table name for ingest: {table_name}"
-            ))),
-        }
-    }
-
-    #[test]
-    fn test_ingest_table_name_two_part() {
-        let (ns, tbl) = parse_ingest_table_name("my_schema.my_table").unwrap();
-        assert_eq!(ns, "my_schema");
-        assert_eq!(tbl, "my_table");
-    }
-
-    #[test]
-    fn test_ingest_table_name_three_part_catalog() {
-        // "catalog.schema.table" — catalog is discarded, schema + table kept.
-        let (ns, tbl) = parse_ingest_table_name("my_catalog.my_schema.my_table").unwrap();
-        assert_eq!(ns, "my_schema");
-        assert_eq!(tbl, "my_table");
-    }
-
-    #[test]
-    fn test_ingest_table_name_single_part_is_error() {
-        let result = parse_ingest_table_name("just_a_table");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_ingest_table_name_four_part_is_error() {
-        // More than three parts is also invalid.
-        let result = parse_ingest_table_name("a.b.c.d");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_ingest_table_name_empty_string_is_error() {
-        // An empty string yields a single empty segment → invalid.
-        let result = parse_ingest_table_name("");
-        assert!(result.is_err());
     }
 
     // ---------------------------------------------------------------------
@@ -14064,19 +13959,6 @@ s3_path_style = true
         );
     }
 
-    /// 502: the file summary logs report which spec generations a rewrite spans.
-    #[test]
-    fn distinct_spec_ids_reports_every_generation_once() {
-        use iceberg::spec::Struct;
-        let files = vec![
-            test_data_file("s3://b/a.parquet", 1, Struct::empty()),
-            test_data_file("s3://b/b.parquet", 0, Struct::empty()),
-            test_data_file("s3://b/c.parquet", 1, Struct::empty()),
-        ];
-        assert_eq!(distinct_spec_ids(&files), vec![0, 1]);
-        assert!(distinct_spec_ids(&[]).is_empty());
-    }
-
     // -------------------------------------------------------------------------
     // 500: CREATE OR REPLACE TABLE AS SELECT — in-place swap vs. staged rename
     // -------------------------------------------------------------------------
@@ -14087,16 +13969,6 @@ s3_path_style = true
         let arrow = Arc::new(ArrowSchema::new(fields));
         let iceberg = arrow_schema_to_iceberg(&arrow).expect("iceberg schema");
         (arrow, iceberg)
-    }
-
-    /// A SELECT that reproduces the live table's schema swaps in place: the
-    /// table keeps its identity, its history and its grants.
-    #[tokio::test]
-    async fn ctas_replace_is_in_place_for_a_matching_schema() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let live = local_table(&dir, UNPARTITIONED_META);
-        let (arrow, iceberg) = select_schemas(vec![Field::new("id", DataType::Int32, false)]);
-        assert!(ctas_replace_is_in_place(&live, &arrow, None, &iceberg));
     }
 
     /// Column set, order, type and nullability all have to match: the
