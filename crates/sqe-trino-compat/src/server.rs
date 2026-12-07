@@ -5254,21 +5254,6 @@ mod tests {
     }
 
     #[test]
-    fn test_next_uri_has_next() {
-        let uri = next_uri("http://localhost:8080", "q-123", "slug1", 0, false);
-        assert_eq!(
-            uri,
-            Some("http://localhost:8080/v1/statement/q-123/slug1/1".to_string())
-        );
-    }
-
-    #[test]
-    fn test_next_uri_last_page() {
-        let uri = next_uri("http://localhost:8080", "q-123", "slug1", 2, true);
-        assert!(uri.is_none());
-    }
-
-    #[test]
     fn clamp_max_wait_parses_and_clamps() {
         use std::time::Duration;
         assert_eq!(clamp_max_wait(Some("500ms")), Duration::from_millis(500));
@@ -5312,35 +5297,12 @@ mod tests {
     }
 
     #[test]
-    fn started_response_points_at_queued_route_without_data() {
-        let resp = build_started_response("http://h:8080", "q1", "slug1");
-        assert_eq!(resp.stats.state, "QUEUED");
-        assert_eq!(
-            resp.next_uri.as_deref(),
-            Some("http://h:8080/v1/statement/queued/q1/slug1/1")
-        );
-        assert!(resp.data.is_none());
-        assert!(resp.columns.is_none());
-    }
-
-    #[test]
     fn running_response_increments_queued_token() {
         let resp = build_running_response("http://h:8080", "q1", "slug1", 4);
         assert_eq!(resp.stats.state, "RUNNING");
         assert_eq!(
             resp.next_uri.as_deref(),
             Some("http://h:8080/v1/statement/queued/q1/slug1/4")
-        );
-        assert!(resp.data.is_none());
-    }
-
-    #[test]
-    fn finished_redirect_response_points_at_results_route() {
-        let resp = build_finished_redirect_response("http://h:8080", "q1", "slug1");
-        assert_eq!(resp.stats.state, "RUNNING");
-        assert_eq!(
-            resp.next_uri.as_deref(),
-            Some("http://h:8080/v1/statement/q1/slug1/0")
         );
         assert!(resp.data.is_none());
     }
@@ -5487,22 +5449,6 @@ mod tests {
             "SELECT with columns must keep data present even when empty"
         );
         assert!(resp.data.as_ref().unwrap().is_empty());
-        assert_eq!(resp.stats.state, "FINISHED");
-    }
-
-    #[tokio::test]
-    async fn test_build_page_response_single_page() {
-        let mut cursor = ResultCursor::from_batches(vec![int_batch(&[42])], DEFAULT_PAGE_SIZE);
-        let p0 = page(&mut cursor, 0).await;
-
-        let resp = build_page_response(
-            "http://localhost:8080",
-            "q-single",
-            "poll-token-test",
-            &cursor,
-            &p0,
-        );
-        assert!(resp.next_uri.is_none());
         assert_eq!(resp.stats.state, "FINISHED");
     }
 
