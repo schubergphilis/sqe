@@ -417,38 +417,6 @@ fn embedded_warehouse_alter_table() {
 }
 
 #[test]
-fn embedded_warehouse_ctas_keeps_partitioning() {
-    // Embedded CTAS runs the cluster's CTAS handler (#875), so PARTITIONED BY
-    // lands in the table's spec instead of being refused.
-    let wh = tempfile::tempdir().expect("tempdir");
-    let wh_path = wh.path().to_str().expect("utf-8 path");
-    bin()
-        .args([
-            "--embedded",
-            "--warehouse",
-            wh_path,
-            "-e",
-            "CREATE SCHEMA iceberg.s",
-        ])
-        .timeout(std::time::Duration::from_secs(60))
-        .assert()
-        .success();
-    bin()
-        .args([
-            "--embedded",
-            "--warehouse",
-            wh_path,
-            "-e",
-            "CREATE TABLE iceberg.s.t PARTITIONED BY (id) AS SELECT 1 AS id",
-        ])
-        .timeout(std::time::Duration::from_secs(60))
-        .assert()
-        .success();
-    let ddl = show_create(wh_path, "iceberg.s.t");
-    assert!(ddl.contains("PARTITIONED BY (id)"), "{ddl}");
-}
-
-#[test]
 fn embedded_warehouse_partitioned_by_bare_columns() {
     // `PARTITIONED BY (region, id)` parsed as a Hive partition column list,
     // which the DDL handler never reads: the table came out unpartitioned

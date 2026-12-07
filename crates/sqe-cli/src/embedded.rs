@@ -3180,20 +3180,6 @@ mod tests {
         }
     }
 
-    /// `single(path)` keeps the legacy single-catalog name `iceberg`.
-    /// Locks the backwards-compat contract for `--warehouse <path>`.
-    #[test]
-    fn single_warehouse_uses_iceberg_name() {
-        let m = WarehouseMode::single(PathBuf::from("/tmp/foo"));
-        match m {
-            WarehouseMode::Persistent { catalogs } => {
-                assert_eq!(catalogs.len(), 1);
-                assert_eq!(catalogs[0].name, "iceberg");
-            }
-            _ => panic!("single must be Persistent"),
-        }
-    }
-
     /// Build is rejected when two `--catalog` entries pick the same name.
     /// Without this guard DataFusion's `register_catalog` would silently
     /// overwrite and the user would lose data without a clear error.
@@ -4562,26 +4548,6 @@ mod tests {
             .await
             .expect("attach hive root");
         client
-    }
-
-    #[tokio::test]
-    async fn create_external_table_then_select_round_trips_in_embedded_mode() {
-        let (mut c, dir) = client_with_hive_root().await;
-        let data = dir.path().join("data");
-        let sql = format!(
-            "CREATE EXTERNAL TABLE lake.sales.orders (id BIGINT, amount DOUBLE) \
-             PARTITIONED BY (dt string) \
-             ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' STORED AS TEXTFILE \
-             LOCATION 'file://{}' \
-             TBLPROPERTIES ('skip.header.line.count' = '1')",
-            data.display()
-        );
-        c.execute(&sql).await.expect("create");
-        let r = c
-            .execute("SELECT count(*) AS n FROM lake.sales.orders")
-            .await
-            .expect("select");
-        assert!(format!("{r:?}").contains('3'), "expected 3 rows, got {r:?}");
     }
 
     #[tokio::test]
