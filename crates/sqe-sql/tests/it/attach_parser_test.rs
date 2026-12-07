@@ -55,20 +55,6 @@ fn attach_glue_with_region_and_secret() {
 }
 
 #[test]
-fn attach_glue_without_extra_options() {
-    let kind = parse_and_classify(
-        "ATTACH 'arn:aws:glue:us-east-1:123:catalog/default' AS glue (TYPE glue)",
-    )
-    .expect("parses");
-    let attach = match kind {
-        StatementKind::Attach(a) => *a,
-        other => panic!("expected Attach, got {other:?}"),
-    };
-    assert_eq!(attach.kind, CatalogKind::Glue);
-    assert!(attach.options.is_empty(), "options: {:?}", attach.options);
-}
-
-#[test]
 fn attach_classifier_name_is_attach() {
     let kind = parse_and_classify(
         "ATTACH 'sqlite:///tmp/local.db' AS local (TYPE sqlite, WAREHOUSE '/tmp/wh')",

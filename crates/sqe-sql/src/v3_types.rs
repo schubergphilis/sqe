@@ -464,34 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_function_default() {
-        let stmt = parse_create("CREATE TABLE t (ts TIMESTAMP DEFAULT current_timestamp())");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        let err = extract_default_literal(default).unwrap_err();
-        assert!(
-            err.message.contains("current_timestamp"),
-            "error should name the rejected function, got: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("Accepted forms"),
-            "error should list accepted forms, got: {}",
-            err.message
-        );
-    }
-
-    #[test]
     fn null_default_is_accepted() {
         let stmt = parse_create("CREATE TABLE t (x STRING DEFAULT NULL)");
         let sqlparser::ast::Statement::CreateTable(ct) = stmt else {

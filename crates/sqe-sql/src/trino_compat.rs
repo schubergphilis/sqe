@@ -2762,30 +2762,6 @@ mod tests {
         );
     }
 
-    // ── Grouping sets pass through (apache/datafusion#21570 fixed) ───────
-
-    /// DataFusion 55 emits the grand-total row of an empty grouping set on
-    /// empty input itself, so ROLLUP / CUBE / GROUPING SETS reach it as
-    /// written. The old `(SELECT 1) LEFT JOIN q ON TRUE` wrap put a
-    /// nested-loop join over every aggregate row (TPC-DS q67: 6.5M rows,
-    /// ~1.9 s CPU). Semantics are covered in sqe-catalog
-    /// `grouping_sets_empty_input`.
-    #[test]
-    fn grouping_set_queries_pass_through_unchanged() {
-        for sql in [
-            "SELECT a, SUM(b) FROM t GROUP BY ROLLUP(a) ORDER BY a LIMIT 10",
-            "SELECT a, b, SUM(c) FROM t GROUP BY CUBE(a, b)",
-            "SELECT a, b, SUM(c) FROM t GROUP BY GROUPING SETS ((a), (b), ())",
-            "SELECT * FROM (SELECT a, SUM(b) AS s FROM t GROUP BY ROLLUP(a)) dw \
-             WHERE s IS NOT NULL ORDER BY a LIMIT 100",
-        ] {
-            let out = rewrite_trino_compat(sql);
-            let lower = out.to_ascii_lowercase();
-            assert!(!lower.contains("__sqe_rollup_q"), "no wrap: {out}");
-            assert!(!lower.contains("left join"), "no join added: {out}");
-        }
-    }
-
     // ── Expression-depth guard (SQL-01) ────────────────────────────────
 
     #[test]

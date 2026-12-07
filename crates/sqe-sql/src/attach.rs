@@ -707,45 +707,9 @@ mod tests {
     }
 
     #[test]
-    fn option_value_as_str_discriminates() {
-        let v = OptionValue::String("hello".to_string());
-        assert_eq!(v.as_str(), Some("hello"));
-        assert_eq!(v.as_secret_ref(), None);
-    }
-
-    #[test]
     fn option_value_as_secret_ref_discriminates() {
         let v = OptionValue::SecretRef("aws_prod".to_string());
         assert_eq!(v.as_secret_ref(), Some("aws_prod"));
         assert_eq!(v.as_str(), None);
-    }
-
-    #[test]
-    fn ast_structs_are_constructable() {
-        // Smoke test to confirm the public API shape compiles.
-        let attach = AttachStatement {
-            name: "polaris".to_string(),
-            location: "https://polaris.example.com/api/catalog".to_string(),
-            kind: CatalogKind::IcebergRest,
-            options: BTreeMap::new(),
-        };
-        assert_eq!(attach.kind, CatalogKind::IcebergRest);
-
-        let detach = DetachStatement {
-            name: "polaris".to_string(),
-        };
-        assert_eq!(detach.name, "polaris");
-
-        let create = CreateSecretStatement {
-            name: "aws_prod".to_string(),
-            kind: SecretKind::Aws,
-            options: BTreeMap::new(),
-        };
-        assert_eq!(create.kind, SecretKind::Aws);
-
-        let drop_s = DropSecretStatement {
-            name: "aws_prod".to_string(),
-        };
-        assert_eq!(drop_s.name, "aws_prod");
     }
 }

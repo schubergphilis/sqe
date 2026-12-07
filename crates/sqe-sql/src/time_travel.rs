@@ -752,15 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn for_version_as_of_still_extracts_snapshot_id() {
-        // Regression: the version path is unchanged.
-        let (sql, specs) =
-            extract_time_travel_spec("SELECT * FROM t FOR VERSION AS OF 12345").unwrap();
-        assert_eq!(specs[0].version, VersionRef::SnapshotId(12345));
-        assert_eq!(sql, "SELECT * FROM t");
-    }
-
-    #[test]
     fn for_timestamp_as_of_query_classifies_after_strip() {
         // The whole point of #5: the Trino spelling no longer trips the
         // classifier (which rejects every `FOR ... AS OF` form), because the

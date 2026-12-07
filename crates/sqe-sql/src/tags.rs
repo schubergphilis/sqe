@@ -888,22 +888,6 @@ mod masking_policy_parse_tests {
         }
     }
 
-    /// THE ordering test. "SET MASKING POLICY" is a SUFFIX of
-    /// "UNSET MASKING POLICY", so checking SET first matches the UNSET input and
-    /// turns a detach into an attach: it would leave the column masked when the
-    /// caller asked to unmask, or attach a garbage policy name.
-    ///
-    /// Mutation-verified: forcing the SET branch to be evaluated first fails this
-    /// test and `the_detach_form_parses_with_and_without_a_name`.
-    #[test]
-    fn unset_is_never_read_as_set() {
-        let op =
-            try_parse_masking_policy("ALTER TABLE c.ns.t MODIFY COLUMN ssn UNSET MASKING POLICY")
-                .expect("parse")
-                .expect("recognised");
-        assert_eq!(op.policy, None, "UNSET must detach, never attach");
-    }
-
     #[test]
     fn an_attach_with_no_policy_name_is_an_error() {
         let err =

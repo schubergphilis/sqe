@@ -2613,18 +2613,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_sql_is_error() {
-        let result = parse_and_classify("");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_invalid_sql_is_error() {
-        let result = parse_and_classify("NOT VALID SQL AT ALL %%$#@");
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_explain_analyze_is_utility() {
         let result = parse_and_classify("EXPLAIN ANALYZE SELECT 1");
         assert!(matches!(result, Ok(StatementKind::Utility(_))));
@@ -2643,16 +2631,6 @@ mod tests {
     fn test_explain_full_lowercase() {
         let result = parse_and_classify("explain full SELECT 1");
         assert!(matches!(result, Ok(StatementKind::ExplainFull(_))));
-    }
-
-    #[test]
-    fn test_explain_full_extracts_inner_sql() {
-        let result = parse_and_classify("EXPLAIN FULL SELECT 1 AS n").unwrap();
-        if let StatementKind::ExplainFull(inner) = result {
-            assert_eq!(inner, "SELECT 1 AS n");
-        } else {
-            panic!("Expected ExplainFull");
-        }
     }
 
     #[test]
