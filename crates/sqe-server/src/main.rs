@@ -5055,17 +5055,4 @@ token_endpoint = "http://127.0.0.1:1/token"
             "window=0 third call"
         );
     }
-
-    #[test]
-    fn health_state_note_dashboard_success_increments_counter() {
-        use sqe_coordinator::web_auth::BearerAdminState;
-        let state = make_dedup_state(300);
-        // Counter starts at 0; each call increments.
-        state.note_dashboard_success();
-        state.note_dashboard_success();
-        // We can't read the IntCounter value directly from the state (private field),
-        // but we can confirm the method does not panic and wiring is complete.
-        // The counter value is observable via Prometheus scrape; that is tested by
-        // the MetricsRegistry tests in sqe-metrics.
-    }
 }
