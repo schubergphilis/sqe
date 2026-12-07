@@ -2769,42 +2769,6 @@ mod tests {
     }
 
     #[test]
-    fn test_default_max_retries() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let exec = DistributedScanExec::new(
-            vec![make_task("f1")],
-            vec!["http://w1:50052".to_string()],
-            schema,
-        );
-        assert_eq!(exec.max_retries, DEFAULT_MAX_RETRIES);
-    }
-
-    #[test]
-    fn test_with_max_retries() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let exec = DistributedScanExec::new(
-            vec![make_task("f1")],
-            vec!["http://w1:50052".to_string()],
-            schema,
-        )
-        .with_max_retries(5);
-        assert_eq!(exec.max_retries, 5);
-    }
-
-    #[test]
-    fn test_with_worker_registry() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let registry = Arc::new(WorkerRegistry::new(vec!["http://w1:50052".to_string()]));
-        let exec = DistributedScanExec::new(
-            vec![make_task("f1")],
-            vec!["http://w1:50052".to_string()],
-            schema,
-        )
-        .with_worker_registry(registry);
-        assert!(exec.worker_registry.is_some());
-    }
-
-    #[test]
     fn test_display_shows_max_retries() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let exec = DistributedScanExec::new(

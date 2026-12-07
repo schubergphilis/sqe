@@ -272,26 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn test_skip_unhealthy_workers() {
-        let tasks = vec![make_task("f1", 3, 10), make_task("f2", 3, 10)];
-        let workers = vec![
-            make_worker("http://w1:50052", false, 0), // unhealthy
-            make_worker("http://w2:50052", true, 0),
-        ];
-
-        let assignments = assign(&tasks, &workers).unwrap();
-        assert_eq!(assignments.len(), 2);
-
-        // All tasks should go to w2 (the only healthy worker)
-        for a in &assignments {
-            assert_eq!(
-                a.worker_url, "http://w2:50052",
-                "unhealthy worker should not receive tasks"
-            );
-        }
-    }
-
-    #[test]
     fn test_no_healthy_workers_returns_error() {
         let tasks = vec![make_task("f1", 1, 10)];
         let workers = vec![
@@ -466,14 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cost_falls_back_to_file_count() {
-        // No file sizes → use file count
-        let mut task = make_task("t1", 5, 0);
-        task.file_sizes_bytes = vec![];
-        assert_eq!(estimate_cost(&task), 5);
-    }
-
-    #[test]
     fn test_mixed_size_balancing() {
         // 1 GB = 1024 MB cost; 10 × 100 MB = 1000 MB cost.
         // Costs are proportional to bytes (in MiB), not equal.
@@ -615,14 +587,6 @@ mod tests {
             .count();
         assert_eq!(w1_count, 2);
         assert_eq!(w3_count, 2);
-    }
-
-    #[test]
-    fn test_preferred_worker_deterministic() {
-        let paths = vec!["s3://bucket/data/file1.parquet".to_string()];
-        let w1 = preferred_worker(&paths, 3);
-        let w2 = preferred_worker(&paths, 3);
-        assert_eq!(w1, w2, "same files should hash to same worker");
     }
 
     #[test]

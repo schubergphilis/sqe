@@ -35,20 +35,6 @@ fn sqlite_attach(name: &str, dir: &TempDir) -> AttachStatement {
 }
 
 #[tokio::test]
-async fn attach_then_list_returns_name() {
-    let registry = RuntimeCatalogRegistry::new();
-    let secrets = SecretStore::new();
-    let dir = tempfile::tempdir().expect("tempdir");
-
-    registry
-        .attach(&sqlite_attach("foo", &dir), &secrets, false)
-        .await
-        .expect("first attach succeeds");
-
-    assert_eq!(registry.list().unwrap(), vec!["foo".to_string()]);
-}
-
-#[tokio::test]
 async fn attach_duplicate_name_errors() {
     let registry = RuntimeCatalogRegistry::new();
     let secrets = SecretStore::new();

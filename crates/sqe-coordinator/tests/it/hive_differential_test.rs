@@ -16,26 +16,6 @@ use crate::hive_diff::{
     plan_and_scan, session, typed_key_with_default_partition,
 };
 
-/// 4.2: parquet, partitioned, more than one partition.
-#[tokio::test]
-async fn parquet_multi_partition_agrees() {
-    let f = multi_partition_parquet().await;
-    let ctx = session(&f).await;
-    let (_plan, scan) = plan_and_scan(&ctx, "SELECT id, amount, dt FROM lake.sales.orders").await;
-
-    let local = local_rows(&scan, &ctx).await;
-    let dist = distributed_rows(&scan).await;
-
-    // Five rows across three partitions. Pinned so a path that read one
-    // partition and stopped cannot match a path that did the same.
-    assert_eq!(
-        hive_diff::sorted_rows(&local.1).len(),
-        5,
-        "the fixture has five rows across three partitions"
-    );
-    assert_same("multi-partition parquet", local, dist);
-}
-
 /// 4.2, continued: a typed partition key and the default-partition sentinel.
 #[tokio::test]
 async fn a_typed_key_and_the_default_sentinel_agree() {

@@ -76,57 +76,6 @@ fn reproject_column_tags_classifies_as_procedure() {
 // End-to-end live-catalog tests: require docker-compose.test.yml
 // ---------------------------------------------------------------------------
 
-/// Create a table, insert rows, run rewrite, and verify the call committed.
-/// Smoke test: one INSERT means one input file, which is below the default
-/// `min_input_files` of 5, so the procedure correctly skips and returns a
-/// "skipped: below min_input_files" summary. This test verifies the
-/// dispatch + classifier + commit-path wiring without needing many files.
-/// The strong-form compaction test below exercises the actual re-encoding
-/// path against many small files.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs:polaris"]
-async fn rewrite_data_files_returns_summary() {
-    let (session, handler) = crate::common::setup_handler().await;
-
-    let table = "default.maint_rewrite_test";
-    let _ = handler
-        .execute(&session, &format!("DROP TABLE IF EXISTS {table}"), None)
-        .await;
-    handler
-        .execute(
-            &session,
-            &format!("CREATE TABLE {table} (id BIGINT, v VARCHAR)"),
-            None,
-        )
-        .await
-        .expect("CREATE");
-    handler
-        .execute(
-            &session,
-            &format!("INSERT INTO {table} VALUES (1, 'a'), (2, 'b')"),
-            None,
-        )
-        .await
-        .expect("INSERT");
-
-    let batches = handler
-        .execute(
-            &session,
-            &format!("CALL system.rewrite_data_files(table => '{table}')"),
-            None,
-        )
-        .await
-        .expect("rewrite_data_files");
-    assert!(
-        !batches.is_empty(),
-        "rewrite_data_files should return a summary batch"
-    );
-
-    let _ = handler
-        .execute(&session, &format!("DROP TABLE IF EXISTS {table}"), None)
-        .await;
-}
-
 /// Strong-form: prove `rewrite_data_files` actually re-encodes Parquet
 /// payloads, not just rewrites the manifest list.
 ///

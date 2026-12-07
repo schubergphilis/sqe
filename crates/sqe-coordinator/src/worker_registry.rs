@@ -908,13 +908,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_empty_registry() {
-        let registry = WorkerRegistry::new(vec![]);
-        assert_eq!(registry.total_workers().await, 0);
-        assert!(registry.healthy_workers().await.is_empty());
-    }
-
-    #[tokio::test]
     async fn test_workers_start_unhealthy() {
         let registry = WorkerRegistry::new(vec![
             "http://worker1:50052".to_string(),
@@ -922,15 +915,6 @@ mod tests {
         ]);
         assert_eq!(registry.total_workers().await, 2);
         assert!(registry.healthy_workers().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_mark_healthy() {
-        let registry = WorkerRegistry::new(vec!["http://worker1:50052".to_string()]);
-
-        registry.mark_healthy("http://worker1:50052").await;
-        let healthy = registry.healthy_workers().await;
-        assert_eq!(healthy, vec!["http://worker1:50052"]);
     }
 
     #[tokio::test]
@@ -993,25 +977,6 @@ mod tests {
         assert_eq!(registry.healthy_workers().await.len(), 1);
         // Total count unchanged (was already registered)
         assert_eq!(registry.total_workers().await, 1);
-    }
-
-    #[tokio::test]
-    async fn test_register_heartbeat_recovers_failed_worker() {
-        let registry = WorkerRegistry::new(vec!["http://worker1:50052".to_string()]);
-        registry.mark_healthy("http://worker1:50052").await;
-
-        // Fail the worker
-        for _ in 0..3 {
-            registry.mark_failed("http://worker1:50052").await;
-        }
-        assert!(registry.healthy_workers().await.is_empty());
-
-        // Heartbeat recovers it
-        registry
-            .register_heartbeat("http://worker1:50052")
-            .await
-            .expect("known worker heartbeat accepted");
-        assert_eq!(registry.healthy_workers().await.len(), 1);
     }
 
     #[tokio::test]

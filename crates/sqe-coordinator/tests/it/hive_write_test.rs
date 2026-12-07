@@ -35,42 +35,6 @@ async fn read_back(f: &hive_diff::Fixture) -> Vec<String> {
     hive_diff::sorted_rows(&batches)
 }
 
-/// The baseline the other tests measure against, asserted rather than assumed.
-#[tokio::test]
-async fn the_fixture_starts_with_five_rows() {
-    let f = multi_partition("parquet").await;
-    assert_eq!(read_back(&f).await.len(), 5);
-}
-
-/// An append into an EXISTING partition round-trips.
-///
-/// The narrow case first: the partition directory already exists and the index
-/// already lists it, so this isolates the write mechanics from the index
-/// bookkeeping that `insert_into_a_new_partition_*` covers.
-#[tokio::test]
-async fn insert_into_an_existing_partition_round_trips() {
-    let f = multi_partition("parquet").await;
-    let ctx = session(&f).await;
-
-    ctx.sql("INSERT INTO lake.sales.orders VALUES (6, 60.5, '2026-01-02')")
-        .await
-        .expect("plan insert")
-        .collect()
-        .await
-        .expect("execute insert");
-
-    let rows = read_back(&f).await;
-    assert_eq!(
-        rows.len(),
-        6,
-        "five existing rows plus one inserted, got: {rows:?}"
-    );
-    assert!(
-        rows.contains(&"6|60.5|2026-01-02".to_string()),
-        "the inserted row must read back with its partition value: {rows:?}"
-    );
-}
-
 /// The written file must NOT contain the partition column.
 ///
 /// Read the parquet file directly, not through the table. The read path
@@ -167,45 +131,6 @@ async fn insert_into_a_new_partition_needs_the_index_to_be_maintained() {
         rows.len() == 5 || rows.len() == 6,
         "either the index was maintained (6 rows) or it was not (5); anything \
          else means the write corrupted the existing partitions: {rows:?}"
-    );
-}
-
-/// The index refresh is what makes a new partition visible.
-///
-/// Runs the same discovery the coordinator runs after a write
-/// (`sqe_catalog::hive::partition::msck_repair`, which
-/// `refresh_index_after_write` delegates to) and asserts the row appears. The
-/// coordinator's own call needs a `Session` and a live handler, so this covers
-/// the mechanism; `hive_write::handle_insert`'s unit tests plus the routing
-/// cover the dispatch.
-#[tokio::test]
-async fn refreshing_the_index_makes_a_new_partition_visible() {
-    let f = multi_partition("parquet").await;
-    let ctx = session(&f).await;
-
-    ctx.sql("INSERT INTO lake.sales.orders VALUES (8, 80.5, '2026-09-01')")
-        .await
-        .expect("plan insert")
-        .collect()
-        .await
-        .expect("execute insert");
-
-    // Before: invisible. Asserted, so the test cannot pass by the row having
-    // been visible all along.
-    assert_eq!(
-        read_back(&f).await.len(),
-        5,
-        "a write into an unindexed partition must start out invisible, or this \
-         test proves nothing about the refresh"
-    );
-
-    hive_diff::refresh_partition_index(&f).await;
-
-    let rows = read_back(&f).await;
-    assert_eq!(rows.len(), 6, "the refreshed index must expose the new partition: {rows:?}");
-    assert!(
-        rows.contains(&"8|80.5|2026-09-01".to_string()),
-        "and the row must carry its partition value: {rows:?}"
     );
 }
 

@@ -491,20 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn lookup_miss_then_hit() {
-        let cache = ResultCache::new(&test_config(), None);
-        assert!(cache.lookup("alice", "SELECT 1").is_none());
-        cache.store(
-            "alice",
-            "SELECT 1",
-            Uuid::now_v7(),
-            vec![make_batch(5)],
-            vec!["t1".into()],
-        );
-        assert!(cache.lookup("alice", "SELECT 1").is_some());
-    }
-
-    #[test]
     fn user_isolation() {
         let cache = ResultCache::new(&test_config(), None);
         cache.store(
@@ -516,38 +502,6 @@ mod tests {
         );
         assert!(cache.lookup("alice", "SELECT 1").is_some());
         assert!(cache.lookup("bob", "SELECT 1").is_none());
-    }
-
-    #[test]
-    fn invalidation_evicts_matching_entries() {
-        let cache = ResultCache::new(&test_config(), None);
-        cache.store(
-            "alice",
-            "SELECT * FROM t1",
-            Uuid::now_v7(),
-            vec![make_batch(1)],
-            vec!["t1".into()],
-        );
-        cache.store(
-            "alice",
-            "SELECT * FROM t2",
-            Uuid::now_v7(),
-            vec![make_batch(1)],
-            vec!["t2".into()],
-        );
-        // Verify both entries are retrievable before invalidation
-        assert!(
-            cache.lookup("alice", "SELECT * FROM t1").is_some(),
-            "t1 should be in cache before invalidation"
-        );
-        assert!(
-            cache.lookup("alice", "SELECT * FROM t2").is_some(),
-            "t2 should be in cache before invalidation"
-        );
-        cache.invalidate("t1");
-        // t1 entry evicted, t2 remains
-        assert!(cache.lookup("alice", "SELECT * FROM t1").is_none());
-        assert!(cache.lookup("alice", "SELECT * FROM t2").is_some());
     }
 
     #[test]

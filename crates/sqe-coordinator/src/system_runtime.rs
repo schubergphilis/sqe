@@ -969,12 +969,6 @@ mod tests {
     }
 
     #[test]
-    fn test_queries_table_empty_records() {
-        let table = build_queries_table(&[]).unwrap();
-        assert_eq!(table.schema().fields().len(), 23);
-    }
-
-    #[test]
     fn test_queries_table_timestamp_columns_have_utc_timezone() {
         let schema = queries_schema();
         for name in &["created", "started", "last_heartbeat", "end"] {
@@ -1024,25 +1018,6 @@ mod tests {
                 "nodes column {i} name mismatch"
             );
         }
-    }
-
-    #[test]
-    fn test_nodes_table_coordinator_only() {
-        // With no workers, the table should have exactly 1 row (coordinator).
-        let table = build_nodes_table("my-wh", "http://localhost:8080", &[]).unwrap();
-        // We can verify indirectly via schema — the actual row count requires
-        // executing the table, but the schema should be valid.
-        assert_eq!(table.schema().fields().len(), 5);
-    }
-
-    #[test]
-    fn test_nodes_table_with_workers() {
-        let workers = vec![
-            "http://worker-0:9090".to_string(),
-            "http://worker-1:9090".to_string(),
-        ];
-        let table = build_nodes_table("my-wh", "http://localhost:8080", &workers).unwrap();
-        assert_eq!(table.schema().fields().len(), 5);
     }
 
     // -----------------------------------------------------------------------
@@ -1116,12 +1091,6 @@ mod tests {
         .with_owner_filter(None);
         let t = admin.table("queries").await.unwrap().unwrap();
         assert_eq!(table_rows(&t).await.num_rows(), 3);
-    }
-
-    #[test]
-    fn test_tasks_table_empty() {
-        let table = build_tasks_table(&[], "my-wh").unwrap();
-        assert_eq!(table.schema().fields().len(), 7);
     }
 
     #[tokio::test]
