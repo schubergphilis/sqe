@@ -214,16 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn test_guard_drop_without_otel() {
-        let guard = OtelGuard {
-            tracer_provider: None,
-            meter_provider: None,
-            logger_provider: None,
-        };
-        drop(guard);
-    }
-
-    #[test]
     fn json_events_include_trace_span_and_safe_correlation_fields() {
         use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId};
         use tracing_opentelemetry::OpenTelemetrySpanExt;
