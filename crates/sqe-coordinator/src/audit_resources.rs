@@ -176,50 +176,100 @@ mod tests {
     // --- TDD RED step: write failing test first ---
 
     #[test]
-    fn full_reference_resolves_catalog_namespace_name() {
-        let plan = plan_for_ref(TableReference::full("catalog", "ns", "table"));
-        let resources = resources_from_plan(&plan, None);
-        assert_eq!(resources.len(), 1);
-        let r = &resources[0];
-        assert_eq!(r.catalog, Some("catalog".to_string()));
-        assert_eq!(r.namespace, vec!["ns".to_string()]);
-        assert_eq!(r.name, "table");
-        assert_eq!(r.object_type, ObjectType::Table);
-    }
-
-    #[test]
-    fn partial_reference_uses_default_catalog() {
-        let plan = plan_for_ref(TableReference::partial("hr", "employees"));
-        let resources = resources_from_plan(&plan, Some("polaris"));
-        assert_eq!(resources.len(), 1);
-        let r = &resources[0];
-        assert_eq!(r.catalog, Some("polaris".to_string()));
-        assert_eq!(r.namespace, vec!["hr".to_string()]);
-        assert_eq!(r.name, "employees");
-        assert_eq!(r.object_type, ObjectType::Table);
-    }
-
-    #[test]
-    fn bare_reference_no_default_catalog() {
-        let plan = plan_for_ref(TableReference::bare("mytable"));
-        let resources = resources_from_plan(&plan, None);
-        assert_eq!(resources.len(), 1);
-        let r = &resources[0];
-        assert_eq!(r.catalog, None);
-        assert_eq!(r.namespace, Vec::<String>::new());
-        assert_eq!(r.name, "mytable");
-        assert_eq!(r.object_type, ObjectType::Table);
-    }
-
-    #[test]
-    fn bare_reference_with_default_catalog() {
-        let plan = plan_for_ref(TableReference::bare("mytable"));
-        let resources = resources_from_plan(&plan, Some("polaris"));
-        assert_eq!(resources.len(), 1);
-        let r = &resources[0];
-        assert_eq!(r.catalog, Some("polaris".to_string()));
-        assert_eq!(r.namespace, Vec::<String>::new());
-        assert_eq!(r.name, "mytable");
+    fn resources_from_plan_table() {
+        // (label, table ref, default catalog, want (catalog, namespace, name),
+        //  want object type is Table, want fqn)
+        type Parts = Option<(Option<&'static str>, Vec<&'static str>, &'static str)>;
+        let cases: Vec<(
+            &str,
+            TableReference,
+            Option<&str>,
+            Parts,
+            bool,
+            Option<&str>,
+        )> = vec![
+            (
+                "full_reference_resolves_catalog_namespace_name",
+                TableReference::full("catalog", "ns", "table"),
+                None,
+                Some((Some("catalog"), vec!["ns"], "table")),
+                true,
+                None,
+            ),
+            (
+                "partial_reference_uses_default_catalog",
+                TableReference::partial("hr", "employees"),
+                Some("polaris"),
+                Some((Some("polaris"), vec!["hr"], "employees")),
+                true,
+                None,
+            ),
+            (
+                "bare_reference_no_default_catalog",
+                TableReference::bare("mytable"),
+                None,
+                Some((None, vec![], "mytable")),
+                true,
+                None,
+            ),
+            (
+                "bare_reference_with_default_catalog",
+                TableReference::bare("mytable"),
+                Some("polaris"),
+                Some((Some("polaris"), vec![], "mytable")),
+                false,
+                None,
+            ),
+            (
+                "fqn_format_full_reference",
+                TableReference::full("cat", "ns", "tbl"),
+                None,
+                None,
+                false,
+                Some("cat.ns.tbl"),
+            ),
+            (
+                "fqn_format_partial_with_default_catalog",
+                TableReference::partial("ns", "tbl"),
+                Some("cat"),
+                None,
+                false,
+                Some("cat.ns.tbl"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, table_ref, default_catalog, want_parts, want_table_type, want_fqn) in cases {
+            let plan = plan_for_ref(table_ref);
+            let resources = resources_from_plan(&plan, default_catalog);
+            if resources.len() != 1 {
+                failures.push(format!(
+                    "{label}: got {} resources, want 1",
+                    resources.len()
+                ));
+                continue;
+            }
+            let r = &resources[0];
+            if let Some((catalog, namespace, name)) = want_parts {
+                let got = (r.catalog.clone(), r.namespace.clone(), r.name.clone());
+                let want = (
+                    catalog.map(str::to_string),
+                    namespace.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    name.to_string(),
+                );
+                if got != want {
+                    failures.push(format!("{label}: got {got:?}, want {want:?}"));
+                }
+            }
+            if want_table_type && r.object_type != ObjectType::Table {
+                failures.push(format!("{label}: got {:?}, want Table", r.object_type));
+            }
+            if let Some(fqn) = want_fqn {
+                if r.fqn() != fqn {
+                    failures.push(format!("{label}: got {}, want {fqn}", r.fqn()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -240,20 +290,6 @@ mod tests {
         // Dedup: only one resource expected even though two TableScan nodes exist.
         assert_eq!(resources.len(), 1, "duplicate scans must be deduped");
         assert_eq!(resources[0].fqn(), "cat.ns.t1");
-    }
-
-    #[test]
-    fn fqn_format_full_reference() {
-        let plan = plan_for_ref(TableReference::full("cat", "ns", "tbl"));
-        let resources = resources_from_plan(&plan, None);
-        assert_eq!(resources[0].fqn(), "cat.ns.tbl");
-    }
-
-    #[test]
-    fn fqn_format_partial_with_default_catalog() {
-        let plan = plan_for_ref(TableReference::partial("ns", "tbl"));
-        let resources = resources_from_plan(&plan, Some("cat"));
-        assert_eq!(resources[0].fqn(), "cat.ns.tbl");
     }
 
     /// A tag view is named as the information_schema view the user queried,

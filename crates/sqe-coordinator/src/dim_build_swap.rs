@@ -255,49 +255,63 @@ mod tests {
 
     const MB64: usize = 64 * 1024 * 1024;
 
-    /// The SSB q4.1 shape: left is a 3-join stream (bytes Absent), right is
-    /// one part scan with 1.5MB known bytes. Must swap.
     #[test]
-    fn swaps_star_tail_with_known_small_dim() {
-        assert!(should_swap(3, 0, 1, None, Some(1_550_584), MB64, false));
-    }
-
-    /// Left is a plain scan (no joins): JoinSelection had real stats for
-    /// both sides and made an informed call. Never override it.
-    #[test]
-    fn keeps_scan_vs_scan_joins() {
-        assert!(!should_swap(0, 0, 1, None, Some(1_000), MB64, false));
-    }
-
-    /// Right subtree contains a join: its stats are cascaded estimates too,
-    /// no side is trustworthy. Keep.
-    #[test]
-    fn keeps_join_vs_join() {
-        assert!(!should_swap(2, 1, 2, None, Some(1_000), MB64, false));
-    }
-
-    /// Dim above the broadcast threshold must not become a collected build.
-    #[test]
-    fn keeps_large_dim() {
-        assert!(!should_swap(3, 0, 1, None, Some(MB64), MB64, false));
-    }
-
-    /// Unknown dim size: no byte evidence, no swap.
-    #[test]
-    fn keeps_unknown_dim_size() {
-        assert!(!should_swap(3, 0, 1, None, None, MB64, false));
-    }
-
-    /// If the join-output side somehow has known bytes, JoinSelection could
-    /// compare properly; stay out of its way.
-    #[test]
-    fn keeps_when_left_bytes_known() {
-        assert!(!should_swap(3, 0, 1, Some(500), Some(1_000), MB64, false));
-    }
-
-    /// Self-join tails belong to the q95-class strip logic.
-    #[test]
-    fn keeps_self_joins() {
-        assert!(!should_swap(3, 0, 1, None, Some(1_000), MB64, true));
+    fn should_swap_table() {
+        // (label, should_swap(..) result, want swap)
+        let cases = [
+            // The SSB q4.1 shape: left is a 3-join stream (bytes Absent), right is
+            // one part scan with 1.5MB known bytes. Must swap.
+            (
+                "swaps_star_tail_with_known_small_dim",
+                should_swap(3, 0, 1, None, Some(1_550_584), MB64, false),
+                true,
+            ),
+            // Left is a plain scan (no joins): JoinSelection had real stats for
+            // both sides and made an informed call. Never override it.
+            (
+                "keeps_scan_vs_scan_joins",
+                should_swap(0, 0, 1, None, Some(1_000), MB64, false),
+                false,
+            ),
+            // Right subtree contains a join: its stats are cascaded estimates too,
+            // no side is trustworthy. Keep.
+            (
+                "keeps_join_vs_join",
+                should_swap(2, 1, 2, None, Some(1_000), MB64, false),
+                false,
+            ),
+            // Dim above the broadcast threshold must not become a collected build.
+            (
+                "keeps_large_dim",
+                should_swap(3, 0, 1, None, Some(MB64), MB64, false),
+                false,
+            ),
+            // Unknown dim size: no byte evidence, no swap.
+            (
+                "keeps_unknown_dim_size",
+                should_swap(3, 0, 1, None, None, MB64, false),
+                false,
+            ),
+            // If the join-output side somehow has known bytes, JoinSelection could
+            // compare properly; stay out of its way.
+            (
+                "keeps_when_left_bytes_known",
+                should_swap(3, 0, 1, Some(500), Some(1_000), MB64, false),
+                false,
+            ),
+            // Self-join tails belong to the q95-class strip logic.
+            (
+                "keeps_self_joins",
+                should_swap(3, 0, 1, None, Some(1_000), MB64, true),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

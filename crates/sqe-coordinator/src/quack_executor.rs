@@ -126,69 +126,100 @@ mod tests {
     }
 
     #[test]
-    fn auth_failures_map_to_execution() {
-        let mapped = sqe_error_to_query_error(SqeError::Auth("token expired".to_string()));
-        assert!(matches!(mapped, QueryError::Execution(_)));
-        let mapped = sqe_error_to_query_error(SqeError::ExecutionAuth {
-            status: 401,
-            body: "unauthorized".to_string(),
-        });
-        assert!(matches!(mapped, QueryError::Execution(_)));
-    }
-
-    #[test]
-    fn catalog_failures_map_to_execution() {
-        let mapped = sqe_error_to_query_error(SqeError::Catalog("namespace not found".to_string()));
-        assert!(matches!(mapped, QueryError::Execution(_)));
-        let mapped = sqe_error_to_query_error(SqeError::CatalogHttp {
-            status: 503,
-            op: sqe_core::CatalogOp::ListNamespaces,
-            body: "service unavailable".to_string(),
-        });
-        assert!(matches!(mapped, QueryError::Execution(_)));
-    }
-
-    #[test]
-    fn iceberg_conflict_maps_to_execution() {
-        let mapped = sqe_error_to_query_error(SqeError::IcebergCommitConflict("retry".to_string()));
-        assert!(matches!(mapped, QueryError::Execution(_)));
-    }
-
-    #[test]
-    fn s3_throttle_maps_to_execution() {
-        let mapped = sqe_error_to_query_error(SqeError::S3Throttled("503 slow down".to_string()));
-        assert!(matches!(mapped, QueryError::Execution(_)));
-    }
-
-    #[test]
-    fn plain_execution_maps_to_execution() {
-        let mapped =
-            sqe_error_to_query_error(SqeError::with_code(sqe_core::SqeErrorCode::ExecutionFailed, "table 'foo' not found".to_string()));
-        match mapped {
-            QueryError::Execution(msg) => assert!(msg.contains("table 'foo' not found")),
-            other => panic!("expected Execution, got {other:?}"),
+    fn sqe_error_to_query_error_table() {
+        // (label, error, want variant, substring the message must carry (None = not checked))
+        let cases: Vec<(&str, SqeError, &str, Option<&str>)> = vec![
+            (
+                "auth_failures_map_to_execution (Auth)",
+                SqeError::Auth("token expired".to_string()),
+                "Execution",
+                None,
+            ),
+            (
+                "auth_failures_map_to_execution (ExecutionAuth)",
+                SqeError::ExecutionAuth {
+                    status: 401,
+                    body: "unauthorized".to_string(),
+                },
+                "Execution",
+                None,
+            ),
+            (
+                "catalog_failures_map_to_execution (Catalog)",
+                SqeError::Catalog("namespace not found".to_string()),
+                "Execution",
+                None,
+            ),
+            (
+                "catalog_failures_map_to_execution (CatalogHttp)",
+                SqeError::CatalogHttp {
+                    status: 503,
+                    op: sqe_core::CatalogOp::ListNamespaces,
+                    body: "service unavailable".to_string(),
+                },
+                "Execution",
+                None,
+            ),
+            (
+                "iceberg_conflict_maps_to_execution",
+                SqeError::IcebergCommitConflict("retry".to_string()),
+                "Execution",
+                None,
+            ),
+            (
+                "s3_throttle_maps_to_execution",
+                SqeError::S3Throttled("503 slow down".to_string()),
+                "Execution",
+                None,
+            ),
+            (
+                "plain_execution_maps_to_execution",
+                SqeError::with_code(
+                    sqe_core::SqeErrorCode::ExecutionFailed,
+                    "table 'foo' not found".to_string(),
+                ),
+                "Execution",
+                Some("table 'foo' not found"),
+            ),
+            (
+                "not_implemented_maps_to_execution",
+                SqeError::NotImplemented("PIVOT".to_string()),
+                "Execution",
+                Some("PIVOT"),
+            ),
+            (
+                "config_maps_to_internal",
+                SqeError::Config("missing catalog URL".to_string()),
+                "Internal",
+                None,
+            ),
+            (
+                "internal_anyhow_maps_to_internal",
+                SqeError::Internal(anyhow_msg()),
+                "Internal",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, err, want_variant, want_msg) in cases {
+            let (variant, msg) = match sqe_error_to_query_error(err) {
+                QueryError::Execution(m) => ("Execution", m),
+                QueryError::Internal(m) => ("Internal", m),
+                other => {
+                    failures.push(format!("{label}: got {other:?}, want {want_variant}"));
+                    continue;
+                }
+            };
+            if variant != want_variant {
+                failures.push(format!("{label}: got {variant}, want {want_variant}"));
+            }
+            if let Some(needle) = want_msg {
+                if !msg.contains(needle) {
+                    failures.push(format!("{label}: message {msg:?} lacks {needle:?}"));
+                }
+            }
         }
-    }
-
-    #[test]
-    fn not_implemented_maps_to_execution() {
-        let mapped = sqe_error_to_query_error(SqeError::NotImplemented("PIVOT".to_string()));
-        match mapped {
-            QueryError::Execution(msg) => assert!(msg.contains("PIVOT")),
-            other => panic!("expected Execution, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn config_maps_to_internal() {
-        let mapped = sqe_error_to_query_error(SqeError::Config("missing catalog URL".to_string()));
-        assert!(matches!(mapped, QueryError::Internal(_)));
-    }
-
-    #[test]
-    fn internal_anyhow_maps_to_internal() {
-        let mapped = sqe_error_to_query_error(SqeError::Internal(anyhow_msg()));
-        assert!(matches!(mapped, QueryError::Internal(_)));
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn sourced(code: sqe_core::SqeErrorCode, message: &str) -> SqeError {

@@ -241,47 +241,83 @@ mod tests {
     }
 
     #[test]
-    fn test_even_distribution() {
-        let tasks = vec![
-            make_task("f1", 2, 10),
-            make_task("f2", 2, 10),
-            make_task("f3", 2, 10),
-            make_task("f4", 2, 10),
+    fn assign_split_table() {
+        // (label, number of equal-cost tasks, acceptable (w1, w2) task counts)
+        // across two idle workers.
+        let cases: [(&str, usize, &[(usize, usize)]); 2] = [
+            // With equal-cost tasks and equal-load workers, should be 2-2
+            ("test_even_distribution", 4, &[(2, 2)]),
+            // 5 equal tasks across 2 workers: one gets 3, the other 2
+            ("test_more_fragments_than_workers", 5, &[(3, 2), (2, 3)]),
         ];
-        let workers = vec![
-            make_worker("http://w1:50052", true, 0),
-            make_worker("http://w2:50052", true, 0),
-        ];
-
-        let assignments = assign(&tasks, &workers).unwrap();
-        assert_eq!(assignments.len(), 4);
-
-        // Count tasks per worker
-        let w1_count = assignments
-            .iter()
-            .filter(|a| a.worker_url == "http://w1:50052")
-            .count();
-        let w2_count = assignments
-            .iter()
-            .filter(|a| a.worker_url == "http://w2:50052")
-            .count();
-
-        // With equal-cost tasks and equal-load workers, should be 2-2
-        assert_eq!(w1_count, 2, "worker1 should get 2 tasks");
-        assert_eq!(w2_count, 2, "worker2 should get 2 tasks");
+        let mut failures = Vec::new();
+        for (label, n_tasks, want_splits) in cases {
+            let tasks: Vec<ScanTask> = (1..=n_tasks)
+                .map(|i| make_task(&format!("f{i}"), 2, 10))
+                .collect();
+            let workers = vec![
+                make_worker("http://w1:50052", true, 0),
+                make_worker("http://w2:50052", true, 0),
+            ];
+            let assignments = assign(&tasks, &workers).unwrap();
+            if assignments.len() != n_tasks {
+                failures.push(format!(
+                    "{label}: got {} assignments, want {n_tasks}",
+                    assignments.len()
+                ));
+            }
+            let w1_count = assignments
+                .iter()
+                .filter(|a| a.worker_url == "http://w1:50052")
+                .count();
+            let w2_count = assignments
+                .iter()
+                .filter(|a| a.worker_url == "http://w2:50052")
+                .count();
+            if !want_splits.contains(&(w1_count, w2_count)) {
+                failures.push(format!(
+                    "{label}: got split {w1_count}/{w2_count}, want one of {want_splits:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn test_no_healthy_workers_returns_error() {
-        let tasks = vec![make_task("f1", 1, 10)];
-        let workers = vec![
-            make_worker("http://w1:50052", false, 0),
-            make_worker("http://w2:50052", false, 0),
+    fn assign_degenerate_inputs_table() {
+        // (label, tasks, workers, want: None = no assignment possible,
+        // Some(n) = n assignments)
+        let cases: Vec<(&str, Vec<ScanTask>, Vec<WorkerInfo>, Option<usize>)> = vec![
+            (
+                "test_no_healthy_workers_returns_error",
+                vec![make_task("f1", 1, 10)],
+                vec![
+                    make_worker("http://w1:50052", false, 0),
+                    make_worker("http://w2:50052", false, 0),
+                ],
+                None,
+            ),
+            (
+                "test_empty_tasks",
+                vec![],
+                vec![make_worker("http://w1:50052", true, 0)],
+                Some(0),
+            ),
+            (
+                "test_empty_workers",
+                vec![make_task("f1", 1, 10)],
+                vec![],
+                None,
+            ),
         ];
-
-        let result = assign(&tasks, &workers);
-        assert!(result.is_none());
-        assert!(result.is_none());
+        let mut failures = Vec::new();
+        for (label, tasks, workers, want) in cases {
+            let got = assign(&tasks, &workers).map(|a| a.len());
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -299,39 +335,6 @@ mod tests {
         for a in &assignments {
             assert_eq!(a.worker_url, "http://w1:50052");
         }
-    }
-
-    #[test]
-    fn test_more_fragments_than_workers() {
-        let tasks = vec![
-            make_task("f1", 2, 10),
-            make_task("f2", 2, 10),
-            make_task("f3", 2, 10),
-            make_task("f4", 2, 10),
-            make_task("f5", 2, 10),
-        ];
-        let workers = vec![
-            make_worker("http://w1:50052", true, 0),
-            make_worker("http://w2:50052", true, 0),
-        ];
-
-        let assignments = assign(&tasks, &workers).unwrap();
-        assert_eq!(assignments.len(), 5);
-
-        let w1_count = assignments
-            .iter()
-            .filter(|a| a.worker_url == "http://w1:50052")
-            .count();
-        let w2_count = assignments
-            .iter()
-            .filter(|a| a.worker_url == "http://w2:50052")
-            .count();
-
-        // 5 equal tasks across 2 workers: one gets 3, the other 2
-        assert!(
-            (w1_count == 3 && w2_count == 2) || (w1_count == 2 && w2_count == 3),
-            "expected 3/2 split, got {w1_count}/{w2_count}"
-        );
     }
 
     #[test]
@@ -385,25 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_tasks() {
-        let tasks: Vec<ScanTask> = vec![];
-        let workers = vec![make_worker("http://w1:50052", true, 0)];
-
-        let assignments = assign(&tasks, &workers).unwrap();
-        assert!(assignments.is_empty());
-    }
-
-    #[test]
-    fn test_empty_workers() {
-        let tasks = vec![make_task("f1", 1, 10)];
-        let workers: Vec<WorkerInfo> = vec![];
-
-        let result = assign(&tasks, &workers);
-        assert!(result.is_none());
-        assert!(result.is_none());
-    }
-
-    #[test]
     fn test_task_index_preservation() {
         let tasks = vec![
             make_task("f0", 1, 10),
@@ -424,36 +408,47 @@ mod tests {
     }
 
     #[test]
-    fn test_minimum_cost_for_empty_file_task() {
-        // A task with 0 files and no sizes should still have cost 1 (fallback path)
-        let task = make_task("empty", 0, 0);
-        assert_eq!(estimate_cost(&task), 1);
-    }
-
-    #[test]
-    fn test_cost_proportional_to_files_fallback() {
+    fn estimate_cost_table() {
         // When file_sizes_bytes is empty, cost falls back to file count
-        let mut task = make_task("many", 42, 0);
-        task.file_sizes_bytes = vec![];
-        assert_eq!(estimate_cost(&task), 42);
-    }
-
-    #[test]
-    fn test_cost_uses_bytes_when_available() {
-        // 2 files × 500 MB each = 1000 MB cost
-        let task = make_task_with_sizes("t1", &[500 * MB, 500 * MB]);
-        assert_eq!(estimate_cost(&task), 1000);
-    }
-
-    #[test]
-    fn test_mixed_size_balancing() {
-        // 1 GB = 1024 MB cost; 10 × 100 MB = 1000 MB cost.
-        // Costs are proportional to bytes (in MiB), not equal.
-        let heavy = make_task_with_sizes("heavy", &[1024 * MB]);
-        let many_small = make_task_with_sizes("small", &[100 * MB; 10]);
-        assert_eq!(estimate_cost(&heavy), 1024);
-        assert_eq!(estimate_cost(&many_small), 1000);
-        assert!(estimate_cost(&heavy) > estimate_cost(&many_small));
+        let mut many = make_task("many", 42, 0);
+        many.file_sizes_bytes = vec![];
+        // (label, task, want cost)
+        let cases: Vec<(&str, ScanTask, u64)> = vec![
+            // A task with 0 files and no sizes should still have cost 1 (fallback path)
+            (
+                "test_minimum_cost_for_empty_file_task",
+                make_task("empty", 0, 0),
+                1,
+            ),
+            ("test_cost_proportional_to_files_fallback", many, 42),
+            // 2 files × 500 MB each = 1000 MB cost
+            (
+                "test_cost_uses_bytes_when_available",
+                make_task_with_sizes("t1", &[500 * MB, 500 * MB]),
+                1000,
+            ),
+            // test_mixed_size_balancing: 1 GB = 1024 MB cost; 10 × 100 MB = 1000 MB
+            // cost. Costs are proportional to bytes (in MiB), not equal, so the
+            // heavy task costs more (1024 > 1000).
+            (
+                "test_mixed_size_balancing (heavy)",
+                make_task_with_sizes("heavy", &[1024 * MB]),
+                1024,
+            ),
+            (
+                "test_mixed_size_balancing (many_small)",
+                make_task_with_sizes("small", &[100 * MB; 10]),
+                1000,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, task, want) in cases {
+            let got = estimate_cost(&task);
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

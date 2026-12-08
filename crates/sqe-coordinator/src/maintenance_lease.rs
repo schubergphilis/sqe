@@ -834,98 +834,89 @@ mod tests {
     }
 
     #[test]
-    fn no_rows_is_acquirable_with_no_steal() {
-        let decision = lease_acquirable(None, "me", 1_000);
-        assert_eq!(decision, AcquireDecision::Acquirable { stolen_from: None });
-    }
-
-    #[test]
-    fn released_row_is_acquirable_with_no_steal() {
-        let s = state("someone-else", 500, 2_000, true);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(decision, AcquireDecision::Acquirable { stolen_from: None });
-    }
-
-    #[test]
-    fn released_row_is_acquirable_even_if_still_before_its_expiry() {
-        // A released row's expires_at_ms is meaningless (release sets it to
-        // its own written_at_ms); `released` alone must decide, regardless
-        // of now_ms vs expires_at_ms.
-        let s = state("someone-else", 500, 999_999, true);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(decision, AcquireDecision::Acquirable { stolen_from: None });
-    }
-
-    #[test]
-    fn live_claim_by_other_holder_is_held_by_other() {
-        let s = state("other-holder", 500, 5_000, false);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(
-            decision,
-            AcquireDecision::HeldByOther {
-                holder_id: "other-holder".to_string(),
-                expires_at_ms: 5_000
+    fn lease_acquirable_table() {
+        let acquirable = |from: Option<&str>| AcquireDecision::Acquirable {
+            stolen_from: from.map(str::to_string),
+        };
+        let held_by = |holder: &str, expires_at_ms: i64| AcquireDecision::HeldByOther {
+            holder_id: holder.to_string(),
+            expires_at_ms,
+        };
+        // (label, latest state (holder, acquired_at_ms, expires_at_ms, released),
+        //  now_ms, want); the caller is always "me".
+        let cases = [
+            (
+                "no_rows_is_acquirable_with_no_steal",
+                None,
+                1_000,
+                acquirable(None),
+            ),
+            (
+                "released_row_is_acquirable_with_no_steal",
+                Some(("someone-else", 500, 2_000, true)),
+                1_000,
+                acquirable(None),
+            ),
+            // A released row's expires_at_ms is meaningless (release sets it to
+            // its own written_at_ms); `released` alone must decide, regardless
+            // of now_ms vs expires_at_ms.
+            (
+                "released_row_is_acquirable_even_if_still_before_its_expiry",
+                Some(("someone-else", 500, 999_999, true)),
+                1_000,
+                acquirable(None),
+            ),
+            (
+                "live_claim_by_other_holder_is_held_by_other",
+                Some(("other-holder", 500, 5_000, false)),
+                1_000,
+                held_by("other-holder", 5_000),
+            ),
+            (
+                "live_claim_by_own_holder_is_own_live",
+                Some(("me", 500, 5_000, false)),
+                1_000,
+                AcquireDecision::OwnLive,
+            ),
+            (
+                "expired_claim_by_other_holder_is_acquirable_via_steal",
+                Some(("other-holder", 500, 900, false)),
+                1_000,
+                acquirable(Some("other-holder")),
+            ),
+            // Order-of-checks: expiry is checked before the own-holder
+            // fast-path, so a holder that let its own lease lapse re-acquires
+            // via the same steal branch rather than a special "still mine" case.
+            (
+                "expired_claim_by_own_holder_is_still_acquirable_via_steal_path",
+                Some(("me", 500, 900, false)),
+                1_000,
+                acquirable(Some("me")),
+            ),
+            (
+                "now_equal_to_expiry_is_treated_as_expired",
+                Some(("other-holder", 500, 1_000, false)),
+                1_000,
+                acquirable(Some("other-holder")),
+            ),
+            (
+                "one_ms_before_expiry_is_still_held",
+                Some(("other-holder", 500, 1_000, false)),
+                999,
+                held_by("other-holder", 1_000),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, latest, now_ms, want) in cases {
+            let s = latest.map(|(holder, acquired, expires, released)| {
+                state(holder, acquired, expires, released)
+            });
+            let got = lease_acquirable(s.as_ref(), "me", now_ms);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        );
-    }
-
-    #[test]
-    fn live_claim_by_own_holder_is_own_live() {
-        let s = state("me", 500, 5_000, false);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(decision, AcquireDecision::OwnLive);
-    }
-
-    #[test]
-    fn expired_claim_by_other_holder_is_acquirable_via_steal() {
-        let s = state("other-holder", 500, 900, false);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(
-            decision,
-            AcquireDecision::Acquirable {
-                stolen_from: Some("other-holder".to_string())
-            }
-        );
-    }
-
-    #[test]
-    fn expired_claim_by_own_holder_is_still_acquirable_via_steal_path() {
-        // Order-of-checks: expiry is checked before the own-holder
-        // fast-path, so a holder that let its own lease lapse re-acquires
-        // via the same steal branch rather than a special "still mine" case.
-        let s = state("me", 500, 900, false);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(
-            decision,
-            AcquireDecision::Acquirable {
-                stolen_from: Some("me".to_string())
-            }
-        );
-    }
-
-    #[test]
-    fn now_equal_to_expiry_is_treated_as_expired() {
-        let s = state("other-holder", 500, 1_000, false);
-        let decision = lease_acquirable(Some(&s), "me", 1_000);
-        assert_eq!(
-            decision,
-            AcquireDecision::Acquirable {
-                stolen_from: Some("other-holder".to_string())
-            }
-        );
-    }
-
-    #[test]
-    fn one_ms_before_expiry_is_still_held() {
-        let s = state("other-holder", 500, 1_000, false);
-        let decision = lease_acquirable(Some(&s), "me", 999);
-        assert_eq!(
-            decision,
-            AcquireDecision::HeldByOther {
-                holder_id: "other-holder".to_string(),
-                expires_at_ms: 1_000
-            }
-        );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

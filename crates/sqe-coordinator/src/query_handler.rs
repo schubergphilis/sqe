@@ -8531,67 +8531,56 @@ mod tests {
     }
 
     #[test]
-    fn merge_source_sql_table_form_selects_star() {
-        let src = merge_source_of(
-            "MERGE INTO t tgt USING src ON tgt.id = src.id \
-             WHEN MATCHED THEN UPDATE SET v = src.v",
-        );
-        assert_eq!(merge_source_sql(&src).unwrap(), "SELECT * FROM src");
-    }
-
-    #[test]
-    fn merge_source_sql_table_function_keeps_its_arguments() {
-        let src = merge_source_of(
-            "MERGE INTO t tgt USING read_parquet('/d/f.parquet') src ON tgt.id = src.id \
-             WHEN MATCHED THEN UPDATE SET v = src.v",
-        );
-        assert_eq!(
-            merge_source_sql(&src).unwrap(),
-            "SELECT * FROM read_parquet('/d/f.parquet')"
-        );
-    }
-
-    #[test]
-    fn merge_source_sql_subquery_without_column_list_is_unchanged() {
-        // The historical (green) subquery path: names its own columns via AS,
-        // so no wrapping is needed and the SQL stays byte-identical.
-        let src = merge_source_of(
-            "MERGE INTO t tgt USING (SELECT nk AS id, name AS v FROM nation) src \
-             ON tgt.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v",
-        );
-        assert_eq!(
-            merge_source_sql(&src).unwrap(),
-            "SELECT nk AS id, name AS v FROM nation"
-        );
-    }
-
-    #[test]
-    fn merge_source_sql_values_with_alias_columns_is_wrapped() {
-        // Issue #360: an inline VALUES source with an alias column list must
-        // have the alias re-applied, otherwise the columns stay column1/column2
-        // and `s.v` / `s.id` fail to resolve.
-        let src = merge_source_of(
-            "MERGE INTO m360 t USING (VALUES (1, 99)) AS s(id, v) ON t.id = s.id \
-             WHEN MATCHED THEN UPDATE SET v = s.v",
-        );
-        assert_eq!(
-            merge_source_sql(&src).unwrap(),
-            "SELECT * FROM (VALUES (1, 99)) AS s (id, v)"
-        );
-    }
-
-    #[test]
-    fn merge_source_sql_subquery_with_alias_columns_is_wrapped() {
-        // A subquery source that relies on the alias column list (rather than
-        // inline AS) is the same bug class and is fixed the same way.
-        let src = merge_source_of(
-            "MERGE INTO t tgt USING (SELECT nk, name FROM nation) AS s(id, v) \
-             ON tgt.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v",
-        );
-        assert_eq!(
-            merge_source_sql(&src).unwrap(),
-            "SELECT * FROM (SELECT nk, name FROM nation) AS s (id, v)"
-        );
+    fn merge_source_sql_table() {
+        // (label, MERGE statement, want source SQL)
+        let cases = [
+            (
+                "merge_source_sql_table_form_selects_star",
+                "MERGE INTO t tgt USING src ON tgt.id = src.id \
+                 WHEN MATCHED THEN UPDATE SET v = src.v",
+                "SELECT * FROM src",
+            ),
+            (
+                "merge_source_sql_table_function_keeps_its_arguments",
+                "MERGE INTO t tgt USING read_parquet('/d/f.parquet') src ON tgt.id = src.id \
+                 WHEN MATCHED THEN UPDATE SET v = src.v",
+                "SELECT * FROM read_parquet('/d/f.parquet')",
+            ),
+            // The historical (green) subquery path: names its own columns via AS,
+            // so no wrapping is needed and the SQL stays byte-identical.
+            (
+                "merge_source_sql_subquery_without_column_list_is_unchanged",
+                "MERGE INTO t tgt USING (SELECT nk AS id, name AS v FROM nation) src \
+                 ON tgt.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v",
+                "SELECT nk AS id, name AS v FROM nation",
+            ),
+            // Issue #360: an inline VALUES source with an alias column list must
+            // have the alias re-applied, otherwise the columns stay column1/column2
+            // and `s.v` / `s.id` fail to resolve.
+            (
+                "merge_source_sql_values_with_alias_columns_is_wrapped",
+                "MERGE INTO m360 t USING (VALUES (1, 99)) AS s(id, v) ON t.id = s.id \
+                 WHEN MATCHED THEN UPDATE SET v = s.v",
+                "SELECT * FROM (VALUES (1, 99)) AS s (id, v)",
+            ),
+            // A subquery source that relies on the alias column list (rather than
+            // inline AS) is the same bug class and is fixed the same way.
+            (
+                "merge_source_sql_subquery_with_alias_columns_is_wrapped",
+                "MERGE INTO t tgt USING (SELECT nk, name FROM nation) AS s(id, v) \
+                 ON tgt.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v",
+                "SELECT * FROM (SELECT nk, name FROM nation) AS s (id, v)",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let src = merge_source_of(sql);
+            match merge_source_sql(&src) {
+                Ok(got) if got == want => {}
+                other => failures.push(format!("{label}: got {other:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -8838,44 +8827,53 @@ mod tests {
     }
 
     #[test]
-    fn timeout_for_session_uses_default_when_no_overrides() {
-        let config = QueryConfig::default();
-        let session = test_session(vec!["viewer"]);
-        assert_eq!(timeout_for_session(&config, &session), 300);
-    }
-
-    #[test]
-    fn timeout_for_session_uses_default_when_roles_dont_match() {
-        let mut config = QueryConfig::default();
-        config.role_overrides.insert("admin".to_string(), 600);
-        let session = test_session(vec!["viewer"]);
-        assert_eq!(timeout_for_session(&config, &session), 300);
-    }
-
-    #[test]
-    fn timeout_for_session_uses_role_override() {
-        let mut config = QueryConfig::default();
-        config.role_overrides.insert("etl".to_string(), 900);
-        let session = test_session(vec!["viewer", "etl"]);
-        assert_eq!(timeout_for_session(&config, &session), 900);
-    }
-
-    #[test]
-    fn timeout_for_session_picks_highest_matching_role() {
-        let mut config = QueryConfig::default();
-        config.role_overrides.insert("etl".to_string(), 900);
-        config.role_overrides.insert("admin".to_string(), 3600);
-        config.role_overrides.insert("viewer".to_string(), 120);
-        let session = test_session(vec!["viewer", "admin", "etl"]);
-        assert_eq!(timeout_for_session(&config, &session), 3600);
-    }
-
-    #[test]
-    fn timeout_for_session_empty_roles() {
-        let mut config = QueryConfig::default();
-        config.role_overrides.insert("admin".to_string(), 600);
-        let session = test_session(vec![]);
-        assert_eq!(timeout_for_session(&config, &session), 300);
+    fn timeout_for_session_table() {
+        // (label, role overrides, session roles, want timeout secs)
+        let cases: [(&str, &[(&str, u64)], &[&str], u64); 5] = [
+            (
+                "timeout_for_session_uses_default_when_no_overrides",
+                &[],
+                &["viewer"],
+                300,
+            ),
+            (
+                "timeout_for_session_uses_default_when_roles_dont_match",
+                &[("admin", 600)],
+                &["viewer"],
+                300,
+            ),
+            (
+                "timeout_for_session_uses_role_override",
+                &[("etl", 900)],
+                &["viewer", "etl"],
+                900,
+            ),
+            (
+                "timeout_for_session_picks_highest_matching_role",
+                &[("etl", 900), ("admin", 3600), ("viewer", 120)],
+                &["viewer", "admin", "etl"],
+                3600,
+            ),
+            (
+                "timeout_for_session_empty_roles",
+                &[("admin", 600)],
+                &[],
+                300,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, overrides, roles, want) in cases {
+            let mut config = QueryConfig::default();
+            for (role, secs) in overrides {
+                config.role_overrides.insert(role.to_string(), *secs);
+            }
+            let session = test_session(roles.to_vec());
+            let got = timeout_for_session(&config, &session);
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── SHOW EFFECTIVE POLICY / SHOW TAGS result builders ────────
@@ -9303,41 +9301,72 @@ mod tests {
     }
 
     #[test]
-    fn parse_show_tables_namespace_empty_returns_none() {
-        assert_eq!(parse_show_tables_namespace(""), None);
-        assert_eq!(parse_show_tables_namespace("   "), None);
-    }
-
-    #[test]
-    fn parse_show_tables_namespace_unquoted() {
-        assert_eq!(
-            parse_show_tables_namespace("IN analytics_db"),
-            Some("analytics_db".to_string())
-        );
-        assert_eq!(
-            parse_show_tables_namespace("FROM analytics_db"),
-            Some("analytics_db".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_show_tables_namespace_quoted_strips_quotes() {
-        assert_eq!(
-            parse_show_tables_namespace(r#"IN "analytics_db""#),
-            Some("analytics_db".to_string())
-        );
-        assert_eq!(
-            parse_show_tables_namespace(r#"FROM "analytics_db""#),
-            Some("analytics_db".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_show_tables_namespace_qualified_drops_catalog() {
-        assert_eq!(
-            parse_show_tables_namespace("IN main_warehouse.analytics_db"),
-            Some("analytics_db".to_string())
-        );
+    fn parse_show_tables_namespace_table() {
+        // (label, input, want namespace)
+        let cases: [(&str, &str, Option<&str>); 11] = [
+            ("parse_show_tables_namespace_empty_returns_none", "", None),
+            (
+                "parse_show_tables_namespace_empty_returns_none (blank)",
+                "   ",
+                None,
+            ),
+            (
+                "parse_show_tables_namespace_unquoted (IN)",
+                "IN analytics_db",
+                Some("analytics_db"),
+            ),
+            (
+                "parse_show_tables_namespace_unquoted (FROM)",
+                "FROM analytics_db",
+                Some("analytics_db"),
+            ),
+            (
+                "parse_show_tables_namespace_quoted_strips_quotes (IN)",
+                r#"IN "analytics_db""#,
+                Some("analytics_db"),
+            ),
+            (
+                "parse_show_tables_namespace_quoted_strips_quotes (FROM)",
+                r#"FROM "analytics_db""#,
+                Some("analytics_db"),
+            ),
+            (
+                "parse_show_tables_namespace_qualified_drops_catalog",
+                "IN main_warehouse.analytics_db",
+                Some("analytics_db"),
+            ),
+            (
+                "parse_show_tables_namespace_quoted_qualified",
+                r#"IN "main_warehouse"."analytics_db""#,
+                Some("analytics_db"),
+            ),
+            // Some callers pass the bare namespace already.
+            (
+                "parse_show_tables_namespace_bare_name_no_keyword",
+                "analytics_db",
+                Some("analytics_db"),
+            ),
+            (
+                "parse_show_tables_namespace_bare_name_no_keyword (quoted)",
+                r#""analytics_db""#,
+                Some("analytics_db"),
+            ),
+            // sqlparser usually upper-cases but defend against either form.
+            (
+                "parse_show_tables_namespace_lowercase_keyword",
+                "in analytics_db",
+                Some("analytics_db"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = parse_show_tables_namespace(input);
+            let want = want.map(str::to_string);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ─── read-side catalog extraction (SHOW SCHEMAS/TABLES FROM <catalog>) ──
@@ -9560,253 +9589,257 @@ warehouse = "wh1"
     }
 
     #[test]
-    fn show_schemas_catalog_extracts_from_clause() {
-        assert_eq!(
-            show_schemas_catalog("FROM ws_team_a"),
-            Some("ws_team_a".to_string())
-        );
-        assert_eq!(
-            show_schemas_catalog("IN ws_team_a"),
-            Some("ws_team_a".to_string())
-        );
-    }
-
-    #[test]
-    fn show_schemas_catalog_none_when_unqualified() {
-        assert_eq!(show_schemas_catalog(""), None);
-    }
-
-    #[test]
-    fn show_tables_catalog_extracts_leading_segment() {
-        // catalog.schema -> catalog
-        assert_eq!(
-            show_tables_catalog("FROM ws_team_a.dev_raw"),
-            Some("ws_team_a".to_string())
-        );
-    }
-
-    #[test]
-    fn show_tables_catalog_none_for_bare_schema() {
-        // a single segment is the schema in the current catalog, not a catalog
-        assert_eq!(show_tables_catalog("FROM dev_raw"), None);
-        assert_eq!(show_tables_catalog(""), None);
-    }
-
-    #[test]
-    fn parse_show_tables_namespace_quoted_qualified() {
-        assert_eq!(
-            parse_show_tables_namespace(r#"IN "main_warehouse"."analytics_db""#),
-            Some("analytics_db".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_show_tables_namespace_bare_name_no_keyword() {
-        // Some callers pass the bare namespace already.
-        assert_eq!(
-            parse_show_tables_namespace("analytics_db"),
-            Some("analytics_db".to_string())
-        );
-        assert_eq!(
-            parse_show_tables_namespace(r#""analytics_db""#),
-            Some("analytics_db".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_show_tables_namespace_lowercase_keyword() {
-        // sqlparser usually upper-cases but defend against either form.
-        assert_eq!(
-            parse_show_tables_namespace("in analytics_db"),
-            Some("analytics_db".to_string())
-        );
+    fn show_catalog_extraction_table() {
+        // (label, extractor, input, want catalog)
+        let cases: [(&str, fn(&str) -> Option<String>, &str, Option<&str>); 6] = [
+            (
+                "show_schemas_catalog_extracts_from_clause (FROM)",
+                show_schemas_catalog,
+                "FROM ws_team_a",
+                Some("ws_team_a"),
+            ),
+            (
+                "show_schemas_catalog_extracts_from_clause (IN)",
+                show_schemas_catalog,
+                "IN ws_team_a",
+                Some("ws_team_a"),
+            ),
+            (
+                "show_schemas_catalog_none_when_unqualified",
+                show_schemas_catalog,
+                "",
+                None,
+            ),
+            // catalog.schema -> catalog
+            (
+                "show_tables_catalog_extracts_leading_segment",
+                show_tables_catalog,
+                "FROM ws_team_a.dev_raw",
+                Some("ws_team_a"),
+            ),
+            // a single segment is the schema in the current catalog, not a catalog
+            (
+                "show_tables_catalog_none_for_bare_schema",
+                show_tables_catalog,
+                "FROM dev_raw",
+                None,
+            ),
+            (
+                "show_tables_catalog_none_for_bare_schema (empty)",
+                show_tables_catalog,
+                "",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, extract, input, want) in cases {
+            let got = extract(input);
+            let want = want.map(str::to_string);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── extract_grant_statement tests ──────────────────────────────────
 
-    /// `ON VIEW` and `ON DATABASE` used to fall through to (None, None, None) and
-    /// fail with "Ranger GRANT requires a catalog" despite naming a qualified
-    /// object. Both now resolve, and a view is tagged so the backend emits view
-    /// access types against the table resource slot.
     #[test]
-    fn extract_grant_statement_view_and_database_objects() {
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let stmts = Parser::parse_sql(
-            &GenericDialect {},
-            "GRANT SELECT ON VIEW my_catalog.my_schema.my_view TO alice",
-        )
-        .unwrap();
-        let v = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-        assert_eq!(v.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(v.namespace.as_deref(), Some("my_schema"));
-        assert_eq!(v.table.as_deref(), Some("my_view"));
-        assert_eq!(v.object, sqe_policy::grants::GrantObjectKind::View);
-
-        // ALL VIEWS IN SCHEMA gets the same table wildcard as ALL TABLES, and
-        // stays tagged as a view.
-        let stmts = Parser::parse_sql(
-            &GenericDialect {},
-            "GRANT SELECT ON ALL VIEWS IN SCHEMA my_catalog.my_schema TO alice",
-        )
-        .unwrap();
-        let av = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-        assert_eq!(av.table.as_deref(), Some("*"));
-        assert_eq!(av.object, sqe_policy::grants::GrantObjectKind::View);
-
-        // ON DATABASE is a catalog-level resource: catalog only, no namespace.
-        let stmts = Parser::parse_sql(
-            &GenericDialect {},
-            "GRANT USAGE ON DATABASE my_catalog TO alice",
-        )
-        .unwrap();
-        let d = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-        assert_eq!(d.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(d.namespace, None);
-        assert_eq!(d.table, None);
-        assert_eq!(d.object, sqe_policy::grants::GrantObjectKind::Table);
-
-        // A plain table is unchanged and still tagged as a table.
-        let stmts = Parser::parse_sql(
-            &GenericDialect {},
-            "GRANT SELECT ON my_catalog.my_schema.t TO alice",
-        )
-        .unwrap();
-        let t = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-        assert_eq!(t.object, sqe_policy::grants::GrantObjectKind::Table);
-    }
-
-    #[test]
-    fn extract_grant_statement_basic_table() {
+    fn extract_grant_statement_table() {
         use sqe_policy::grants::Grantee;
         use sqlparser::dialect::GenericDialect;
         use sqlparser::parser::Parser;
 
-        let sql = "GRANT SELECT ON my_catalog.my_schema.my_table TO alice";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.privilege, "SELECT");
-        assert_eq!(stmt.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(stmt.namespace.as_deref(), Some("my_schema"));
-        assert_eq!(stmt.table.as_deref(), Some("my_table"));
-        assert!(matches!(stmt.grantee, Grantee::User(ref n) if n == "alice"));
-    }
-
-    #[test]
-    fn extract_grant_statement_role_grantee() {
-        use sqe_policy::grants::Grantee;
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = r#"GRANT SELECT ON my_schema.my_table TO ROLE "analysts""#;
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.privilege, "SELECT");
-        assert!(matches!(stmt.grantee, Grantee::Role(ref n) if n == "analysts"));
-    }
-
-    #[test]
-    fn extract_grant_statement_group_grantee() {
-        use sqe_policy::grants::Grantee;
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = r#"GRANT INSERT ON my_table TO GROUP "SG-Risk""#;
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.privilege, "INSERT");
-        assert!(matches!(stmt.grantee, Grantee::Group(ref n) if n == "SG-Risk"));
-    }
-
-    #[test]
-    fn extract_grant_statement_future_tables_in_schema() {
-        use sqe_policy::grants::Grantee;
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "GRANT SELECT ON FUTURE TABLES IN SCHEMA my_catalog.sales TO ROLE analyst";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.privilege, "SELECT");
-        assert_eq!(stmt.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(stmt.namespace.as_deref(), Some("sales"));
-        assert_eq!(stmt.table.as_deref(), Some("*"));
-        assert!(matches!(stmt.grantee, Grantee::Role(ref n) if n == "analyst"));
-    }
-
-    #[test]
-    fn extract_grant_statement_future_tables_single_part_schema() {
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "GRANT SELECT ON FUTURE TABLES IN SCHEMA sales TO alice";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.catalog, None);
-        assert_eq!(stmt.namespace.as_deref(), Some("sales"));
-        assert_eq!(stmt.table.as_deref(), Some("*"));
-    }
-
-    /// `ON ALL TABLES IN SCHEMA` must produce a TABLE-level resource with the
-    /// wildcard "*". It used to produce a namespace-level resource (table:
-    /// None), which Ranger does not widen to the tables beneath it, so the
-    /// grant parsed, reported success, and conferred nothing on any table.
-    #[test]
-    fn extract_grant_statement_all_tables_in_schema_is_table_wildcard() {
-        use sqe_policy::grants::Grantee;
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "GRANT SELECT ON ALL TABLES IN SCHEMA my_catalog.sales TO ROLE analyst";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.privilege, "SELECT");
-        assert_eq!(stmt.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(stmt.namespace.as_deref(), Some("sales"));
-        assert_eq!(
-            stmt.table.as_deref(),
-            Some("*"),
-            "ON ALL TABLES must be a table-level wildcard, not a namespace resource"
-        );
-        assert!(matches!(stmt.grantee, Grantee::Role(ref n) if n == "analyst"));
-    }
-
-    #[test]
-    fn extract_grant_statement_all_tables_single_part_schema() {
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "GRANT SELECT ON ALL TABLES IN SCHEMA sales TO alice";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.catalog, None);
-        assert_eq!(stmt.namespace.as_deref(), Some("sales"));
-        assert_eq!(stmt.table.as_deref(), Some("*"));
-    }
-
-    /// REVOKE must resolve the same resource shape as GRANT, or a revoke of an
-    /// `ON ALL TABLES` grant would target a different policy than the grant
-    /// wrote and silently leave access in place.
-    #[test]
-    fn extract_revoke_statement_all_tables_in_schema_is_table_wildcard() {
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "REVOKE SELECT ON ALL TABLES IN SCHEMA my_catalog.sales FROM ROLE analyst";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(stmt.namespace.as_deref(), Some("sales"));
-        assert_eq!(stmt.table.as_deref(), Some("*"));
+        // (label, statement, expected fields). Only the fields a row lists are
+        // checked; a `None` value asserts the field is absent. Fields: privilege,
+        // catalog, namespace, table, grantee ("Kind:name"), object.
+        let cases: Vec<(&str, &str, Vec<(&str, Option<&str>)>)> = vec![
+            // `ON VIEW` and `ON DATABASE` used to fall through to (None, None, None)
+            // and fail with "Ranger GRANT requires a catalog" despite naming a
+            // qualified object. Both now resolve, and a view is tagged so the
+            // backend emits view access types against the table resource slot.
+            (
+                "extract_grant_statement_view_and_database_objects (view)",
+                "GRANT SELECT ON VIEW my_catalog.my_schema.my_view TO alice",
+                vec![
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", Some("my_schema")),
+                    ("table", Some("my_view")),
+                    ("object", Some("View")),
+                ],
+            ),
+            // ALL VIEWS IN SCHEMA gets the same table wildcard as ALL TABLES, and
+            // stays tagged as a view.
+            (
+                "extract_grant_statement_view_and_database_objects (all views)",
+                "GRANT SELECT ON ALL VIEWS IN SCHEMA my_catalog.my_schema TO alice",
+                vec![("table", Some("*")), ("object", Some("View"))],
+            ),
+            // ON DATABASE is a catalog-level resource: catalog only, no namespace.
+            (
+                "extract_grant_statement_view_and_database_objects (database)",
+                "GRANT USAGE ON DATABASE my_catalog TO alice",
+                vec![
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", None),
+                    ("table", None),
+                    ("object", Some("Table")),
+                ],
+            ),
+            // A plain table is unchanged and still tagged as a table.
+            (
+                "extract_grant_statement_view_and_database_objects (table)",
+                "GRANT SELECT ON my_catalog.my_schema.t TO alice",
+                vec![("object", Some("Table"))],
+            ),
+            (
+                "extract_grant_statement_basic_table",
+                "GRANT SELECT ON my_catalog.my_schema.my_table TO alice",
+                vec![
+                    ("privilege", Some("SELECT")),
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", Some("my_schema")),
+                    ("table", Some("my_table")),
+                    ("grantee", Some("User:alice")),
+                ],
+            ),
+            (
+                "extract_grant_statement_role_grantee",
+                r#"GRANT SELECT ON my_schema.my_table TO ROLE "analysts""#,
+                vec![
+                    ("privilege", Some("SELECT")),
+                    ("grantee", Some("Role:analysts")),
+                ],
+            ),
+            (
+                "extract_grant_statement_group_grantee",
+                r#"GRANT INSERT ON my_table TO GROUP "SG-Risk""#,
+                vec![
+                    ("privilege", Some("INSERT")),
+                    ("grantee", Some("Group:SG-Risk")),
+                ],
+            ),
+            (
+                "extract_grant_statement_future_tables_in_schema",
+                "GRANT SELECT ON FUTURE TABLES IN SCHEMA my_catalog.sales TO ROLE analyst",
+                vec![
+                    ("privilege", Some("SELECT")),
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", Some("sales")),
+                    ("table", Some("*")),
+                    ("grantee", Some("Role:analyst")),
+                ],
+            ),
+            (
+                "extract_grant_statement_future_tables_single_part_schema",
+                "GRANT SELECT ON FUTURE TABLES IN SCHEMA sales TO alice",
+                vec![
+                    ("catalog", None),
+                    ("namespace", Some("sales")),
+                    ("table", Some("*")),
+                ],
+            ),
+            // `ON ALL TABLES IN SCHEMA` must produce a TABLE-level resource with the
+            // wildcard "*". It used to produce a namespace-level resource (table:
+            // None), which Ranger does not widen to the tables beneath it, so the
+            // grant parsed, reported success, and conferred nothing on any table.
+            // (ON ALL TABLES must be a table-level wildcard, not a namespace resource.)
+            (
+                "extract_grant_statement_all_tables_in_schema_is_table_wildcard",
+                "GRANT SELECT ON ALL TABLES IN SCHEMA my_catalog.sales TO ROLE analyst",
+                vec![
+                    ("privilege", Some("SELECT")),
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", Some("sales")),
+                    ("table", Some("*")),
+                    ("grantee", Some("Role:analyst")),
+                ],
+            ),
+            (
+                "extract_grant_statement_all_tables_single_part_schema",
+                "GRANT SELECT ON ALL TABLES IN SCHEMA sales TO alice",
+                vec![
+                    ("catalog", None),
+                    ("namespace", Some("sales")),
+                    ("table", Some("*")),
+                ],
+            ),
+            // REVOKE must resolve the same resource shape as GRANT, or a revoke of an
+            // `ON ALL TABLES` grant would target a different policy than the grant
+            // wrote and silently leave access in place.
+            (
+                "extract_revoke_statement_all_tables_in_schema_is_table_wildcard",
+                "REVOKE SELECT ON ALL TABLES IN SCHEMA my_catalog.sales FROM ROLE analyst",
+                vec![
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", Some("sales")),
+                    ("table", Some("*")),
+                ],
+            ),
+            // `ON SCHEMA` stays a namespace-level resource. Only the ALL/FUTURE TABLES
+            // forms became table wildcards -- a plain schema grant must not be widened
+            // to the tables beneath it.
+            (
+                "extract_grant_statement_on_schema_stays_namespace_level",
+                "GRANT USAGE ON SCHEMA my_catalog.sales TO ROLE analyst",
+                vec![
+                    ("catalog", Some("my_catalog")),
+                    ("namespace", Some("sales")),
+                    ("table", None),
+                ],
+            ),
+            // sqlparser 0.54 parses `TO alice` as GranteesType::None (bare identifier,
+            // no explicit ROLE/USER prefix). We default bare identifiers to User.
+            (
+                "extract_grant_statement_bare_identifier_defaults_to_user",
+                "GRANT SELECT ON t TO alice",
+                vec![("grantee", Some("User:alice"))],
+            ),
+            // Belt-and-suspenders: the GRANT and REVOKE arms share downstream code,
+            // but this row guards against future divergence and also exercises
+            // the 3-part identifier path (catalog.namespace.table) in one shot.
+            (
+                "extract_grant_statement_handles_revoke_three_part_name",
+                "REVOKE SELECT ON prod.analytics.events FROM alice",
+                vec![
+                    ("privilege", Some("SELECT")),
+                    ("catalog", Some("prod")),
+                    ("namespace", Some("analytics")),
+                    ("table", Some("events")),
+                    ("grantee", Some("User:alice")),
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want_fields) in cases {
+            let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            let stmt = match QueryHandler::extract_grant_statement(&stmts[0]) {
+                Ok(s) => s,
+                Err(e) => {
+                    failures.push(format!("{label}: `{sql}` was rejected: {e}"));
+                    continue;
+                }
+            };
+            for (field, want) in want_fields {
+                let got: Option<String> = match field {
+                    "privilege" => Some(stmt.privilege.clone()),
+                    "catalog" => stmt.catalog.clone(),
+                    "namespace" => stmt.namespace.clone(),
+                    "table" => stmt.table.clone(),
+                    "grantee" => Some(match &stmt.grantee {
+                        Grantee::User(n) => format!("User:{n}"),
+                        Grantee::Role(n) => format!("Role:{n}"),
+                        Grantee::Group(n) => format!("Group:{n}"),
+                    }),
+                    "object" => Some(format!("{:?}", stmt.object)),
+                    other => panic!("{label}: unknown field {other}"),
+                };
+                if got.as_deref() != want {
+                    failures.push(format!("{label}: {field} got {got:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// ON ALL and ON FUTURE collapse to the same resource: Ranger has no
@@ -9835,41 +9868,6 @@ warehouse = "wh1"
         assert_eq!(all_stmt.table, future_stmt.table);
     }
 
-    /// `ON SCHEMA` stays a namespace-level resource. Only the ALL/FUTURE TABLES
-    /// forms became table wildcards -- a plain schema grant must not be widened
-    /// to the tables beneath it.
-    #[test]
-    fn extract_grant_statement_on_schema_stays_namespace_level() {
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "GRANT USAGE ON SCHEMA my_catalog.sales TO ROLE analyst";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.catalog.as_deref(), Some("my_catalog"));
-        assert_eq!(stmt.namespace.as_deref(), Some("sales"));
-        assert_eq!(
-            stmt.table, None,
-            "ON SCHEMA must stay namespace-level, not become a table wildcard"
-        );
-    }
-
-    #[test]
-    fn extract_grant_statement_bare_identifier_defaults_to_user() {
-        // sqlparser 0.54 parses `TO alice` as GranteesType::None (bare identifier,
-        // no explicit ROLE/USER prefix). We default bare identifiers to User.
-        use sqe_policy::grants::Grantee;
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "GRANT SELECT ON t TO alice";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert!(matches!(stmt.grantee, Grantee::User(ref n) if n == "alice"));
-    }
-
     #[test]
     fn extract_grant_statement_rejects_non_grant() {
         use sqlparser::dialect::GenericDialect;
@@ -9885,26 +9883,6 @@ warehouse = "wh1"
             err_msg.contains("Expected GRANT/REVOKE"),
             "Error message should mention GRANT/REVOKE, got: {err_msg}"
         );
-    }
-
-    #[test]
-    fn extract_grant_statement_handles_revoke_three_part_name() {
-        // Belt-and-suspenders: the GRANT and REVOKE arms share downstream code,
-        // but this test guards against future divergence and also exercises
-        // the 3-part identifier path (catalog.namespace.table) in one shot.
-        use sqe_policy::grants::Grantee;
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "REVOKE SELECT ON prod.analytics.events FROM alice";
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-        let stmt = QueryHandler::extract_grant_statement(&stmts[0]).unwrap();
-
-        assert_eq!(stmt.privilege, "SELECT");
-        assert_eq!(stmt.catalog.as_deref(), Some("prod"));
-        assert_eq!(stmt.namespace.as_deref(), Some("analytics"));
-        assert_eq!(stmt.table.as_deref(), Some("events"));
-        assert!(matches!(stmt.grantee, Grantee::User(ref n) if n == "alice"));
     }
 
     /// DENY is now supported, and must be classified as its OWN kind.
@@ -10019,11 +9997,54 @@ warehouse = "wh1"
     }
 
     #[test]
-    fn should_emit_select_respects_emit_selects_flag() {
-        let kind = sqe_sql::parse_and_classify("SELECT 1").expect("parse SELECT");
-        assert!(matches!(kind, StatementKind::Query(_)));
-        assert!(!should_emit(&kind, &ol_cfg(false)));
-        assert!(should_emit(&kind, &ol_cfg(true)));
+    fn should_emit_table() {
+        // (label, sql, expected kind check, want emit with emit_selects=false,
+        // want emit with emit_selects=true)
+        let cases: [(&str, &str, fn(&StatementKind) -> bool, bool, bool); 3] = [
+            (
+                "should_emit_select_respects_emit_selects_flag",
+                "SELECT 1",
+                |k| matches!(k, StatementKind::Query(_)),
+                false,
+                true,
+            ),
+            (
+                "should_emit_dml_always_emits_regardless_of_emit_selects",
+                "INSERT INTO t VALUES (1)",
+                |k| matches!(k, StatementKind::Insert(_)),
+                true,
+                true,
+            ),
+            // DDL: the original only asserted emit_selects=false.
+            (
+                "should_emit_ddl_always_emits",
+                "CREATE TABLE t (id INT)",
+                |k| matches!(k, StatementKind::CreateTable(_)),
+                true,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, is_kind, want_no_selects, want_selects) in cases {
+            let kind =
+                sqe_sql::parse_and_classify(sql).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            if !is_kind(&kind) {
+                failures.push(format!("{label}: unexpected statement kind {kind:?}"));
+            }
+            let got_no_selects = should_emit(&kind, &ol_cfg(false));
+            if got_no_selects != want_no_selects {
+                failures.push(format!(
+                    "{label}: emit_selects=false got {got_no_selects}, want {want_no_selects}"
+                ));
+            }
+            let got_selects = should_emit(&kind, &ol_cfg(true));
+            if got_selects != want_selects {
+                failures.push(format!(
+                    "{label}: emit_selects=true got {got_selects}, want {want_selects}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -10035,22 +10056,6 @@ warehouse = "wh1"
         assert!(matches!(kind, StatementKind::Procedure(_)));
         assert!(should_emit(&kind, &ol_cfg(false)));
         assert!(should_emit(&kind, &ol_cfg(true)));
-    }
-
-    #[test]
-    fn should_emit_dml_always_emits_regardless_of_emit_selects() {
-        let kind = sqe_sql::parse_and_classify("INSERT INTO t VALUES (1)").expect("parse INSERT");
-        assert!(matches!(kind, StatementKind::Insert(_)));
-        assert!(should_emit(&kind, &ol_cfg(false)));
-        assert!(should_emit(&kind, &ol_cfg(true)));
-    }
-
-    #[test]
-    fn should_emit_ddl_always_emits() {
-        let kind =
-            sqe_sql::parse_and_classify("CREATE TABLE t (id INT)").expect("parse CREATE TABLE");
-        assert!(matches!(kind, StatementKind::CreateTable(_)));
-        assert!(should_emit(&kind, &ol_cfg(false)));
     }
 
     #[test]

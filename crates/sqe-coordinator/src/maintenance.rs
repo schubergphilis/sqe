@@ -4108,55 +4108,85 @@ mod tests {
     // ---------------------------------------------------------------------
 
     #[test]
-    fn canonicalize_lowercases_scheme_and_host() {
-        assert_eq!(
-            canonicalize_uri("S3://MyBucket/wh/ns/t"),
-            "s3://mybucket/wh/ns/t"
-        );
+    fn canonicalize_uri_table() {
+        // (label, input, want)
+        let cases = [
+            (
+                "canonicalize_lowercases_scheme_and_host",
+                "S3://MyBucket/wh/ns/t",
+                "s3://mybucket/wh/ns/t",
+            ),
+            (
+                "canonicalize_strips_trailing_slash",
+                "s3://b/wh/t/",
+                "s3://b/wh/t",
+            ),
+            (
+                "canonicalize_collapses_double_slashes",
+                "s3://b/wh//ns//t//",
+                "s3://b/wh/ns/t",
+            ),
+            (
+                "canonicalize_preserves_path_case",
+                "s3://b/Wh/Ns/T",
+                "s3://b/Wh/Ns/T",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = canonicalize_uri(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn canonicalize_strips_trailing_slash() {
-        assert_eq!(canonicalize_uri("s3://b/wh/t/"), "s3://b/wh/t");
-    }
-
-    #[test]
-    fn canonicalize_collapses_double_slashes() {
-        assert_eq!(canonicalize_uri("s3://b/wh//ns//t//"), "s3://b/wh/ns/t");
-    }
-
-    #[test]
-    fn canonicalize_preserves_path_case() {
-        assert_eq!(canonicalize_uri("s3://b/Wh/Ns/T"), "s3://b/Wh/Ns/T");
-    }
-
-    #[test]
-    fn is_strictly_under_rejects_self() {
-        assert!(!is_strictly_under("s3://b/wh/ns/t", "s3://b/wh/ns/t"));
-    }
-
-    #[test]
-    fn is_strictly_under_rejects_string_prefix_match() {
-        // table_2 is not under table even though one is a string prefix of
-        // the other.
-        assert!(!is_strictly_under(
-            "s3://b/wh/ns/table_2",
-            "s3://b/wh/ns/table"
-        ));
-    }
-
-    #[test]
-    fn is_strictly_under_accepts_child() {
-        assert!(is_strictly_under("s3://b/wh/ns/t", "s3://b/wh/ns"));
-        assert!(is_strictly_under("s3://b/wh/ns/t/sub", "s3://b/wh/ns"));
-    }
-
-    #[test]
-    fn is_strictly_under_handles_case_and_slash_variants() {
-        assert!(is_strictly_under(
-            "S3://MyBucket/wh/ns/t/",
-            "s3://mybucket/wh/ns"
-        ));
+    fn is_strictly_under_table() {
+        // (label, candidate, base, want)
+        let cases = [
+            (
+                "is_strictly_under_rejects_self",
+                "s3://b/wh/ns/t",
+                "s3://b/wh/ns/t",
+                false,
+            ),
+            // table_2 is not under table even though one is a string prefix of
+            // the other.
+            (
+                "is_strictly_under_rejects_string_prefix_match",
+                "s3://b/wh/ns/table_2",
+                "s3://b/wh/ns/table",
+                false,
+            ),
+            (
+                "is_strictly_under_accepts_child",
+                "s3://b/wh/ns/t",
+                "s3://b/wh/ns",
+                true,
+            ),
+            (
+                "is_strictly_under_accepts_child",
+                "s3://b/wh/ns/t/sub",
+                "s3://b/wh/ns",
+                true,
+            ),
+            (
+                "is_strictly_under_handles_case_and_slash_variants",
+                "S3://MyBucket/wh/ns/t/",
+                "s3://mybucket/wh/ns",
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, candidate, base, want) in cases {
+            let got = is_strictly_under(candidate, base);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---- resolve_execution (Phase 4c Task 5) -------------------------------
@@ -4171,141 +4201,155 @@ mod tests {
     use sqe_core::config::DistributionMode;
 
     #[test]
-    fn resolve_execution_local_mode_ignores_fleet_when_above_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Local, 5, 2),
-            ExecutionPlan::Local
-        );
-    }
-
-    #[test]
-    fn resolve_execution_local_mode_ignores_fleet_at_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Local, 2, 2),
-            ExecutionPlan::Local
-        );
-    }
-
-    #[test]
-    fn resolve_execution_local_mode_ignores_fleet_below_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Local, 0, 2),
-            ExecutionPlan::Local
-        );
-    }
-
-    #[test]
-    fn resolve_execution_auto_mode_distributes_above_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Auto, 5, 2),
-            ExecutionPlan::Distributed
-        );
-    }
-
-    #[test]
-    fn resolve_execution_auto_mode_distributes_at_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Auto, 2, 2),
-            ExecutionPlan::Distributed
-        );
-    }
-
-    #[test]
-    fn resolve_execution_auto_mode_falls_back_to_local_below_floor() {
-        // The single-node/no-fleet case: `healthy_workers == 0` is always
-        // `< min_workers` (min_workers defaults to 2, and 0 workers is
-        // never `>= 1` even with the floor lowered), so `Auto` degrades to
-        // `Local` -- the byte-identical-to-pre-Task-5 guarantee.
-        assert_eq!(
-            resolve_execution(DistributionMode::Auto, 0, 2),
-            ExecutionPlan::Local
-        );
-    }
-
-    #[test]
-    fn resolve_execution_require_mode_distributes_above_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Require, 5, 2),
-            ExecutionPlan::Distributed
-        );
-    }
-
-    #[test]
-    fn resolve_execution_require_mode_distributes_at_floor() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Require, 2, 2),
-            ExecutionPlan::Distributed
-        );
-    }
-
-    #[test]
-    fn resolve_execution_require_mode_skips_below_floor_never_falls_back_to_local() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Require, 0, 2),
-            ExecutionPlan::SkipInsufficientWorkers
-        );
-    }
-
-    // ---- resolve_execution: min_workers = 0 edge cases (4c review fix) -----
-    //
-    // `min_workers = 0` must not let `auto`/`require` treat "zero healthy
-    // workers" as satisfying the floor. The distributed threshold is
-    // `min_workers.max(1)`, so these degrade the same way the `min_workers =
-    // 2` cases above do at 0 healthy workers.
-
-    #[test]
-    fn resolve_execution_auto_mode_min_workers_zero_falls_back_to_local_at_zero_workers() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Auto, 0, 0),
-            ExecutionPlan::Local
-        );
-    }
-
-    #[test]
-    fn resolve_execution_require_mode_min_workers_zero_skips_at_zero_workers() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Require, 0, 0),
-            ExecutionPlan::SkipInsufficientWorkers
-        );
-    }
-
-    #[test]
-    fn resolve_execution_auto_mode_min_workers_zero_distributes_with_one_worker() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Auto, 1, 0),
-            ExecutionPlan::Distributed
-        );
-    }
-
-    #[test]
-    fn resolve_execution_require_mode_min_workers_zero_distributes_with_one_worker() {
-        assert_eq!(
-            resolve_execution(DistributionMode::Require, 1, 0),
-            ExecutionPlan::Distributed
-        );
+    fn resolve_execution_table() {
+        use DistributionMode::{Auto, Local, Require};
+        // (label, mode, healthy workers, min_workers, want)
+        let cases = [
+            (
+                "resolve_execution_local_mode_ignores_fleet_when_above_floor",
+                Local,
+                5,
+                2,
+                ExecutionPlan::Local,
+            ),
+            (
+                "resolve_execution_local_mode_ignores_fleet_at_floor",
+                Local,
+                2,
+                2,
+                ExecutionPlan::Local,
+            ),
+            (
+                "resolve_execution_local_mode_ignores_fleet_below_floor",
+                Local,
+                0,
+                2,
+                ExecutionPlan::Local,
+            ),
+            (
+                "resolve_execution_auto_mode_distributes_above_floor",
+                Auto,
+                5,
+                2,
+                ExecutionPlan::Distributed,
+            ),
+            (
+                "resolve_execution_auto_mode_distributes_at_floor",
+                Auto,
+                2,
+                2,
+                ExecutionPlan::Distributed,
+            ),
+            // The single-node/no-fleet case: `healthy_workers == 0` is always
+            // `< min_workers` (min_workers defaults to 2, and 0 workers is
+            // never `>= 1` even with the floor lowered), so `Auto` degrades to
+            // `Local` -- the byte-identical-to-pre-Task-5 guarantee.
+            (
+                "resolve_execution_auto_mode_falls_back_to_local_below_floor",
+                Auto,
+                0,
+                2,
+                ExecutionPlan::Local,
+            ),
+            (
+                "resolve_execution_require_mode_distributes_above_floor",
+                Require,
+                5,
+                2,
+                ExecutionPlan::Distributed,
+            ),
+            (
+                "resolve_execution_require_mode_distributes_at_floor",
+                Require,
+                2,
+                2,
+                ExecutionPlan::Distributed,
+            ),
+            (
+                "resolve_execution_require_mode_skips_below_floor_never_falls_back_to_local",
+                Require,
+                0,
+                2,
+                ExecutionPlan::SkipInsufficientWorkers,
+            ),
+            // `min_workers = 0` must not let `auto`/`require` treat "zero healthy
+            // workers" as satisfying the floor. The distributed threshold is
+            // `min_workers.max(1)`, so these degrade the same way the
+            // `min_workers = 2` cases above do at 0 healthy workers (4c review fix).
+            (
+                "resolve_execution_auto_mode_min_workers_zero_falls_back_to_local_at_zero_workers",
+                Auto,
+                0,
+                0,
+                ExecutionPlan::Local,
+            ),
+            (
+                "resolve_execution_require_mode_min_workers_zero_skips_at_zero_workers",
+                Require,
+                0,
+                0,
+                ExecutionPlan::SkipInsufficientWorkers,
+            ),
+            (
+                "resolve_execution_auto_mode_min_workers_zero_distributes_with_one_worker",
+                Auto,
+                1,
+                0,
+                ExecutionPlan::Distributed,
+            ),
+            (
+                "resolve_execution_require_mode_min_workers_zero_distributes_with_one_worker",
+                Require,
+                1,
+                0,
+                ExecutionPlan::Distributed,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, mode, healthy, min_workers, want) in cases {
+            let got = resolve_execution(mode, healthy, min_workers);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---- parse_distribution_mode_override ----------------------------------
 
     #[test]
-    fn parse_distribution_mode_override_accepts_known_values_case_insensitively() {
-        assert_eq!(
-            parse_distribution_mode_override("auto").unwrap(),
-            DistributionMode::Auto
-        );
-        assert_eq!(
-            parse_distribution_mode_override("LOCAL").unwrap(),
-            DistributionMode::Local
-        );
-        assert_eq!(
-            parse_distribution_mode_override("Require").unwrap(),
-            DistributionMode::Require
-        );
-    }
-
-    #[test]
-    fn parse_distribution_mode_override_rejects_unknown_value() {
-        assert!(parse_distribution_mode_override("yolo").is_err());
+    fn parse_distribution_mode_override_table() {
+        // (label, input, want (None = rejected))
+        let cases = [
+            (
+                "parse_distribution_mode_override_accepts_known_values_case_insensitively",
+                "auto",
+                Some(DistributionMode::Auto),
+            ),
+            (
+                "parse_distribution_mode_override_accepts_known_values_case_insensitively",
+                "LOCAL",
+                Some(DistributionMode::Local),
+            ),
+            (
+                "parse_distribution_mode_override_accepts_known_values_case_insensitively",
+                "Require",
+                Some(DistributionMode::Require),
+            ),
+            (
+                "parse_distribution_mode_override_rejects_unknown_value",
+                "yolo",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = parse_distribution_mode_override(input).ok();
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -------------------------------------------------------------------

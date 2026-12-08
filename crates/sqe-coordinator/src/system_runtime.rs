@@ -890,20 +890,16 @@ mod tests {
     // queries table
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_queries_table_has_23_columns() {
-        let table = build_queries_table(&sample_records()).unwrap();
-        assert_eq!(
-            table.schema().fields().len(),
-            23,
-            "queries table must have exactly 23 columns"
-        );
-    }
-
+    /// Also covers the former `test_queries_table_has_23_columns`.
     #[test]
     fn test_queries_table_column_names() {
         let table = build_queries_table(&sample_records()).unwrap();
         let schema = table.schema();
+        assert_eq!(
+            schema.fields().len(),
+            23,
+            "queries table must have exactly 23 columns"
+        );
         let expected = [
             "query_id",
             "state",
@@ -990,20 +986,16 @@ mod tests {
     // nodes table
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_nodes_table_has_5_columns() {
-        let table = build_nodes_table("wh", "http://localhost:8080", &[]).unwrap();
-        assert_eq!(
-            table.schema().fields().len(),
-            5,
-            "nodes table must have exactly 5 columns"
-        );
-    }
-
+    /// Also covers the former `test_nodes_table_has_5_columns`.
     #[test]
     fn test_nodes_table_column_names() {
         let table = build_nodes_table("wh", "http://localhost:8080", &[]).unwrap();
         let schema = table.schema();
+        assert_eq!(
+            schema.fields().len(),
+            5,
+            "nodes table must have exactly 5 columns"
+        );
         let expected = [
             "node_id",
             "http_uri",
@@ -1024,20 +1016,16 @@ mod tests {
     // tasks table
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_tasks_table_has_7_columns() {
-        let table = build_tasks_table(&sample_records(), "my-wh").unwrap();
-        assert_eq!(
-            table.schema().fields().len(),
-            7,
-            "tasks table must have exactly 7 columns"
-        );
-    }
-
+    /// Also covers the former `test_tasks_table_has_7_columns`.
     #[test]
     fn test_tasks_table_column_names() {
         let table = build_tasks_table(&sample_records(), "my-wh").unwrap();
         let schema = table.schema();
+        assert_eq!(
+            schema.fields().len(),
+            7,
+            "tasks table must have exactly 7 columns"
+        );
         let expected = [
             "query_id",
             "task_id",

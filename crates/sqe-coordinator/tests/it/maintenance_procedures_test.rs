@@ -27,49 +27,57 @@ fn as_admin(mut session: sqe_core::Session) -> sqe_core::Session {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn remove_orphan_files_classifies_as_procedure() {
-    let result =
-        parse_and_classify("CALL system.remove_orphan_files(table => 'ns.t')").expect("parse ok");
-    assert!(matches!(result, StatementKind::Procedure(_)));
-}
-
-#[test]
-fn rewrite_manifests_classifies_as_procedure() {
-    let result =
-        parse_and_classify("CALL system.rewrite_manifests(table => 'ns.t')").expect("parse ok");
-    assert!(matches!(result, StatementKind::Procedure(_)));
-}
-
-#[test]
-fn table_health_classifies_as_procedure() {
-    // Read-only compaction-debt report (Phase 4a, task 3). Must classify
-    // exactly like `suggest_bloom_filter_columns`: a plain `Procedure`, with
-    // no write-classification path anywhere in the parser/classifier layer.
-    let result = parse_and_classify("CALL system.table_health(table => 'ns.t')").expect("parse ok");
-    match result {
-        StatementKind::Procedure(p) => match *p {
-            ProcedureCall::TableHealth { table } => {
-                assert_eq!(table.as_string(), "ns.t");
-            }
-            other => panic!("expected TableHealth, got {other:?}"),
-        },
-        other => panic!("expected Procedure, got {other:?}"),
+fn call_procedures_classify() {
+    // Describes how a classified statement came out: procedures the table does
+    // not inspect further collapse to "Procedure(other)".
+    fn describe(kind: StatementKind) -> String {
+        match kind {
+            StatementKind::Procedure(p) => match *p {
+                ProcedureCall::TableHealth { table } => {
+                    format!("TableHealth({})", table.as_string())
+                }
+                ProcedureCall::ReprojectColumnTags {
+                    scope: sqe_sql::ReprojectScope::Table(table),
+                } => format!("ReprojectColumnTags({})", table.as_string()),
+                _ => "Procedure(other)".to_string(),
+            },
+            other => format!("{other:?}"),
+        }
     }
-}
-
-#[test]
-fn reproject_column_tags_classifies_as_procedure() {
-    let result = parse_and_classify("CALL sqe.system.reproject_column_tags(table => 'ns.t')")
-        .expect("parse ok");
-    match result {
-        StatementKind::Procedure(p) => match *p {
-            ProcedureCall::ReprojectColumnTags {
-                scope: sqe_sql::ReprojectScope::Table(table),
-            } => assert_eq!(table.as_string(), "ns.t"),
-            other => panic!("expected ReprojectColumnTags, got {other:?}"),
-        },
-        other => panic!("expected Procedure, got {other:?}"),
+    // (label, statement, want classification)
+    let cases = [
+        (
+            "remove_orphan_files_classifies_as_procedure",
+            "CALL system.remove_orphan_files(table => 'ns.t')",
+            "Procedure(other)",
+        ),
+        (
+            "rewrite_manifests_classifies_as_procedure",
+            "CALL system.rewrite_manifests(table => 'ns.t')",
+            "Procedure(other)",
+        ),
+        // Read-only compaction-debt report (Phase 4a, task 3). Must classify
+        // exactly like `suggest_bloom_filter_columns`: a plain `Procedure`, with
+        // no write-classification path anywhere in the parser/classifier layer.
+        (
+            "table_health_classifies_as_procedure",
+            "CALL system.table_health(table => 'ns.t')",
+            "TableHealth(ns.t)",
+        ),
+        (
+            "reproject_column_tags_classifies_as_procedure",
+            "CALL sqe.system.reproject_column_tags(table => 'ns.t')",
+            "ReprojectColumnTags(ns.t)",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, want) in cases {
+        let got = describe(parse_and_classify(sql).expect("parse ok"));
+        if got != want {
+            failures.push(format!("{label}: got {got}, want {want}"));
+        }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 // ---------------------------------------------------------------------------

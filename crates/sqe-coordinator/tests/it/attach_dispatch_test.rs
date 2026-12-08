@@ -72,48 +72,45 @@ fn make_handler(secrets: SecretStore, catalogs: RuntimeCatalogRegistry) -> Query
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn create_bearer_secret_succeeds() {
-    let handler = make_handler(SecretStore::new(), RuntimeCatalogRegistry::new());
-    let session = dummy_session();
-
-    let result = handler
-        .execute(
-            &session,
+async fn create_secret_kinds_succeed() {
+    // (label, statement, whether the original also asserted zero returned rows)
+    let cases = [
+        (
+            "create_bearer_secret_succeeds",
             "CREATE SECRET my_tok (TYPE bearer, TOKEN 'abc123')",
-            None,
-        )
-        .await;
-
-    assert!(result.is_ok(), "unexpected error: {:?}", result);
-    assert_eq!(
-        result.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(),
-        0
-    );
-}
-
-#[tokio::test]
-async fn create_aws_secret_all_optional_fields() {
-    let handler = make_handler(SecretStore::new(), RuntimeCatalogRegistry::new());
-    let session = dummy_session();
-
-    let sql = "CREATE SECRET aws_prod (\
-        TYPE aws, \
-        ACCESS_KEY_ID 'AKIA1234', \
-        SECRET_ACCESS_KEY 'very_secret', \
-        REGION 'eu-west-1'\
-    )";
-    let result = handler.execute(&session, sql, None).await;
-    assert!(result.is_ok(), "unexpected error: {:?}", result);
-}
-
-#[tokio::test]
-async fn create_basic_secret_succeeds() {
-    let handler = make_handler(SecretStore::new(), RuntimeCatalogRegistry::new());
-    let session = dummy_session();
-
-    let sql = "CREATE SECRET svc_acct (TYPE basic, USERNAME 'admin', PASSWORD 'p@ss')";
-    let result = handler.execute(&session, sql, None).await;
-    assert!(result.is_ok(), "unexpected error: {:?}", result);
+            true,
+        ),
+        (
+            "create_aws_secret_all_optional_fields",
+            "CREATE SECRET aws_prod (\
+             TYPE aws, \
+             ACCESS_KEY_ID 'AKIA1234', \
+             SECRET_ACCESS_KEY 'very_secret', \
+             REGION 'eu-west-1'\
+             )",
+            false,
+        ),
+        (
+            "create_basic_secret_succeeds",
+            "CREATE SECRET svc_acct (TYPE basic, USERNAME 'admin', PASSWORD 'p@ss')",
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, check_no_rows) in cases {
+        let handler = make_handler(SecretStore::new(), RuntimeCatalogRegistry::new());
+        let session = dummy_session();
+        match handler.execute(&session, sql, None).await {
+            Ok(batches) => {
+                let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
+                if check_no_rows && rows != 0 {
+                    failures.push(format!("{label}: got {rows} rows, want 0"));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: unexpected error: {e:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]

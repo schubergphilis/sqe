@@ -225,38 +225,59 @@ mod tests {
     }
 
     #[test]
-    fn java_clients_get_no_compression() {
-        let h = headers(&[("user-agent", "grpc-java-netty/1.73.0")]);
-        assert_eq!(compression_for_headers(&h), Some(FlightCompression::None));
+    fn compression_for_headers_table() {
         // The JDBC driver's own agent comes first; grpc-java appends its token.
         let jdbc = "JDBC Flight SQL Driver 19.0.0 grpc-java-netty/1.73.0";
-        let h = headers(&[("user-agent", jdbc)]);
-        assert_eq!(compression_for_headers(&h), Some(FlightCompression::None));
-    }
-
-    #[test]
-    fn cpp_clients_get_no_compression_unless_they_ask() {
         let odbc = "grpc-c++/1.71.0 grpc-c/46.0.0 (linux; chttp2)";
-        let h = headers(&[("user-agent", odbc)]);
-        assert_eq!(compression_for_headers(&h), Some(FlightCompression::None));
-        let h = headers(&[("user-agent", odbc), (COMPRESSION_HEADER, "lz4")]);
-        assert_eq!(compression_for_headers(&h), Some(FlightCompression::Lz4));
-    }
-
-    #[test]
-    fn header_wins_over_user_agent() {
-        let h = headers(&[
-            ("user-agent", "grpc-java-netty/1.73.0"),
-            (COMPRESSION_HEADER, "zstd"),
-        ]);
-        assert_eq!(compression_for_headers(&h), Some(FlightCompression::Zstd));
-    }
-
-    #[test]
-    fn other_clients_keep_the_configured_codec() {
-        let h = headers(&[("user-agent", "grpc-go/1.71.0")]);
-        assert_eq!(compression_for_headers(&h), None);
-        assert_eq!(compression_for_headers(&http::HeaderMap::new()), None);
+        // (label, request headers, want codec override)
+        let cases: Vec<(
+            &str,
+            Vec<(&'static str, &'static str)>,
+            Option<FlightCompression>,
+        )> = vec![
+            (
+                "java_clients_get_no_compression",
+                vec![("user-agent", "grpc-java-netty/1.73.0")],
+                Some(FlightCompression::None),
+            ),
+            (
+                "java_clients_get_no_compression",
+                vec![("user-agent", jdbc)],
+                Some(FlightCompression::None),
+            ),
+            (
+                "cpp_clients_get_no_compression_unless_they_ask",
+                vec![("user-agent", odbc)],
+                Some(FlightCompression::None),
+            ),
+            (
+                "cpp_clients_get_no_compression_unless_they_ask",
+                vec![("user-agent", odbc), (COMPRESSION_HEADER, "lz4")],
+                Some(FlightCompression::Lz4),
+            ),
+            (
+                "header_wins_over_user_agent",
+                vec![
+                    ("user-agent", "grpc-java-netty/1.73.0"),
+                    (COMPRESSION_HEADER, "zstd"),
+                ],
+                Some(FlightCompression::Zstd),
+            ),
+            (
+                "other_clients_keep_the_configured_codec",
+                vec![("user-agent", "grpc-go/1.71.0")],
+                None,
+            ),
+            ("other_clients_keep_the_configured_codec", vec![], None),
+        ];
+        let mut failures = Vec::new();
+        for (label, pairs, want) in cases {
+            let got = compression_for_headers(&headers(&pairs));
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
