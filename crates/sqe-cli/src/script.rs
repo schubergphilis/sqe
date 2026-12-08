@@ -124,67 +124,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_input_returns_empty() {
-        assert!(split_statements("").is_empty());
-        assert!(split_statements("   \n  \t").is_empty());
-    }
-
-    #[test]
-    fn single_statement_no_terminator() {
-        assert_eq!(split_statements("SELECT 1"), vec!["SELECT 1"]);
-    }
-
-    #[test]
-    fn single_statement_with_terminator() {
-        assert_eq!(split_statements("SELECT 1;"), vec!["SELECT 1"]);
-    }
-
-    #[test]
-    fn two_statements_split_cleanly() {
-        let stmts = split_statements("SELECT 1; SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT 1", "SELECT 2"]);
-    }
-
-    #[test]
-    fn semicolon_inside_single_quote_does_not_split() {
-        let stmts = split_statements("SELECT 'a;b'; SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT 'a;b'", "SELECT 2"]);
-    }
-
-    #[test]
-    fn doubled_quote_inside_single_quote() {
-        let stmts = split_statements("SELECT 'it''s; tricky'; SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT 'it''s; tricky'", "SELECT 2"]);
-    }
-
-    #[test]
-    fn semicolon_inside_double_quote_identifier_does_not_split() {
-        let stmts = split_statements("SELECT \"col;name\" FROM t; SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT \"col;name\" FROM t", "SELECT 2"]);
-    }
-
-    #[test]
-    fn semicolon_inside_line_comment_does_not_split() {
-        let stmts = split_statements("SELECT 1 -- ;not a split\n; SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT 1 -- ;not a split", "SELECT 2"]);
-    }
-
-    #[test]
-    fn semicolon_inside_block_comment_does_not_split() {
-        let stmts = split_statements("SELECT 1 /* ;not; a; split */; SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT 1 /* ;not; a; split */", "SELECT 2"]);
-    }
-
-    #[test]
-    fn whitespace_only_between_statements_is_dropped() {
-        let stmts = split_statements("SELECT 1;\n\n  \n;SELECT 2;");
-        assert_eq!(stmts, vec!["SELECT 1", "SELECT 2"]);
-    }
-
-    #[test]
-    fn multi_line_statement_preserves_internal_whitespace() {
-        let stmts = split_statements("SELECT\n  a,\n  b\nFROM t;");
-        assert_eq!(stmts.len(), 1);
-        assert!(stmts[0].contains("a,\n"));
+    fn split_statements_table() {
+        // (label, input, want statements)
+        let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+            ("empty_input_returns_empty (empty)", "", vec![]),
+            ("empty_input_returns_empty (blank)", "   \n  \t", vec![]),
+            (
+                "single_statement_no_terminator",
+                "SELECT 1",
+                vec!["SELECT 1"],
+            ),
+            (
+                "single_statement_with_terminator",
+                "SELECT 1;",
+                vec!["SELECT 1"],
+            ),
+            (
+                "two_statements_split_cleanly",
+                "SELECT 1; SELECT 2;",
+                vec!["SELECT 1", "SELECT 2"],
+            ),
+            (
+                "semicolon_inside_single_quote_does_not_split",
+                "SELECT 'a;b'; SELECT 2;",
+                vec!["SELECT 'a;b'", "SELECT 2"],
+            ),
+            (
+                "doubled_quote_inside_single_quote",
+                "SELECT 'it''s; tricky'; SELECT 2;",
+                vec!["SELECT 'it''s; tricky'", "SELECT 2"],
+            ),
+            (
+                "semicolon_inside_double_quote_identifier_does_not_split",
+                "SELECT \"col;name\" FROM t; SELECT 2;",
+                vec!["SELECT \"col;name\" FROM t", "SELECT 2"],
+            ),
+            (
+                "semicolon_inside_line_comment_does_not_split",
+                "SELECT 1 -- ;not a split\n; SELECT 2;",
+                vec!["SELECT 1 -- ;not a split", "SELECT 2"],
+            ),
+            (
+                "semicolon_inside_block_comment_does_not_split",
+                "SELECT 1 /* ;not; a; split */; SELECT 2;",
+                vec!["SELECT 1 /* ;not; a; split */", "SELECT 2"],
+            ),
+            (
+                "whitespace_only_between_statements_is_dropped",
+                "SELECT 1;\n\n  \n;SELECT 2;",
+                vec!["SELECT 1", "SELECT 2"],
+            ),
+            (
+                "multi_line_statement_preserves_internal_whitespace",
+                "SELECT\n  a,\n  b\nFROM t;",
+                vec!["SELECT\n  a,\n  b\nFROM t"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = split_statements(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
