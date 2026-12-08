@@ -635,12 +635,6 @@ fn group_bound_items_match_the_session_groups() {
     ));
 }
 
-#[test]
-fn flattens_iceberg_to_hive_database() {
-    assert_eq!(hive_database("sales"), "sales");
-    assert_eq!(hive_database("sales.eu"), "sales.eu");
-}
-
 fn db_table_policy(database: &str, table: &str) -> RangerPolicy {
     let mut p = RangerPolicy::default();
     p.resources.insert(
@@ -662,6 +656,10 @@ fn db_table_policy(database: &str, table: &str) -> RangerPolicy {
 
 #[test]
 fn last_component_fallback_matches_and_collides_across_tenants() {
+    // flattens_iceberg_to_hive_database
+    assert_eq!(hive_database("sales"), "sales");
+    assert_eq!(hive_database("sales.eu"), "sales.eu");
+
     let policy = db_table_policy("finance", "orders");
     assert!(
         policy_matches_table(&policy, "finance", "orders"),
@@ -692,69 +690,115 @@ fn policy_fingerprint_follows_bundle_version() {
 }
 
 #[tokio::test]
-async fn new_bundle_version_drops_resolved_policy_cache() {
-    let store = RangerStore::from_config(&RangerPolicyConfig::default()).unwrap();
-    let u = user("alice", &["analyst"]);
-    let key = cache_key(&u, "orders", "sales");
-    store
-        .cache
-        .insert(
-            key.clone(),
-            CachedPolicy(Arc::new(ResolvedPolicy::default())),
-        )
-        .await;
-    store.last_policy_version.store(1, Ordering::Relaxed);
+async fn drop_resolved_if_bundle_changed_table() {
+    // (label, stored version, incoming version, cache entry survives)
+    let cases = [
+        // #399: a newer policyVersion must drop the resolved cache.
+        (
+            "new_bundle_version_drops_resolved_policy_cache",
+            1,
+            2,
+            false,
+        ),
+        // #399: an unchanged policyVersion must keep the resolved cache.
+        (
+            "same_bundle_version_keeps_resolved_policy_cache",
+            7,
+            7,
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, stored, incoming, survives) in cases {
+        let store = RangerStore::from_config(&RangerPolicyConfig::default()).unwrap();
+        let u = user("alice", &["analyst"]);
+        let key = cache_key(&u, "orders", "sales");
+        store
+            .cache
+            .insert(
+                key.clone(),
+                CachedPolicy(Arc::new(ResolvedPolicy::default())),
+            )
+            .await;
+        store.last_policy_version.store(stored, Ordering::Relaxed);
 
-    store.drop_resolved_if_bundle_changed(&ServicePolicies {
-        policy_version: Some(2),
-        ..ServicePolicies::default()
-    });
-    store.cache.run_pending_tasks().await;
-    assert!(
-        store.cache.get(&key).await.is_none(),
-        "a newer policyVersion must drop the resolved cache"
-    );
-}
-
-#[tokio::test]
-async fn same_bundle_version_keeps_resolved_policy_cache() {
-    let store = RangerStore::from_config(&RangerPolicyConfig::default()).unwrap();
-    let u = user("alice", &["analyst"]);
-    let key = cache_key(&u, "orders", "sales");
-    store
-        .cache
-        .insert(
-            key.clone(),
-            CachedPolicy(Arc::new(ResolvedPolicy::default())),
-        )
-        .await;
-    store.last_policy_version.store(7, Ordering::Relaxed);
-
-    store.drop_resolved_if_bundle_changed(&ServicePolicies {
-        policy_version: Some(7),
-        ..ServicePolicies::default()
-    });
-    store.cache.run_pending_tasks().await;
-    assert!(
-        store.cache.get(&key).await.is_some(),
-        "an unchanged policyVersion must keep the resolved cache"
-    );
+        store.drop_resolved_if_bundle_changed(&ServicePolicies {
+            policy_version: Some(incoming),
+            ..ServicePolicies::default()
+        });
+        store.cache.run_pending_tasks().await;
+        let got = store.cache.get(&key).await.is_some();
+        if got != survives {
+            failures.push(format!(
+                "{label}: cache entry present {got}, want {survives}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
-fn mask_null_maps_to_nullify() {
+fn resolve_bundle_by_user_and_table() {
     let bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(matches!(
-        policy.column_masks.get("amount"),
-        Some(MaskType::Nullify)
-    ));
+    // (label, user, roles, table, amount masked with Nullify, row filter count)
+    let cases: [(&str, &str, &[&str], &str, bool, usize); 4] = [
+        (
+            "mask_null_maps_to_nullify",
+            "alice",
+            &["analyst"],
+            "orders",
+            true,
+            1,
+        ),
+        (
+            "row_filter_applied_for_matching_role",
+            "alice",
+            &["analyst"],
+            "orders",
+            true,
+            1,
+        ),
+        (
+            "no_match_for_other_role",
+            "bob",
+            &["engineer"],
+            "orders",
+            false,
+            0,
+        ),
+        (
+            "wrong_table_does_not_match",
+            "alice",
+            &["analyst"],
+            "customers",
+            false,
+            0,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, name, roles, table, nullify, filters) in cases {
+        let policy = resolve_from_bundle(&bundle, &user(name, roles), table, "sales", false);
+        if nullify {
+            if !matches!(policy.column_masks.get("amount"), Some(MaskType::Nullify)) {
+                failures.push(format!(
+                    "{label}: amount mask {:?}, want Nullify",
+                    policy.column_masks.get("amount")
+                ));
+            }
+        } else if !policy.column_masks.is_empty() {
+            failures.push(format!(
+                "{label}: want no masks, got {:?}",
+                policy.column_masks
+            ));
+        }
+        if policy.row_filters.len() != filters {
+            failures.push(format!(
+                "{label}: got {} row filters, want {filters}",
+                policy.row_filters.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -780,161 +824,198 @@ fn first_matching_mask_item_wins() {
 }
 
 #[test]
-fn row_filter_applied_for_matching_role() {
-    let bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert_eq!(policy.row_filters.len(), 1);
+fn resolve_mask_type_outcomes() {
+    /// What the resource path must do with the `amount` column.
+    enum Outcome {
+        /// Fail closed: restricted, no mask.
+        Restricted,
+        /// MASK_NONE: neither masked nor restricted.
+        Exempt,
+        /// A custom mask whose unparsed SQL mentions the real column.
+        CustomMentionsAmount,
+    }
+    // (label, dataMaskType, valueExpr, outcome)
+    let cases = [
+        (
+            "unsupported_mask_restricts_column_failclosed",
+            "MASK_FUTURE_UNSUPPORTED",
+            None,
+            Outcome::Restricted,
+        ),
+        // A resource CUSTOM mask whose valueExpr cannot be parsed (here a
+        // qualified reference, which parse_sql_predicate rejects) must fail
+        // closed: the column is restricted and carries no mask, never returned
+        // raw. This pins the documented behavior of the resource CUSTOM path.
+        (
+            "custom_mask_unparseable_expr_restricts_column_failclosed",
+            "CUSTOM",
+            Some("t.department"),
+            Outcome::Restricted,
+        ),
+        ("mask_none_is_exemption", "MASK_NONE", None, Outcome::Exempt),
+        (
+            "custom_mask_substitutes_column",
+            "CUSTOM",
+            Some("concat('x', {col})"),
+            Outcome::CustomMentionsAmount,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, mask_type, value_expr, outcome) in cases {
+        let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
+        let mi = &mut bundle.policies[0].data_mask_policy_items[0].data_mask_info;
+        mi.data_mask_type = mask_type.to_string();
+        mi.value_expr = value_expr.map(str::to_string);
+        let policy = resolve_from_bundle(
+            &bundle,
+            &user("alice", &["analyst"]),
+            "orders",
+            "sales",
+            false,
+        );
+        let restricted = policy.restricted_columns.contains(&"amount".to_string());
+        match outcome {
+            Outcome::Restricted => {
+                if !restricted {
+                    failures.push(format!("{label}: amount not restricted (fail-closed)"));
+                }
+                if policy.column_masks.contains_key("amount") {
+                    failures.push(format!("{label}: restricted column also carries a mask"));
+                }
+            }
+            Outcome::Exempt => {
+                if policy.column_masks.contains_key("amount") {
+                    failures.push(format!("{label}: amount masked"));
+                }
+                if restricted {
+                    failures.push(format!("{label}: amount restricted"));
+                }
+            }
+            Outcome::CustomMentionsAmount => match policy.column_masks.get("amount") {
+                Some(crate::MaskType::Custom(e)) => {
+                    let s = datafusion::sql::unparser::expr_to_sql(e)
+                        .unwrap()
+                        .to_string()
+                        .to_lowercase();
+                    if !s.contains("amount") {
+                        failures.push(format!(
+                            "{label}: custom expr must reference the real column: {s}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("{label}: expected Custom mask, got {other:?}")),
+            },
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
-fn no_match_for_other_role() {
-    let bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("bob", &["engineer"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(policy.column_masks.is_empty());
-    assert!(policy.row_filters.is_empty());
-}
-
-#[test]
-fn user_match_works_too() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0].data_mask_policy_items[0].roles.clear();
-    bundle.policies[0].data_mask_policy_items[0].users = vec!["alice".to_string()];
-    let policy = resolve_from_bundle(&bundle, &user("alice", &[]), "orders", "sales", false);
-    assert!(policy.column_masks.contains_key("amount"));
-}
-
-#[test]
-fn unsupported_mask_restricts_column_failclosed() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0].data_mask_policy_items[0]
-        .data_mask_info
-        .data_mask_type = "MASK_FUTURE_UNSUPPORTED".to_string();
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(policy.restricted_columns.contains(&"amount".to_string()));
-    assert!(!policy.column_masks.contains_key("amount"));
-}
-
-#[test]
-fn custom_mask_unparseable_expr_restricts_column_failclosed() {
-    // A resource CUSTOM mask whose valueExpr cannot be parsed (here a
-    // qualified reference, which parse_sql_predicate rejects) must fail
-    // closed: the column is restricted and carries no mask, never returned
-    // raw. This pins the documented behavior of the resource CUSTOM path.
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0].data_mask_policy_items[0]
-        .data_mask_info
-        .data_mask_type = "CUSTOM".to_string();
-    bundle.policies[0].data_mask_policy_items[0]
-        .data_mask_info
-        .value_expr = Some("t.department".to_string());
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(
-        policy.restricted_columns.contains(&"amount".to_string()),
-        "unparseable CUSTOM mask must restrict the column (fail-closed)"
-    );
-    assert!(
-        !policy.column_masks.contains_key("amount"),
-        "restricted column must not also carry a mask"
-    );
-}
-
-#[test]
-fn datamask_column_isexcludes_denies_failclosed() {
-    // A datamask policy authored as "mask all columns EXCEPT these"
-    // (column.isExcludes = true) cannot be honored on the resource path
-    // (no schema for the complement). The previous code read the values as
-    // an include list, leaving every intended-masked column raw. It must
-    // now fail closed: deny the table.
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0]
-        .resources
-        .get_mut("column")
-        .unwrap()
-        .is_excludes = true;
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(
-        policy.row_filters.contains(&lit(false)),
-        "column isExcludes datamask must inject a deny (lit(false)) row filter"
-    );
-    assert!(
-        policy.column_masks.is_empty(),
-        "excludes datamask must not be treated as an include list"
-    );
-}
-
-#[test]
-fn mask_none_is_exemption() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0].data_mask_policy_items[0]
-        .data_mask_info
-        .data_mask_type = "MASK_NONE".to_string();
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(!policy.column_masks.contains_key("amount"));
-    assert!(!policy.restricted_columns.contains(&"amount".to_string()));
-}
-
-#[test]
-fn disabled_policy_is_skipped() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0].is_enabled = false; // the datamask policy
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(policy.column_masks.is_empty());
-}
-
-#[test]
-fn wrong_table_does_not_match() {
-    let bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "customers",
-        "sales",
-        false,
-    );
-    assert!(policy.column_masks.is_empty());
-    assert!(policy.row_filters.is_empty());
+fn resolve_policy_resource_matching() {
+    // (label, mutate the bundle, user, roles, table, columns that must carry a
+    //  mask (empty: no masks at all), a lit(false) deny row filter is present)
+    type Mutate = fn(&mut ServicePolicies);
+    let cases: [(&str, Mutate, &[&str], &str, &[&str], bool); 6] = [
+        (
+            "user_match_works_too",
+            |b| {
+                b.policies[0].data_mask_policy_items[0].roles.clear();
+                b.policies[0].data_mask_policy_items[0].users = vec!["alice".to_string()];
+            },
+            &[],
+            "orders",
+            &["amount"],
+            false,
+        ),
+        // A datamask policy authored as "mask all columns EXCEPT these"
+        // (column.isExcludes = true) cannot be honored on the resource path
+        // (no schema for the complement). The previous code read the values as
+        // an include list, leaving every intended-masked column raw. It must
+        // now fail closed: deny the table (lit(false) row filter, and the
+        // excludes datamask must not be treated as an include list).
+        (
+            "datamask_column_isexcludes_denies_failclosed",
+            |b| {
+                b.policies[0]
+                    .resources
+                    .get_mut("column")
+                    .unwrap()
+                    .is_excludes = true;
+            },
+            &["analyst"],
+            "orders",
+            &[],
+            true,
+        ),
+        (
+            "disabled_policy_is_skipped",
+            |b| b.policies[0].is_enabled = false, // the datamask policy
+            &["analyst"],
+            "orders",
+            &[],
+            false,
+        ),
+        (
+            "masks_all_columns_in_multi_column_policy",
+            |b| {
+                b.policies[0].resources.get_mut("column").unwrap().values =
+                    vec!["amount".to_string(), "discount".to_string()];
+            },
+            &["analyst"],
+            "orders",
+            &["amount", "discount"],
+            false,
+        ),
+        (
+            "wildcard_table_matches",
+            |b| {
+                b.policies[0].resources.get_mut("table").unwrap().values = vec!["*".to_string()];
+            },
+            &["analyst"],
+            "anything",
+            &["amount"],
+            false,
+        ),
+        // is_excludes on table should make "orders" NOT match a values=["orders"] exclude.
+        (
+            "excludes_inverts_match",
+            |b| {
+                b.policies[0]
+                    .resources
+                    .get_mut("table")
+                    .unwrap()
+                    .is_excludes = true
+            },
+            &["analyst"],
+            "orders",
+            &[],
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, mutate, roles, table, masked, deny) in cases {
+        let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
+        mutate(&mut bundle);
+        let policy = resolve_from_bundle(&bundle, &user("alice", roles), table, "sales", false);
+        if masked.is_empty() {
+            if !policy.column_masks.is_empty() {
+                failures.push(format!(
+                    "{label}: want no masks, got {:?}",
+                    policy.column_masks
+                ));
+            }
+        } else {
+            for col in masked {
+                if !policy.column_masks.contains_key(*col) {
+                    failures.push(format!("{label}: {col} not masked"));
+                }
+            }
+        }
+        if deny && !policy.row_filters.contains(&lit(false)) {
+            failures.push(format!("{label}: no deny (lit(false)) row filter"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -962,125 +1043,51 @@ fn unparseable_row_filter_fails_closed() {
 }
 
 #[test]
-fn masks_all_columns_in_multi_column_policy() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0]
-        .resources
-        .get_mut("column")
-        .unwrap()
-        .values = vec!["amount".to_string(), "discount".to_string()];
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(policy.column_masks.contains_key("amount"));
-    assert!(policy.column_masks.contains_key("discount"));
-}
-
-#[test]
-fn wildcard_table_matches() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    bundle.policies[0]
-        .resources
-        .get_mut("table")
-        .unwrap()
-        .values = vec!["*".to_string()];
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "anything",
-        "sales",
-        false,
-    );
-    assert!(policy.column_masks.contains_key("amount"));
-}
-
-#[test]
-fn excludes_inverts_match() {
-    // is_excludes on table should make "orders" NOT match a values=["orders"] exclude.
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let tr = bundle.policies[0].resources.get_mut("table").unwrap();
-    tr.is_excludes = true; // exclude "orders"
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(policy.column_masks.is_empty());
-}
-
-#[test]
-fn custom_mask_substitutes_column() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let mi = &mut bundle.policies[0].data_mask_policy_items[0].data_mask_info;
-    mi.data_mask_type = "CUSTOM".to_string();
-    mi.value_expr = Some("concat('x', {col})".to_string());
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    match policy.column_masks.get("amount") {
-        Some(crate::MaskType::Custom(e)) => {
-            let s = datafusion::sql::unparser::expr_to_sql(e)
-                .unwrap()
-                .to_string()
-                .to_lowercase();
-            assert!(
-                s.contains("amount"),
-                "custom expr must reference the real column: {s}"
-            );
+fn group_only_item_resolution() {
+    // (label, user's roles, user's groups, amount masked)
+    let cases: [(&str, &[&str], &[&str], bool); 2] = [
+        // A group-only item must not match a session with empty groups
+        // (groups_claim unset).
+        (
+            "group_only_item_does_not_match_empty_session_groups",
+            &["analyst"],
+            &[],
+            false,
+        ),
+        // A group-only item must fire when the session carries that group.
+        (
+            "group_only_item_matches_when_session_has_groups",
+            &[],
+            &["analysts_group"],
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, roles, groups, masked) in cases {
+        let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
+        let item = &mut bundle.policies[0].data_mask_policy_items[0];
+        item.roles.clear();
+        item.users.clear();
+        item.groups = vec!["analysts_group".to_string()];
+        let policy = resolve_from_bundle(
+            &bundle,
+            &user_with_groups("alice", roles, groups),
+            "orders",
+            "sales",
+            false,
+        );
+        if masked {
+            if !policy.column_masks.contains_key("amount") {
+                failures.push(format!("{label}: amount not masked"));
+            }
+        } else if !policy.column_masks.is_empty() {
+            failures.push(format!(
+                "{label}: want no masks, got {:?}",
+                policy.column_masks
+            ));
         }
-        other => panic!("expected Custom mask, got {other:?}"),
     }
-}
-
-#[test]
-fn group_only_item_does_not_match_empty_session_groups() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let item = &mut bundle.policies[0].data_mask_policy_items[0];
-    item.roles.clear();
-    item.users.clear();
-    item.groups = vec!["analysts_group".to_string()];
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user("alice", &["analyst"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(
-        policy.column_masks.is_empty(),
-        "group-only item must not match a session with empty groups \
-         (groups_claim unset)"
-    );
-}
-
-#[test]
-fn group_only_item_matches_when_session_has_groups() {
-    let mut bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
-    let item = &mut bundle.policies[0].data_mask_policy_items[0];
-    item.roles.clear();
-    item.users.clear();
-    item.groups = vec!["analysts_group".to_string()];
-    let policy = resolve_from_bundle(
-        &bundle,
-        &user_with_groups("alice", &[], &["analysts_group"]),
-        "orders",
-        "sales",
-        false,
-    );
-    assert!(
-        policy.column_masks.contains_key("amount"),
-        "group-only item must fire when the session carries that group"
-    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -1143,95 +1150,172 @@ pub(super) fn access_bundle() -> ServicePolicies {
     serde_json::from_str(ACCESS_BUNDLE).unwrap()
 }
 
-fn gated(user: &SessionUser, table: &str, namespace: &str) -> ResolvedPolicy {
-    resolve_from_bundle(&access_bundle(), user, table, namespace, true)
-}
-
 #[test]
-fn a_hive_table_with_no_grant_is_denied() {
-    let policy = gated(
-        &user_with_groups("alice", &[], &["all-employees"]),
-        "orders",
-        "glue.other",
+fn hive_access_gate_table() {
+    // (label, user, roles, groups, table, namespace, gate on, denied,
+    //  masks still land: no row filters and ssn is nullified)
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static str,
+        &'static str,
+        bool,
+        bool,
+        bool,
     );
-    assert!(
-        crate::plan_rewriter::policy_denies_all(&policy),
-        "no policy names glue.other"
-    );
-    // And a user with no groups at all gets nothing from a group-bound grant.
-    let policy = gated(&user("nobody", &[]), "orders", "glue.bi");
-    assert!(crate::plan_rewriter::policy_denies_all(&policy));
-}
-
-#[test]
-fn a_group_grant_opens_the_table_and_masks_still_apply() {
-    let policy = gated(
-        &user_with_groups("alice", &[], &["all-employees"]),
-        "orders",
-        "glue.bi",
-    );
-    assert!(!crate::plan_rewriter::policy_denies_all(&policy));
-    assert!(policy.row_filters.is_empty());
-    assert!(
-        matches!(policy.column_masks.get("ssn"), Some(MaskType::Nullify)),
-        "the mask policy still lands"
-    );
-}
-
-#[test]
-fn a_deny_item_beats_the_allow_unless_excepted() {
-    let general = user_with_groups("alice", &[], &["all-employees"]);
-    assert!(crate::plan_rewriter::policy_denies_all(&gated(
-        &general,
-        "secret_forecast",
-        "glue.bi"
-    )));
-    // Same person, also in the exception group: the deny is carved out and
-    // policy 1 grants.
-    let sensitive = user_with_groups("alice", &[], &["all-employees", "sensitive-readers"]);
-    assert!(!crate::plan_rewriter::policy_denies_all(&gated(
-        &sensitive,
-        "secret_forecast",
-        "glue.bi"
-    )));
-}
-
-#[test]
-fn a_column_scoped_grant_does_not_open_the_table() {
-    let policy = gated(&user("carol", &[]), "partial", "glue.bi");
-    assert!(
-        crate::plan_rewriter::policy_denies_all(&policy),
-        "select on one column is not table access"
-    );
-}
-
-#[test]
-fn public_grants_every_authenticated_user() {
-    let policy = gated(&user("carol", &[]), "open_t", "glue.bi");
-    assert!(!crate::plan_rewriter::policy_denies_all(&policy));
-}
-
-#[test]
-fn a_disabled_policy_grants_nothing() {
-    assert!(crate::plan_rewriter::policy_denies_all(&gated(
-        &user("carol", &[]),
-        "hidden",
-        "glue.bi"
-    )));
-}
-
-#[test]
-fn allow_exceptions_carve_a_user_out_of_a_role_grant() {
-    assert!(!crate::plan_rewriter::policy_denies_all(&gated(
-        &user("dan", &["admin"]),
-        "anything",
-        "glue.bi"
-    )));
-    assert!(crate::plan_rewriter::policy_denies_all(&gated(
-        &user("eve", &["admin"]),
-        "anything",
-        "glue.bi"
-    )));
+    let cases: [Row; 11] = [
+        // No policy names glue.other.
+        (
+            "a_hive_table_with_no_grant_is_denied (glue.other)",
+            "alice",
+            &[],
+            &["all-employees"],
+            "orders",
+            "glue.other",
+            true,
+            true,
+            false,
+        ),
+        // And a user with no groups at all gets nothing from a group-bound grant.
+        (
+            "a_hive_table_with_no_grant_is_denied (no groups)",
+            "nobody",
+            &[],
+            &[],
+            "orders",
+            "glue.bi",
+            true,
+            true,
+            false,
+        ),
+        (
+            "a_group_grant_opens_the_table_and_masks_still_apply",
+            "alice",
+            &[],
+            &["all-employees"],
+            "orders",
+            "glue.bi",
+            true,
+            false,
+            true,
+        ),
+        (
+            "a_deny_item_beats_the_allow_unless_excepted (denied)",
+            "alice",
+            &[],
+            &["all-employees"],
+            "secret_forecast",
+            "glue.bi",
+            true,
+            true,
+            false,
+        ),
+        // Same person, also in the exception group: the deny is carved out and
+        // policy 1 grants.
+        (
+            "a_deny_item_beats_the_allow_unless_excepted (excepted)",
+            "alice",
+            &[],
+            &["all-employees", "sensitive-readers"],
+            "secret_forecast",
+            "glue.bi",
+            true,
+            false,
+            false,
+        ),
+        // Select on one column is not table access.
+        (
+            "a_column_scoped_grant_does_not_open_the_table",
+            "carol",
+            &[],
+            &[],
+            "partial",
+            "glue.bi",
+            true,
+            true,
+            false,
+        ),
+        (
+            "public_grants_every_authenticated_user",
+            "carol",
+            &[],
+            &[],
+            "open_t",
+            "glue.bi",
+            true,
+            false,
+            false,
+        ),
+        (
+            "a_disabled_policy_grants_nothing",
+            "carol",
+            &[],
+            &[],
+            "hidden",
+            "glue.bi",
+            true,
+            true,
+            false,
+        ),
+        (
+            "allow_exceptions_carve_a_user_out_of_a_role_grant (dan)",
+            "dan",
+            &["admin"],
+            &[],
+            "anything",
+            "glue.bi",
+            true,
+            false,
+            false,
+        ),
+        (
+            "allow_exceptions_carve_a_user_out_of_a_role_grant (eve)",
+            "eve",
+            &["admin"],
+            &[],
+            "anything",
+            "glue.bi",
+            true,
+            true,
+            false,
+        ),
+        (
+            "without_the_gate_the_table_is_open",
+            "nobody",
+            &[],
+            &[],
+            "orders",
+            "glue.other",
+            false,
+            false,
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, name, roles, groups, table, namespace, gate, denied, masks_land) in cases {
+        let policy = resolve_from_bundle(
+            &access_bundle(),
+            &user_with_groups(name, roles, groups),
+            table,
+            namespace,
+            gate,
+        );
+        let got = crate::plan_rewriter::policy_denies_all(&policy);
+        if got != denied {
+            failures.push(format!("{label}: denies_all {got}, want {denied}"));
+        }
+        if masks_land {
+            if !policy.row_filters.is_empty() {
+                failures.push(format!("{label}: unexpected row filters"));
+            }
+            if !matches!(policy.column_masks.get("ssn"), Some(MaskType::Nullify)) {
+                failures.push(format!("{label}: the ssn mask policy did not land"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Column `alter` grants for the tag gate (#911). `policies` is a list of
@@ -1255,145 +1339,271 @@ fn column_bundle(policies: &[(&str, &str)]) -> ServicePolicies {
     serde_json::from_str(&format!(r#"{{"policies":[{body}]}}"#)).unwrap()
 }
 
-fn col_alter(b: &ServicePolicies, u: &SessionUser, column: &str) -> bool {
-    access_grants_column_type(b, u, "lake.sales", "orders", column, "alter", true)
-}
-
 const STEWARD_ALLOW: &str =
     r#""policyItems":[{"users":["steward"],"accesses":[{"type":"alter","isAllowed":true}]}]"#;
 const STEWARD_DENY: &str =
     r#""denyPolicyItems":[{"users":["steward"],"accesses":[{"type":"alter","isAllowed":true}]}]"#;
 
 #[test]
-fn column_alter_allow_covers_that_column_only() {
-    let b = column_bundle(&[(r#"{"values":["ssn"]}"#, STEWARD_ALLOW)]);
-    let u = user("steward", &[]);
-    assert!(col_alter(&b, &u, "ssn"));
-    assert!(col_alter(&b, &u, "SSN"), "case-insensitive");
-    assert!(
-        !col_alter(&b, &u, "email"),
-        "a grant on another column is not this column"
-    );
-    assert!(
-        !col_alter(&b, &user("other", &[]), "ssn"),
-        "nobody else is granted"
-    );
-    // The table-level check still refuses a column-scoped grant.
-    assert!(!access_grants_table_type(
-        &b,
-        &u,
-        "lake.sales",
-        "orders",
-        "alter",
-        true
-    ));
-}
-
-#[test]
-fn column_alter_star_and_wildcard_and_excludes() {
-    let u = user("steward", &[]);
-    let star = column_bundle(&[(r#"{"values":["*"]}"#, STEWARD_ALLOW)]);
-    assert!(col_alter(&star, &u, "anything"));
-    let wild = column_bundle(&[(r#"{"values":["ss*"]}"#, STEWARD_ALLOW)]);
-    assert!(col_alter(&wild, &u, "ssn"));
-    assert!(!col_alter(&wild, &u, "email"));
-    let excl = column_bundle(&[(r#"{"values":["ssn"],"isExcludes":true}"#, STEWARD_ALLOW)]);
-    assert!(!col_alter(&excl, &u, "ssn"));
-    assert!(col_alter(&excl, &u, "email"));
-}
-
-#[test]
-fn column_alter_deny_beats_allow_and_is_column_scoped() {
-    let u = user("steward", &[]);
-    let allow_all = (r#"{"values":["*"]}"#, STEWARD_ALLOW);
-    let deny_ssn = column_bundle(&[allow_all, (r#"{"values":["ssn"]}"#, STEWARD_DENY)]);
-    assert!(
-        !col_alter(&deny_ssn, &u, "ssn"),
-        "a column deny beats the allow"
-    );
-    assert!(
-        col_alter(&deny_ssn, &u, "email"),
-        "a deny on another column does not deny this one"
-    );
-    let deny_star = column_bundle(&[allow_all, (r#"{"values":["*"]}"#, STEWARD_DENY)]);
-    assert!(!col_alter(&deny_star, &u, "ssn"));
-    assert!(!col_alter(&deny_star, &u, "email"));
-}
-
-#[test]
-fn column_alter_conditional_allow_is_ignored_and_no_column_resource_matches_all() {
-    let u = user("steward", &[]);
-    let cond = column_bundle(&[(
-        r#"{"values":["ssn"]}"#,
-        r#""policyItems":[{"users":["steward"],"accesses":[{"type":"alter","isAllowed":true}],
-           "conditions":[{"type":"ip-range","values":["10.0.0.0/8"]}]}]"#,
-    )]);
-    assert!(
-        !col_alter(&cond, &u, "ssn"),
-        "a condition SQE cannot evaluate grants nothing"
-    );
-    let none = column_bundle(&[("", STEWARD_ALLOW)]);
-    assert!(col_alter(&none, &u, "ssn"));
-    assert!(col_alter(&none, &u, "email"));
-}
-
-#[test]
-fn a_deny_on_all_denies_apply_tag() {
-    let u = user("steward", &[]);
-    let b = column_bundle(&[
-        (
-            r#"{"values":["*"]}"#,
-            r#""policyItems":[{"users":["steward"],"accesses":[{"type":"apply_tag","isAllowed":true}]}]"#,
-        ),
-        (
-            r#"{"values":["ssn"]}"#,
-            r#""denyPolicyItems":[{"users":["steward"],"accesses":[{"type":"all","isAllowed":true}]}]"#,
-        ),
-    ]);
-    let can = |c| access_grants_column_type(&b, &u, "lake.sales", "orders", c, "apply_tag", true);
-    assert!(!can("ssn"), "a deny item's `all` narrows apply_tag too");
-    assert!(can("email"));
-    // An allow exception's `all` carves the user out as well.
-    let b = column_bundle(&[(
-        r#"{"values":["*"]}"#,
-        r#""policyItems":[{"users":["steward"],"accesses":[{"type":"apply_tag","isAllowed":true}]}],
-           "allowExceptions":[{"users":["steward"],"accesses":[{"type":"all","isAllowed":true}]}]"#,
-    )]);
-    assert!(!access_grants_column_type(
-        &b,
-        &u,
-        "lake.sales",
-        "orders",
-        "ssn",
-        "apply_tag",
-        true
-    ));
-}
-
-#[test]
-fn remove_tag_comes_only_from_an_item_naming_it() {
-    let u = user("steward", &[]);
-    let can = |t: &str| {
+fn column_type_grant_table() {
+    let remove_tag_bundle = |t: &str| {
         let item = format!(
             r#""policyItems":[{{"users":["steward"],"accesses":[{{"type":"{t}","isAllowed":true}}]}}]"#
         );
-        let b = column_bundle(&[(r#"{"values":["*"]}"#, item.as_str())]);
-        access_grants_column_type(&b, &u, "lake.sales", "orders", "ssn", "remove_tag", true)
+        column_bundle(&[(r#"{"values":["*"]}"#, item.as_str())])
     };
-    assert!(can("remove_tag"));
-    assert!(!can("all") && !can("apply_tag") && !can("alter"));
-}
-
-#[test]
-fn without_the_gate_the_table_is_open() {
-    let policy = resolve_from_bundle(
-        &access_bundle(),
-        &user("nobody", &[]),
+    let allow_all = (r#"{"values":["*"]}"#, STEWARD_ALLOW);
+    let apply_tag_deny_ssn = || {
+        column_bundle(&[
+            (
+                r#"{"values":["*"]}"#,
+                r#""policyItems":[{"users":["steward"],"accesses":[{"type":"apply_tag","isAllowed":true}]}]"#,
+            ),
+            (
+                r#"{"values":["ssn"]}"#,
+                r#""denyPolicyItems":[{"users":["steward"],"accesses":[{"type":"all","isAllowed":true}]}]"#,
+            ),
+        ])
+    };
+    let ssn_allow = || column_bundle(&[(r#"{"values":["ssn"]}"#, STEWARD_ALLOW)]);
+    // (label, bundle, user, column, access type, granted). All #911.
+    let cases: Vec<(&str, ServicePolicies, &str, &str, &str, bool)> = vec![
+        // column_alter_allow_covers_that_column_only
+        (
+            "column_alter_allow_covers_that_column_only (ssn)",
+            ssn_allow(),
+            "steward",
+            "ssn",
+            "alter",
+            true,
+        ),
+        (
+            "column_alter_allow_covers_that_column_only (case-insensitive)",
+            ssn_allow(),
+            "steward",
+            "SSN",
+            "alter",
+            true,
+        ),
+        // A grant on another column is not this column.
+        (
+            "column_alter_allow_covers_that_column_only (email)",
+            ssn_allow(),
+            "steward",
+            "email",
+            "alter",
+            false,
+        ),
+        // Nobody else is granted.
+        (
+            "column_alter_allow_covers_that_column_only (other user)",
+            ssn_allow(),
+            "other",
+            "ssn",
+            "alter",
+            false,
+        ),
+        // column_alter_star_and_wildcard_and_excludes
+        (
+            "column_alter_star_and_wildcard_and_excludes (star)",
+            column_bundle(&[allow_all]),
+            "steward",
+            "anything",
+            "alter",
+            true,
+        ),
+        (
+            "column_alter_star_and_wildcard_and_excludes (wildcard ssn)",
+            column_bundle(&[(r#"{"values":["ss*"]}"#, STEWARD_ALLOW)]),
+            "steward",
+            "ssn",
+            "alter",
+            true,
+        ),
+        (
+            "column_alter_star_and_wildcard_and_excludes (wildcard email)",
+            column_bundle(&[(r#"{"values":["ss*"]}"#, STEWARD_ALLOW)]),
+            "steward",
+            "email",
+            "alter",
+            false,
+        ),
+        (
+            "column_alter_star_and_wildcard_and_excludes (excludes ssn)",
+            column_bundle(&[(r#"{"values":["ssn"],"isExcludes":true}"#, STEWARD_ALLOW)]),
+            "steward",
+            "ssn",
+            "alter",
+            false,
+        ),
+        (
+            "column_alter_star_and_wildcard_and_excludes (excludes email)",
+            column_bundle(&[(r#"{"values":["ssn"],"isExcludes":true}"#, STEWARD_ALLOW)]),
+            "steward",
+            "email",
+            "alter",
+            true,
+        ),
+        // column_alter_deny_beats_allow_and_is_column_scoped:
+        // a column deny beats the allow.
+        (
+            "column_alter_deny_beats_allow_and_is_column_scoped (deny ssn, ssn)",
+            column_bundle(&[allow_all, (r#"{"values":["ssn"]}"#, STEWARD_DENY)]),
+            "steward",
+            "ssn",
+            "alter",
+            false,
+        ),
+        // A deny on another column does not deny this one.
+        (
+            "column_alter_deny_beats_allow_and_is_column_scoped (deny ssn, email)",
+            column_bundle(&[allow_all, (r#"{"values":["ssn"]}"#, STEWARD_DENY)]),
+            "steward",
+            "email",
+            "alter",
+            true,
+        ),
+        (
+            "column_alter_deny_beats_allow_and_is_column_scoped (deny star, ssn)",
+            column_bundle(&[allow_all, (r#"{"values":["*"]}"#, STEWARD_DENY)]),
+            "steward",
+            "ssn",
+            "alter",
+            false,
+        ),
+        (
+            "column_alter_deny_beats_allow_and_is_column_scoped (deny star, email)",
+            column_bundle(&[allow_all, (r#"{"values":["*"]}"#, STEWARD_DENY)]),
+            "steward",
+            "email",
+            "alter",
+            false,
+        ),
+        // column_alter_conditional_allow_is_ignored_and_no_column_resource_matches_all:
+        // a condition SQE cannot evaluate grants nothing.
+        (
+            "column_alter_conditional_allow_is_ignored_and_no_column_resource_matches_all (condition)",
+            column_bundle(&[(
+                r#"{"values":["ssn"]}"#,
+                r#""policyItems":[{"users":["steward"],"accesses":[{"type":"alter","isAllowed":true}],
+           "conditions":[{"type":"ip-range","values":["10.0.0.0/8"]}]}]"#,
+            )]),
+            "steward",
+            "ssn",
+            "alter",
+            false,
+        ),
+        (
+            "column_alter_conditional_allow_is_ignored_and_no_column_resource_matches_all (no column, ssn)",
+            column_bundle(&[("", STEWARD_ALLOW)]),
+            "steward",
+            "ssn",
+            "alter",
+            true,
+        ),
+        (
+            "column_alter_conditional_allow_is_ignored_and_no_column_resource_matches_all (no column, email)",
+            column_bundle(&[("", STEWARD_ALLOW)]),
+            "steward",
+            "email",
+            "alter",
+            true,
+        ),
+        // a_deny_on_all_denies_apply_tag: a deny item's `all` narrows apply_tag too.
+        (
+            "a_deny_on_all_denies_apply_tag (ssn)",
+            apply_tag_deny_ssn(),
+            "steward",
+            "ssn",
+            "apply_tag",
+            false,
+        ),
+        (
+            "a_deny_on_all_denies_apply_tag (email)",
+            apply_tag_deny_ssn(),
+            "steward",
+            "email",
+            "apply_tag",
+            true,
+        ),
+        // An allow exception's `all` carves the user out as well.
+        (
+            "a_deny_on_all_denies_apply_tag (allow exception)",
+            column_bundle(&[(
+                r#"{"values":["*"]}"#,
+                r#""policyItems":[{"users":["steward"],"accesses":[{"type":"apply_tag","isAllowed":true}]}],
+           "allowExceptions":[{"users":["steward"],"accesses":[{"type":"all","isAllowed":true}]}]"#,
+            )]),
+            "steward",
+            "ssn",
+            "apply_tag",
+            false,
+        ),
+        // remove_tag_comes_only_from_an_item_naming_it
+        (
+            "remove_tag_comes_only_from_an_item_naming_it (remove_tag)",
+            remove_tag_bundle("remove_tag"),
+            "steward",
+            "ssn",
+            "remove_tag",
+            true,
+        ),
+        (
+            "remove_tag_comes_only_from_an_item_naming_it (all)",
+            remove_tag_bundle("all"),
+            "steward",
+            "ssn",
+            "remove_tag",
+            false,
+        ),
+        (
+            "remove_tag_comes_only_from_an_item_naming_it (apply_tag)",
+            remove_tag_bundle("apply_tag"),
+            "steward",
+            "ssn",
+            "remove_tag",
+            false,
+        ),
+        (
+            "remove_tag_comes_only_from_an_item_naming_it (alter)",
+            remove_tag_bundle("alter"),
+            "steward",
+            "ssn",
+            "remove_tag",
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, bundle, name, column, access, want) in cases {
+        let got = access_grants_column_type(
+            &bundle,
+            &user(name, &[]),
+            "lake.sales",
+            "orders",
+            column,
+            access,
+            true,
+        );
+        if got != want {
+            failures.push(format!("{label}: got {got}, want {want}"));
+        }
+    }
+    // column_alter_allow_covers_that_column_only: the table-level check still
+    // refuses a column-scoped grant.
+    if access_grants_table_type(
+        &ssn_allow(),
+        &user("steward", &[]),
+        "lake.sales",
         "orders",
-        "glue.other",
-        false,
-    );
-    assert!(!crate::plan_rewriter::policy_denies_all(&policy));
+        "alter",
+        true,
+    ) {
+        failures.push(
+            "column_alter_allow_covers_that_column_only: table-level alter granted by a column-scoped grant"
+                .to_string(),
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -1576,14 +1786,89 @@ fn a_conditional_mask_item_restricts_the_column() {
 }
 
 #[test]
-fn a_conditional_tag_mask_item_makes_the_tag_unmappable() {
-    let mut sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items[0].conditions =
-        vec![serde_json::json!({"type": "ip-range", "values": ["10.0.0.0/8"]})];
-    let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
-    let (masks, _, unmappable) = resolve_tag_policies(&sp, &user("bob", &["engineer"]), &tags);
-    assert!(!masks.contains_key("PII"));
-    assert!(unmappable.contains("PII"));
+fn tag_mask_mapping_outcomes() {
+    type Mutate = fn(&mut ServicePolicies);
+    // (label, mutate TAG_BUNDLE's PII mask item, stored as Custom with this
+    //  template; None: the tag is unmappable, fail-closed, and yields no mask)
+    let cases: [(&str, Mutate, Option<&str>); 4] = [
+        (
+            "a_conditional_tag_mask_item_makes_the_tag_unmappable",
+            |sp| {
+                sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items[0]
+                    .conditions =
+                    vec![serde_json::json!({"type": "ip-range", "values": ["10.0.0.0/8"]})];
+            },
+            None,
+        ),
+        // A CUSTOM tag mask with no value_expr must remain unmappable
+        // (fail-closed): there is nothing to substitute, so the column must
+        // be restricted.
+        (
+            "custom_tag_mask_no_value_expr_is_unmappable",
+            |sp| {
+                let mi = &mut sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items
+                    [0]
+                .data_mask_info;
+                mi.data_mask_type = "CUSTOM".to_string();
+                mi.value_expr = None; // no template
+            },
+            None,
+        ),
+        // A CUSTOM tag mask with a value_expr must be stored as
+        // `TagMaskSpec::Custom` (not unmappable). The rewriter performs `{col}`
+        // substitution at merge time; the template is stored verbatim.
+        (
+            "custom_tag_mask_stored_as_custom_spec",
+            |sp| {
+                let mi = &mut sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items
+                    [0]
+                .data_mask_info;
+                mi.data_mask_type = "CUSTOM".to_string();
+                mi.value_expr = Some("concat('x', {col})".to_string());
+            },
+            Some("concat('x', {col})"),
+        ),
+        // An unsupported tag mask type must be reported as unmappable (not
+        // silently skipped) so the rewriter restricts the column (fail-closed).
+        (
+            "unsupported_tag_mask_is_unmappable",
+            |sp| {
+                sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items[0]
+                    .data_mask_info
+                    .data_mask_type = "MASK_FUTURE_UNSUPPORTED".to_string();
+            },
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, mutate, custom) in cases {
+        let mut sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
+        mutate(&mut sp);
+        let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
+        let (masks, _, unmappable) = resolve_tag_policies(&sp, &user("bob", &["engineer"]), &tags);
+        match custom {
+            None => {
+                if masks.contains_key("PII") {
+                    failures.push(format!("{label}: produced a mask, want none"));
+                }
+                if !unmappable.contains("PII") {
+                    failures.push(format!("{label}: PII not marked unmappable"));
+                }
+            }
+            Some(want) => {
+                if unmappable.contains("PII") {
+                    failures.push(format!("{label}: PII must NOT be unmappable"));
+                }
+                match masks.get("PII") {
+                    Some(TagMaskSpec::Custom(template)) if template == want => {}
+                    other => failures.push(format!(
+                        "{label}: want TagMaskSpec::Custom({want:?}) verbatim, got {other:?}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -1667,74 +1952,92 @@ fn schedule_bounds_are_read_in_the_schedule_time_zone() {
 // --- map_mask arm tests ---
 
 #[test]
-fn maps_show_last_4() {
-    let info = DataMaskInfo {
-        data_mask_type: "MASK_SHOW_LAST_4".into(),
-        ..Default::default()
-    };
-    match map_mask(&info, "ssn", &SessionIdentity::default()) {
-        Ok(Some(MaskType::PartialMask {
-            show_last: 4,
-            show_first: 0,
-            ..
-        })) => {}
-        other => panic!("expected show-last-4 PartialMask, got {other:?}"),
+fn map_mask_known_types() {
+    #[derive(Clone, Copy)]
+    enum Want {
+        ShowLast4,
+        ShowFirst4,
+        /// Hive default chars, nothing shown.
+        FullMask,
+        DateShowYear,
+        Err,
     }
-}
-
-#[test]
-fn maps_show_first_4() {
-    let info = DataMaskInfo {
-        data_mask_type: "MASK_SHOW_FIRST_4".into(),
-        ..Default::default()
-    };
-    assert!(matches!(
-        map_mask(&info, "ssn", &SessionIdentity::default()),
-        Ok(Some(MaskType::PartialMask {
-            show_first: 4,
-            show_last: 0,
-            ..
-        }))
-    ));
-}
-
-#[test]
-fn maps_full_mask_uses_hive_default_chars() {
-    let info = DataMaskInfo {
-        data_mask_type: "MASK".into(),
-        ..Default::default()
-    };
-    match map_mask(&info, "name", &SessionIdentity::default()) {
-        Ok(Some(MaskType::PartialMask {
-            upper: 'X',
-            lower: 'x',
-            digit: 'n',
-            show_first: 0,
-            show_last: 0,
-        })) => {}
-        other => panic!("got {other:?}"),
+    // (label, dataMaskType, column, want)
+    let cases = [
+        (
+            "maps_show_last_4",
+            "MASK_SHOW_LAST_4",
+            "ssn",
+            Want::ShowLast4,
+        ),
+        (
+            "maps_show_first_4",
+            "MASK_SHOW_FIRST_4",
+            "ssn",
+            Want::ShowFirst4,
+        ),
+        (
+            "maps_full_mask_uses_hive_default_chars",
+            "MASK",
+            "name",
+            Want::FullMask,
+        ),
+        (
+            "maps_date_show_year",
+            "MASK_DATE_SHOW_YEAR",
+            "hired_at",
+            Want::DateShowYear,
+        ),
+        (
+            "truly_unknown_mask_is_err",
+            "MASK_FUTURE_UNSUPPORTED",
+            "x",
+            Want::Err,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, mask_type, column, want) in cases {
+        let info = DataMaskInfo {
+            data_mask_type: mask_type.into(),
+            ..Default::default()
+        };
+        let got = map_mask(&info, column, &SessionIdentity::default());
+        let ok = match (want, &got) {
+            (
+                Want::ShowLast4,
+                Ok(Some(MaskType::PartialMask {
+                    show_last: 4,
+                    show_first: 0,
+                    ..
+                })),
+            ) => true,
+            (
+                Want::ShowFirst4,
+                Ok(Some(MaskType::PartialMask {
+                    show_first: 4,
+                    show_last: 0,
+                    ..
+                })),
+            ) => true,
+            (
+                Want::FullMask,
+                Ok(Some(MaskType::PartialMask {
+                    upper: 'X',
+                    lower: 'x',
+                    digit: 'n',
+                    show_first: 0,
+                    show_last: 0,
+                })),
+            ) => true,
+            (Want::DateShowYear, Ok(Some(MaskType::DateShowYear))) => true,
+            (Want::Err, Err(_)) => true,
+            _ => false,
+        };
+        if !ok {
+            failures.push(format!("{label}: got {got:?}"));
+        }
     }
-}
-
-#[test]
-fn maps_date_show_year() {
-    let info = DataMaskInfo {
-        data_mask_type: "MASK_DATE_SHOW_YEAR".into(),
-        ..Default::default()
-    };
-    assert!(matches!(
-        map_mask(&info, "hired_at", &SessionIdentity::default()),
-        Ok(Some(MaskType::DateShowYear))
-    ));
-}
-
-#[test]
-fn truly_unknown_mask_is_err() {
-    let info = DataMaskInfo {
-        data_mask_type: "MASK_FUTURE_UNSUPPORTED".into(),
-        ..Default::default()
-    };
-    assert!(map_mask(&info, "x", &SessionIdentity::default()).is_err());
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 // --- tagPolicies tests ---
@@ -1773,28 +2076,86 @@ const TAG_BUNDLE: &str = r#"{
 }"#;
 
 #[test]
-fn tag_mask_resolved_for_matching_role() {
-    let sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
-    let id = user("bob", &["engineer"]);
-    let (masks, filters, unmappable) = resolve_tag_policies(&sp, &id, &tags);
-    // tag PII -> a PartialMask (MASK_SHOW_LAST_4) for engineer, wrapped in TagMaskSpec::Ready
-    assert!(masks.contains_key("PII"));
-    assert!(
-        matches!(
-            masks.get("PII"),
-            Some(TagMaskSpec::Ready(crate::MaskType::PartialMask {
-                show_last: 4,
-                ..
-            }))
+fn resolve_tag_policies_by_user_and_tags() {
+    enum Want {
+        /// tag PII -> a PartialMask (MASK_SHOW_LAST_4) for engineer, wrapped
+        /// in TagMaskSpec::Ready, and nothing unmappable.
+        PiiShowLast4,
+        NoMasks,
+        /// One (tag, Expr) row filter.
+        OneFilter,
+        /// No masks, no filters, nothing unmappable.
+        AllEmpty,
+    }
+    // (label, user, roles, tags, want)
+    let cases: [(&str, &str, &[&str], &[&str], Want); 4] = [
+        (
+            "tag_mask_resolved_for_matching_role",
+            "bob",
+            &["engineer"],
+            &["PII"],
+            Want::PiiShowLast4,
         ),
-        "supported mask must be wrapped in TagMaskSpec::Ready"
-    );
-    assert!(
-        unmappable.is_empty(),
-        "supported mask must not be unmappable"
-    );
-    let _ = filters; // not the focus of this test
+        (
+            "tag_mask_not_resolved_for_other_role",
+            "x",
+            &["other"],
+            &["PII"],
+            Want::NoMasks,
+        ),
+        (
+            "tag_row_filter_resolved",
+            "a",
+            &["analyst"],
+            &["RESTRICTED"],
+            Want::OneFilter,
+        ),
+        ("untagged_yields_nothing", "", &[], &[], Want::AllEmpty),
+    ];
+    let mut failures = Vec::new();
+    for (label, name, roles, tag_names, want) in cases {
+        let sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
+        let tags: HashSet<String> = tag_names.iter().map(|t| t.to_string()).collect();
+        let id = user(name, roles);
+        let (masks, filters, unmappable) = resolve_tag_policies(&sp, &id, &tags);
+        match want {
+            Want::PiiShowLast4 => {
+                if !masks.contains_key("PII") {
+                    failures.push(format!("{label}: no PII mask"));
+                }
+                if !matches!(
+                    masks.get("PII"),
+                    Some(TagMaskSpec::Ready(crate::MaskType::PartialMask {
+                        show_last: 4,
+                        ..
+                    }))
+                ) {
+                    failures.push(format!(
+                        "{label}: supported mask must be wrapped in TagMaskSpec::Ready"
+                    ));
+                }
+                if !unmappable.is_empty() {
+                    failures.push(format!("{label}: supported mask must not be unmappable"));
+                }
+            }
+            Want::NoMasks => {
+                if !masks.is_empty() {
+                    failures.push(format!("{label}: want no masks"));
+                }
+            }
+            Want::OneFilter => {
+                if filters.len() != 1 {
+                    failures.push(format!("{label}: got {} filters, want 1", filters.len()));
+                }
+            }
+            Want::AllEmpty => {
+                if !(masks.is_empty() && filters.is_empty() && unmappable.is_empty()) {
+                    failures.push(format!("{label}: want masks, filters, unmappable empty"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -1820,24 +2181,6 @@ fn first_matching_tag_mask_item_wins() {
         ),
         "the first matching item (MASK_SHOW_LAST_4) decides, not the later MASK_NULL"
     );
-}
-
-#[test]
-fn tag_mask_not_resolved_for_other_role() {
-    let sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
-    let id = user("x", &["other"]);
-    let (masks, _f, _u) = resolve_tag_policies(&sp, &id, &tags);
-    assert!(masks.is_empty());
-}
-
-#[test]
-fn tag_row_filter_resolved() {
-    let sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    let tags: HashSet<String> = ["RESTRICTED".to_string()].into_iter().collect();
-    let id = user("a", &["analyst"]);
-    let (_m, filters, _u) = resolve_tag_policies(&sp, &id, &tags);
-    assert_eq!(filters.len(), 1); // one (tag, Expr) row filter
 }
 
 /// Group-bound tag items must match on the session's groups: dropping
@@ -1870,85 +2213,6 @@ fn tag_policies_match_on_groups() {
         Some(TagMaskSpec::Ready(crate::MaskType::Nullify))
     ));
     assert_eq!(filters.len(), 1);
-}
-
-#[test]
-fn untagged_yields_nothing() {
-    let sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    let tags: HashSet<String> = HashSet::new();
-    let id = user("", &[]);
-    let (m, f, u) = resolve_tag_policies(&sp, &id, &tags);
-    assert!(m.is_empty() && f.is_empty() && u.is_empty());
-}
-
-/// An unsupported tag mask type must be reported as unmappable (not silently
-/// skipped) so the rewriter restricts the column (fail-closed).
-#[test]
-fn unsupported_tag_mask_is_unmappable() {
-    let mut sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items[0]
-        .data_mask_info
-        .data_mask_type = "MASK_FUTURE_UNSUPPORTED".to_string();
-    let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
-    let id = user("bob", &["engineer"]);
-    let (masks, _f, unmappable) = resolve_tag_policies(&sp, &id, &tags);
-    assert!(
-        !masks.contains_key("PII"),
-        "unsupported mask must not produce a mask"
-    );
-    assert!(
-        unmappable.contains("PII"),
-        "unsupported mask must mark tag unmappable"
-    );
-}
-
-/// A CUSTOM tag mask with a value_expr must be stored as `TagMaskSpec::Custom`
-/// (not unmappable). The rewriter performs `{col}` substitution at merge time.
-#[test]
-fn custom_tag_mask_stored_as_custom_spec() {
-    let mut sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    let mi =
-        &mut sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items[0].data_mask_info;
-    mi.data_mask_type = "CUSTOM".to_string();
-    mi.value_expr = Some("concat('x', {col})".to_string());
-    let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
-    let id = user("bob", &["engineer"]);
-    let (masks, _f, unmappable) = resolve_tag_policies(&sp, &id, &tags);
-    assert!(
-        !unmappable.contains("PII"),
-        "CUSTOM tag with value_expr must NOT be unmappable"
-    );
-    match masks.get("PII") {
-        Some(TagMaskSpec::Custom(template)) => {
-            assert_eq!(
-                template, "concat('x', {col})",
-                "template must be stored verbatim"
-            );
-        }
-        other => panic!("expected TagMaskSpec::Custom for PII, got {:?}", other),
-    }
-}
-
-/// A CUSTOM tag mask with no value_expr must remain unmappable (fail-closed):
-/// there is nothing to substitute, so the column must be restricted.
-#[test]
-fn custom_tag_mask_no_value_expr_is_unmappable() {
-    let mut sp: ServicePolicies = serde_json::from_str(TAG_BUNDLE).unwrap();
-    let mi =
-        &mut sp.tag_policies.as_mut().unwrap().policies[0].data_mask_policy_items[0].data_mask_info;
-    mi.data_mask_type = "CUSTOM".to_string();
-    mi.value_expr = None; // no template
-    let tags: HashSet<String> = ["PII".to_string()].into_iter().collect();
-    let id = user("bob", &["engineer"]);
-    let (masks, _f, unmappable) = resolve_tag_policies(&sp, &id, &tags);
-    assert!(
-        !masks.contains_key("PII"),
-        "CUSTOM mask with no value_expr must not produce a spec"
-    );
-    assert!(
-        unmappable.contains("PII"),
-        "CUSTOM mask with no value_expr must be unmappable (fail-closed)"
-    );
 }
 
 // --- tagPolicies live-sample validation (HIGH-tagpolicies-shape-unvalidated) ---

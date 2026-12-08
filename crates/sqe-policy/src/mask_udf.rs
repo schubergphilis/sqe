@@ -225,38 +225,65 @@ mod tests {
     // ---- pure-fn tests -------------------------------------------------------
 
     #[test]
-    fn show_last_4_on_ssn() {
-        // MASK_SHOW_LAST_4 template: mask upper/lower/digit all to 'x', keep
-        // punctuation + last 4.
-        assert_eq!(mask_str("111-11-1111", 0, 4, 'x', 'x', 'x'), "xxx-xx-1111");
-    }
-
-    #[test]
-    fn show_first_4() {
-        assert_eq!(mask_str("abcdefgh", 4, 0, 'x', 'x', 'x'), "abcdxxxx");
-    }
-
-    #[test]
-    fn full_mask_hive_defaults() {
-        // MASK template: Hive defaults upper->X, lower->x, digit->n,
-        // punctuation kept. "Ab9-z" -> "Xxn-x".
-        assert_eq!(mask_str("Ab9-z", 0, 0, 'X', 'x', 'n'), "Xxn-x");
-    }
-
-    #[test]
-    fn show_n_longer_than_string_keeps_all() {
-        assert_eq!(mask_str("ab", 0, 4, 'x', 'x', 'x'), "ab");
-    }
-
-    #[test]
-    fn empty_string() {
-        assert_eq!(mask_str("", 0, 4, 'x', 'x', 'x'), "");
-    }
-
-    #[test]
-    fn overlap_first_and_last_all_shown() {
-        // show_first 2 + show_last 2 on a 3-char string => all shown.
-        assert_eq!(mask_str("abc", 2, 2, 'x', 'x', 'x'), "abc");
+    fn mask_str_cases() {
+        // (label, input, show_first, show_last, upper, lower, digit, want)
+        let cases: [(&str, &str, usize, usize, char, char, char, &str); 6] = [
+            // MASK_SHOW_LAST_4 template: mask upper/lower/digit all to 'x',
+            // keep punctuation + last 4.
+            (
+                "show_last_4_on_ssn",
+                "111-11-1111",
+                0,
+                4,
+                'x',
+                'x',
+                'x',
+                "xxx-xx-1111",
+            ),
+            ("show_first_4", "abcdefgh", 4, 0, 'x', 'x', 'x', "abcdxxxx"),
+            // MASK template: Hive defaults upper->X, lower->x, digit->n,
+            // punctuation kept. "Ab9-z" -> "Xxn-x".
+            (
+                "full_mask_hive_defaults",
+                "Ab9-z",
+                0,
+                0,
+                'X',
+                'x',
+                'n',
+                "Xxn-x",
+            ),
+            (
+                "show_n_longer_than_string_keeps_all",
+                "ab",
+                0,
+                4,
+                'x',
+                'x',
+                'x',
+                "ab",
+            ),
+            ("empty_string", "", 0, 4, 'x', 'x', 'x', ""),
+            // show_first 2 + show_last 2 on a 3-char string => all shown.
+            (
+                "overlap_first_and_last_all_shown",
+                "abc",
+                2,
+                2,
+                'x',
+                'x',
+                'x',
+                "abc",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, first, last, upper, lower, digit, want) in cases {
+            let got = mask_str(input, first, last, upper, lower, digit);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

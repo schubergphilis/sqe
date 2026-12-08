@@ -359,56 +359,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_same_mask_from_two_sources_is_allowed() {
-        run(
-            stub(Some(vec![eng()])),
-            tags(&[]),
-            tags(&[("amount", &["hash"])]),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_new_row_filter_conflict_is_refused() {
-        let err = run(
-            stub(Some(vec![eng()])),
-            tags(&[]),
-            tags(&[("region", &["f"])]),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        // The portal's governance_service.py matches this phrase.
-        let want = "it would create a row filter conflict on c.ac.orders (one row filter";
-        assert!(
-            err.contains(&format!("tag change refused: {want}")),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_principal_the_tag_does_not_bind_is_allowed() {
+    async fn tag_conflict_guard_allowed_cases() {
         let mut other = eng();
         other.roles = vec!["analyst".into()];
-        run(
-            stub(Some(vec![other])),
-            tags(&[]),
-            tags(&[("amount", &["null"])]),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_existing_conflict_does_not_block_an_unrelated_tag() {
-        run(
-            stub(Some(vec![eng()])),
-            tags(&[("amount", &["null"])]),
-            tags(&[("amount", &["null"]), ("note", &["hash"])]),
-        )
-        .await
-        .unwrap();
+        // (label, store, catalog scope, before, after)
+        let cases: Vec<(&str, Arc<Stub>, Option<&str>, ColumnTagKeys, ColumnTagKeys)> = vec![
+            (
+                "the_same_mask_from_two_sources_is_allowed",
+                stub(Some(vec![eng()])),
+                None,
+                tags(&[]),
+                tags(&[("amount", &["hash"])]),
+            ),
+            (
+                "a_principal_the_tag_does_not_bind_is_allowed",
+                stub(Some(vec![other])),
+                None,
+                tags(&[]),
+                tags(&[("amount", &["null"])]),
+            ),
+            (
+                "an_existing_conflict_does_not_block_an_unrelated_tag",
+                stub(Some(vec![eng()])),
+                None,
+                tags(&[("amount", &["null"])]),
+                tags(&[("amount", &["null"]), ("note", &["hash"])]),
+            ),
+            (
+                "a_store_that_cannot_list_principals_allows",
+                stub(None),
+                None,
+                tags(&[]),
+                tags(&[("amount", &["null"])]),
+            ),
+            (
+                "another_catalogs_scoped_tag_policy_is_not_applied",
+                scoped(),
+                Some("d"),
+                tags(&[]),
+                tags(&[("amount", &["x"])]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, store, catalog, before, after) in cases {
+            let mut g = guard(store);
+            if let Some(c) = catalog {
+                g = g.with_catalog(c.into());
+            }
+            if let Err(e) = g.check(&before, &after).await {
+                failures.push(format!("{label}: refused: {e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
@@ -459,22 +461,6 @@ mod tests {
         assert!(asked.contains("x") && asked.contains("c.x"), "{asked:?}");
     }
 
-    #[tokio::test]
-    async fn another_catalogs_scoped_tag_policy_is_not_applied() {
-        guard(scoped())
-            .with_catalog("d".into())
-            .check(&tags(&[]), &tags(&[("amount", &["x"])]))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_store_that_cannot_list_principals_allows() {
-        run(stub(None), tags(&[]), tags(&[("amount", &["null"])]))
-            .await
-            .unwrap();
-    }
-
     async fn run_under(precedence: MaskPrecedence, after: ColumnTagKeys) -> sqe_core::Result<()> {
         guard(stub(Some(vec![eng()])))
             .with_precedence(precedence)
@@ -500,6 +486,15 @@ mod tests {
                 "{precedence:?}: {err}"
             );
             assert!(!err.contains("mask_precedence"), "{precedence:?}: {err}");
+            if precedence == MaskPrecedence::Refuse {
+                // a_new_row_filter_conflict_is_refused: the portal's
+                // governance_service.py matches this phrase.
+                let want = "it would create a row filter conflict on c.ac.orders (one row filter";
+                assert!(
+                    err.contains(&format!("tag change refused: {want}")),
+                    "{err}"
+                );
+            }
         }
     }
 

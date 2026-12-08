@@ -59,26 +59,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn noop_returns_known_empty() {
+    fn noop_tag_source_returns_known_empty() {
         let s = NoopTagSource;
-        // Some(empty) = "known: no tags", NOT None (unknown). A missing tag
-        // source must never fail closed.
-        let got = s.column_tags(Some("cat"), &["ns1".into(), "ns2".into()], "t");
-        assert_eq!(got, Some(HashMap::new()));
-    }
-
-    #[test]
-    fn noop_with_none_catalog_returns_known_empty() {
-        let s = NoopTagSource;
-        assert_eq!(
-            s.column_tags(None, &["ns".into()], "tbl"),
-            Some(HashMap::new())
-        );
-    }
-
-    #[test]
-    fn noop_with_empty_namespace_returns_known_empty() {
-        let s = NoopTagSource;
-        assert_eq!(s.column_tags(Some("cat"), &[], "tbl"), Some(HashMap::new()));
+        // (label, catalog, namespace, table)
+        let cases: [(&str, Option<&str>, Vec<String>, &str); 3] = [
+            (
+                "noop_returns_known_empty",
+                Some("cat"),
+                vec!["ns1".into(), "ns2".into()],
+                "t",
+            ),
+            (
+                "noop_with_none_catalog_returns_known_empty",
+                None,
+                vec!["ns".into()],
+                "tbl",
+            ),
+            (
+                "noop_with_empty_namespace_returns_known_empty",
+                Some("cat"),
+                vec![],
+                "tbl",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, catalog, namespace, table) in cases {
+            // Some(empty) = "known: no tags", NOT None (unknown). A missing tag
+            // source must never fail closed.
+            let got = s.column_tags(catalog, &namespace, table);
+            if got != Some(HashMap::new()) {
+                failures.push(format!("{label}: got {got:?}, want Some({{}})"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

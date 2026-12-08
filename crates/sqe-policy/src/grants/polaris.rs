@@ -858,51 +858,63 @@ mod tests {
     // ── Existing tests (do not remove) ───────────────────────────────
 
     #[test]
-    fn map_select_to_table_read_data() {
-        let (priv_name, res_type) = map_sql_to_polaris_privilege("SELECT");
-        assert_eq!(priv_name, "TABLE_READ_DATA");
-        assert_eq!(res_type, "table");
-    }
-
-    #[test]
-    fn map_insert_to_table_write_data() {
-        let (priv_name, res_type) = map_sql_to_polaris_privilege("INSERT");
-        assert_eq!(priv_name, "TABLE_WRITE_DATA");
-        assert_eq!(res_type, "table");
-    }
-
-    #[test]
-    fn map_all_to_catalog_manage_content() {
-        let (priv_name, res_type) = map_sql_to_polaris_privilege("ALL");
-        assert_eq!(priv_name, "CATALOG_MANAGE_CONTENT");
-        assert_eq!(res_type, "catalog");
-    }
-
-    #[test]
-    fn map_usage_to_namespace_list() {
-        let (priv_name, res_type) = map_sql_to_polaris_privilege("USAGE");
-        assert_eq!(priv_name, "NAMESPACE_LIST");
-        assert_eq!(res_type, "namespace");
-    }
-
-    #[test]
-    fn map_create_schema_to_namespace_create() {
-        let (priv_name, res_type) = map_sql_to_polaris_privilege("CREATE SCHEMA");
-        assert_eq!(priv_name, "NAMESPACE_CREATE");
-        assert_eq!(res_type, "catalog");
-    }
-
-    #[test]
-    fn passthrough_polaris_native_privilege() {
-        let (priv_name, res_type) = map_sql_to_polaris_privilege("TABLE_WRITE_PROPERTIES");
-        assert_eq!(priv_name, "TABLE_WRITE_PROPERTIES");
-        assert_eq!(res_type, "table");
-    }
-
-    #[test]
-    fn map_is_case_insensitive() {
-        let (priv_name, _) = map_sql_to_polaris_privilege("select");
-        assert_eq!(priv_name.as_str(), "TABLE_READ_DATA");
+    fn map_sql_to_polaris_privilege_table() {
+        // (label, sql privilege, polaris privilege, resource type; None: only
+        // the privilege name is asserted)
+        let cases: [(&str, &str, &str, Option<&str>); 7] = [
+            (
+                "map_select_to_table_read_data",
+                "SELECT",
+                "TABLE_READ_DATA",
+                Some("table"),
+            ),
+            (
+                "map_insert_to_table_write_data",
+                "INSERT",
+                "TABLE_WRITE_DATA",
+                Some("table"),
+            ),
+            (
+                "map_all_to_catalog_manage_content",
+                "ALL",
+                "CATALOG_MANAGE_CONTENT",
+                Some("catalog"),
+            ),
+            (
+                "map_usage_to_namespace_list",
+                "USAGE",
+                "NAMESPACE_LIST",
+                Some("namespace"),
+            ),
+            (
+                "map_create_schema_to_namespace_create",
+                "CREATE SCHEMA",
+                "NAMESPACE_CREATE",
+                Some("catalog"),
+            ),
+            (
+                "passthrough_polaris_native_privilege",
+                "TABLE_WRITE_PROPERTIES",
+                "TABLE_WRITE_PROPERTIES",
+                Some("table"),
+            ),
+            ("map_is_case_insensitive", "select", "TABLE_READ_DATA", None),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want_priv, want_res) in cases {
+            let (priv_name, res_type) = map_sql_to_polaris_privilege(sql);
+            if priv_name != want_priv {
+                failures.push(format!(
+                    "{label}: privilege {priv_name:?}, want {want_priv:?}"
+                ));
+            }
+            if let Some(want_res) = want_res {
+                if res_type != want_res {
+                    failures.push(format!("{label}: resource {res_type:?}, want {want_res:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── New Task 4 tests ─────────────────────────────────────────────
@@ -914,22 +926,37 @@ mod tests {
     }
 
     #[test]
-    fn format_polaris_resource_full() {
-        let result =
-            format_polaris_resource("warehouse", Some(&["ns".to_string()]), Some("orders"));
-        assert_eq!(result, "warehouse.ns.orders");
-    }
-
-    #[test]
-    fn format_polaris_resource_catalog_only() {
-        let result = format_polaris_resource("warehouse", None, None);
-        assert_eq!(result, "warehouse");
-    }
-
-    #[test]
-    fn format_polaris_resource_namespace_only() {
-        let result = format_polaris_resource("warehouse", Some(&["ns".to_string()]), None);
-        assert_eq!(result, "warehouse.ns");
+    fn format_polaris_resource_table() {
+        let ns = ["ns".to_string()];
+        // (label, namespace, table, want)
+        let cases: [(&str, Option<&[String]>, Option<&str>, &str); 3] = [
+            (
+                "format_polaris_resource_full",
+                Some(&ns),
+                Some("orders"),
+                "warehouse.ns.orders",
+            ),
+            (
+                "format_polaris_resource_catalog_only",
+                None,
+                None,
+                "warehouse",
+            ),
+            (
+                "format_polaris_resource_namespace_only",
+                Some(&ns),
+                None,
+                "warehouse.ns",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, namespace, table, want) in cases {
+            let got = format_polaris_resource("warehouse", namespace, table);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1031,29 +1058,70 @@ mod tests {
     // ── validate_url_identifier ──────────────────────────────────────
 
     #[test]
-    fn validate_identifier_accepts_alphanumeric_and_punctuation() {
-        assert!(validate_url_identifier("analysts", "role").is_ok());
-        assert!(validate_url_identifier("SG-Risk", "role").is_ok());
-        assert!(validate_url_identifier("jacob.verhoeks", "user").is_ok());
-        assert!(validate_url_identifier("data_eng", "role").is_ok());
-    }
-
-    #[test]
-    fn validate_identifier_rejects_empty_string() {
-        let err = validate_url_identifier("", "catalog").unwrap_err();
-        assert!(err.error_code() == sqe_core::SqeErrorCode::ExecutionFailed);
-    }
-
-    #[test]
-    fn validate_identifier_rejects_path_separators_and_control() {
-        for bad in &[
+    fn validate_url_identifier_table() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Want {
+            Ok,
+            /// Err with code ExecutionFailed.
+            ErrExecutionFailed,
+            /// Any Err.
+            Err,
+        }
+        // (label, value, kind, want)
+        let mut cases: Vec<(String, &str, &str, Want)> = vec![
+            (
+                "validate_identifier_accepts_alphanumeric_and_punctuation (analysts)".into(),
+                "analysts",
+                "role",
+                Want::Ok,
+            ),
+            (
+                "validate_identifier_accepts_alphanumeric_and_punctuation (SG-Risk)".into(),
+                "SG-Risk",
+                "role",
+                Want::Ok,
+            ),
+            (
+                "validate_identifier_accepts_alphanumeric_and_punctuation (jacob.verhoeks)".into(),
+                "jacob.verhoeks",
+                "user",
+                Want::Ok,
+            ),
+            (
+                "validate_identifier_accepts_alphanumeric_and_punctuation (data_eng)".into(),
+                "data_eng",
+                "role",
+                Want::Ok,
+            ),
+            (
+                "validate_identifier_rejects_empty_string".into(),
+                "",
+                "catalog",
+                Want::ErrExecutionFailed,
+            ),
+        ];
+        for bad in [
             "foo/bar", "foo\\bar", "foo?q", "foo#frag", "foo%20", "foo bar", "foo\nbar",
         ] {
-            assert!(
-                validate_url_identifier(bad, "catalog").is_err(),
-                "expected {bad:?} to be rejected"
-            );
+            cases.push((
+                format!("validate_identifier_rejects_path_separators_and_control ({bad:?})"),
+                bad,
+                "catalog",
+                Want::Err,
+            ));
         }
+        let mut failures = Vec::new();
+        for (label, value, kind, want) in cases {
+            match (validate_url_identifier(value, kind), want) {
+                (Ok(_), Want::Ok) => {}
+                (Err(e), Want::ErrExecutionFailed)
+                    if e.error_code() == sqe_core::SqeErrorCode::ExecutionFailed => {}
+                (Err(_), Want::Err) => {}
+                (Ok(_), _) => failures.push(format!("{label}: accepted, want rejection")),
+                (Err(_), _) => failures.push(format!("{label}: wrong outcome")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── check_access fail-closed (C1 regression guard) ───────────────

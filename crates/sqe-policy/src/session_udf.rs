@@ -474,9 +474,37 @@ mod tests {
     }
 
     #[test]
-    fn test_current_user_volatility_immutable() {
-        let func = CurrentUserFunc::new(alice_identity());
-        assert_eq!(func.signature().volatility, Volatility::Immutable);
+    fn session_udfs_are_immutable() {
+        let cases: Vec<(&str, Box<dyn ScalarUDFImpl>)> = vec![
+            (
+                "test_current_user_volatility_immutable",
+                Box::new(CurrentUserFunc::new(alice_identity())),
+            ),
+            (
+                "test_is_role_in_session_volatility_immutable",
+                Box::new(IsRoleInSessionFunc::new(alice_identity())),
+            ),
+            (
+                "test_current_available_roles_volatility_immutable",
+                Box::new(CurrentAvailableRolesFunc::new(alice_identity())),
+            ),
+            (
+                "test_current_database_volatility_immutable",
+                Box::new(CurrentDatabaseFunc::new(alice_identity())),
+            ),
+            (
+                "test_current_schema_volatility_immutable",
+                Box::new(CurrentSchemaFunc::new(alice_identity())),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, func) in cases {
+            let got = func.signature().volatility;
+            if got != Volatility::Immutable {
+                failures.push(format!("{label}: got {got:?}, want Immutable"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -545,12 +573,6 @@ mod tests {
         } else {
             panic!("expected Boolean array");
         }
-    }
-
-    #[test]
-    fn test_is_role_in_session_volatility_immutable() {
-        let func = IsRoleInSessionFunc::new(alice_identity());
-        assert_eq!(func.signature().volatility, Volatility::Immutable);
     }
 
     /// Regression: callers build SessionIdentity via struct literal (public
@@ -623,66 +645,46 @@ mod tests {
         assert_eq!(scalar_utf8(result), Some("[]".to_string()));
     }
 
-    #[test]
-    fn test_current_available_roles_volatility_immutable() {
-        let func = CurrentAvailableRolesFunc::new(alice_identity());
-        assert_eq!(func.signature().volatility, Volatility::Immutable);
-    }
-
     // -----------------------------------------------------------------------
     // current_database()
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_current_database_some() {
-        let func = CurrentDatabaseFunc::new(alice_identity());
-        let result = func
-            .invoke_with_args(make_args_noarg(DataType::Utf8, 1))
-            .unwrap();
-        assert_eq!(scalar_utf8(result), Some("sales_wh".to_string()));
-    }
-
-    #[test]
-    fn test_current_database_none() {
-        let func = CurrentDatabaseFunc::new(empty_identity());
-        let result = func
-            .invoke_with_args(make_args_noarg(DataType::Utf8, 1))
-            .unwrap();
-        assert_eq!(scalar_utf8(result), None);
-    }
-
-    #[test]
-    fn test_current_database_volatility_immutable() {
-        let func = CurrentDatabaseFunc::new(alice_identity());
-        assert_eq!(func.signature().volatility, Volatility::Immutable);
-    }
-
-    // -----------------------------------------------------------------------
-    // current_schema()
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_current_schema_some() {
-        let func = CurrentSchemaFunc::new(alice_identity());
-        let result = func
-            .invoke_with_args(make_args_noarg(DataType::Utf8, 1))
-            .unwrap();
-        assert_eq!(scalar_utf8(result), Some("public".to_string()));
-    }
-
-    #[test]
-    fn test_current_schema_none() {
-        let func = CurrentSchemaFunc::new(empty_identity());
-        let result = func
-            .invoke_with_args(make_args_noarg(DataType::Utf8, 1))
-            .unwrap();
-        assert_eq!(scalar_utf8(result), None);
-    }
-
-    #[test]
-    fn test_current_schema_volatility_immutable() {
-        let func = CurrentSchemaFunc::new(alice_identity());
-        assert_eq!(func.signature().volatility, Volatility::Immutable);
+    fn database_and_schema_funcs_return_identity_or_null() {
+        let cases: Vec<(&str, Box<dyn ScalarUDFImpl>, Option<&str>)> = vec![
+            (
+                "test_current_database_some",
+                Box::new(CurrentDatabaseFunc::new(alice_identity())),
+                Some("sales_wh"),
+            ),
+            (
+                "test_current_database_none",
+                Box::new(CurrentDatabaseFunc::new(empty_identity())),
+                None,
+            ),
+            (
+                "test_current_schema_some",
+                Box::new(CurrentSchemaFunc::new(alice_identity())),
+                Some("public"),
+            ),
+            (
+                "test_current_schema_none",
+                Box::new(CurrentSchemaFunc::new(empty_identity())),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, func, want) in cases {
+            let result = func
+                .invoke_with_args(make_args_noarg(DataType::Utf8, 1))
+                .unwrap();
+            let got = scalar_utf8(result);
+            let want = want.map(str::to_string);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -690,7 +692,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_current_user_different_identities_not_equal() {
+    fn udfs_for_different_identities_are_not_equal() {
         let id_alice = Arc::new(SessionIdentity::new(
             "alice",
             vec![] as Vec<String>,
@@ -703,18 +705,24 @@ mod tests {
             None,
             None,
         ));
-        let func_a = CurrentUserFunc::new(id_alice);
-        let func_b = CurrentUserFunc::new(id_bob);
-        assert_ne!(func_a, func_b);
-    }
-
-    #[test]
-    fn test_is_role_different_identities_not_equal() {
-        let id_alice = alice_identity();
-        let id_bob = empty_identity();
-        let func_a = IsRoleInSessionFunc::new(id_alice);
-        let func_b = IsRoleInSessionFunc::new(id_bob);
-        assert_ne!(func_a, func_b);
+        let cases = [
+            (
+                "test_current_user_different_identities_not_equal",
+                CurrentUserFunc::new(id_alice) != CurrentUserFunc::new(id_bob),
+            ),
+            (
+                "test_is_role_different_identities_not_equal",
+                IsRoleInSessionFunc::new(alice_identity())
+                    != IsRoleInSessionFunc::new(empty_identity()),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, differ) in cases {
+            if !differ {
+                failures.push(format!("{label}: UDFs for different identities are equal"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -722,21 +730,31 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_session_udfs_returns_six() {
+    fn session_udfs_registry() {
         let udfs = session_udfs(alice_identity());
-        assert_eq!(udfs.len(), 6);
-    }
-
-    #[test]
-    fn test_session_udfs_names() {
-        let udfs = session_udfs(alice_identity());
+        let mut failures = Vec::new();
+        // test_session_udfs_returns_six
+        if udfs.len() != 6 {
+            failures.push(format!(
+                "test_session_udfs_returns_six: got {}, want 6",
+                udfs.len()
+            ));
+        }
+        // test_session_udfs_names
         let names: Vec<&str> = udfs.iter().map(|u| u.name()).collect();
-        assert!(names.contains(&"current_user"));
-        assert!(names.contains(&"is_role_in_session"));
-        assert!(names.contains(&"current_available_roles"));
-        assert!(names.contains(&"current_database"));
-        assert!(names.contains(&"current_catalog"));
-        assert!(names.contains(&"current_schema"));
+        for want in [
+            "current_user",
+            "is_role_in_session",
+            "current_available_roles",
+            "current_database",
+            "current_catalog",
+            "current_schema",
+        ] {
+            if !names.contains(&want) {
+                failures.push(format!("test_session_udfs_names: {names:?} lacks {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------

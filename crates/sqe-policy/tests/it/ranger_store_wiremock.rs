@@ -188,30 +188,30 @@ async fn resolves_mask_and_filter_over_http() {
 }
 
 #[tokio::test]
-async fn fail_closed_on_server_error() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/service/plugins/secure/policies/download/hive"))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&server)
-        .await;
+async fn fail_closed_on_bad_ranger_response() {
+    // (label, response). 5xx must fail closed (Err), not allow-all.
+    let cases: [(&str, ResponseTemplate); 2] = [
+        ("fail_closed_on_server_error", ResponseTemplate::new(500)),
+        (
+            "fail_closed_on_garbage_body",
+            ResponseTemplate::new(200).set_body_string("<<not json>>"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, response) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/service/plugins/secure/policies/download/hive"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
 
-    let store = RangerStore::from_config(&cfg(&server.uri())).unwrap();
-    let result = store.resolve(&analyst(), "orders", "sales").await;
-    assert!(result.is_err(), "5xx must fail closed (Err), not allow-all");
-}
-
-#[tokio::test]
-async fn fail_closed_on_garbage_body() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/service/plugins/secure/policies/download/hive"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("<<not json>>"))
-        .mount(&server)
-        .await;
-
-    let store = RangerStore::from_config(&cfg(&server.uri())).unwrap();
-    assert!(store.resolve(&analyst(), "orders", "sales").await.is_err());
+        let store = RangerStore::from_config(&cfg(&server.uri())).unwrap();
+        if store.resolve(&analyst(), "orders", "sales").await.is_ok() {
+            failures.push(format!("{label}: resolve returned Ok, must fail closed"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]

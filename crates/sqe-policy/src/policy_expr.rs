@@ -147,26 +147,69 @@ mod tests {
     }
 
     #[test]
-    fn parses_compound_and() {
-        // The case the toy parser silently corrupts.
-        let e =
-            parse_sql_predicate("region = 'EU' AND tier < 3", &SessionIdentity::default()).unwrap();
-        assert!(matches!(e, Expr::BinaryExpr(_)));
-        let sql = datafusion::sql::unparser::expr_to_sql(&e)
-            .unwrap()
-            .to_string();
-        assert!(sql.contains("region"));
-        assert!(sql.contains("tier"));
-        assert!(sql.to_uppercase().contains("AND"));
-    }
-
-    #[test]
-    fn parses_in_list() {
-        let e = parse_sql_predicate("dept IN ('hr', 'eng')", &SessionIdentity::default()).unwrap();
-        let sql = datafusion::sql::unparser::expr_to_sql(&e)
-            .unwrap()
-            .to_string();
-        assert!(sql.to_uppercase().contains("IN"));
+    fn parses_predicates_to_expected_sql_tokens() {
+        // (label, input, must be a BinaryExpr, tokens matched exactly,
+        //  tokens matched case-insensitively)
+        let cases: [(&str, &str, bool, &[&str], &[&str]); 5] = [
+            // The case the toy parser silently corrupts.
+            (
+                "parses_compound_and",
+                "region = 'EU' AND tier < 3",
+                true,
+                &["region", "tier"],
+                &["AND"],
+            ),
+            (
+                "parses_in_list",
+                "dept IN ('hr', 'eng')",
+                false,
+                &[],
+                &["IN"],
+            ),
+            // Cast is its own AST variant; the hand-written walker missed it.
+            (
+                "parses_cast_in_filter",
+                "CAST(tier AS INT) >= 3",
+                false,
+                &[],
+                &["tier"],
+            ),
+            (
+                "parses_substring_mask",
+                "substr(email, 1, 3)",
+                false,
+                &[],
+                &["email"],
+            ),
+            (
+                "parses_or",
+                "region = 'EU' OR dept = 'eng'",
+                false,
+                &[],
+                &["OR"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, binary, exact, ci) in cases {
+            let e = parse_sql_predicate(input, &SessionIdentity::default()).unwrap();
+            if binary && !matches!(e, Expr::BinaryExpr(_)) {
+                failures.push(format!("{label}: not a BinaryExpr: {e:?}"));
+            }
+            let sql = datafusion::sql::unparser::expr_to_sql(&e)
+                .unwrap()
+                .to_string();
+            for tok in exact {
+                if !sql.contains(tok) {
+                    failures.push(format!("{label}: {sql:?} lacks {tok:?}"));
+                }
+            }
+            for tok in ci {
+                if !sql.to_lowercase().contains(&tok.to_lowercase()) {
+                    failures.push(format!("{label}: {sql:?} lacks {tok:?} (any case)"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -177,51 +220,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_garbage() {
-        assert!(parse_sql_predicate("this is not sql !!!", &SessionIdentity::default()).is_err());
-    }
-
-    #[test]
-    fn rejects_empty() {
-        assert!(parse_sql_predicate("", &SessionIdentity::default()).is_err());
-        assert!(parse_sql_predicate("   ", &SessionIdentity::default()).is_err());
-    }
-
-    #[test]
-    fn rejects_trailing_garbage() {
-        // Fail-closed: a valid prefix followed by junk must not silently parse
-        // to just the prefix. DFParser::parse_into_expr enforces EOF after the
-        // expression, so this must return Err.
-        assert!(parse_sql_predicate("region = 'EU' bogus", &SessionIdentity::default()).is_err());
-    }
-
-    #[test]
-    fn parses_cast_in_filter() {
-        // Cast is its own AST variant; the hand-written walker missed it.
-        let e = parse_sql_predicate("CAST(tier AS INT) >= 3", &SessionIdentity::default()).unwrap();
-        let sql = datafusion::sql::unparser::expr_to_sql(&e)
-            .unwrap()
-            .to_string();
-        assert!(sql.to_lowercase().contains("tier"));
-    }
-
-    #[test]
-    fn parses_substring_mask() {
-        let e = parse_sql_predicate("substr(email, 1, 3)", &SessionIdentity::default()).unwrap();
-        let sql = datafusion::sql::unparser::expr_to_sql(&e)
-            .unwrap()
-            .to_string();
-        assert!(sql.to_lowercase().contains("email"));
-    }
-
-    #[test]
-    fn parses_or() {
-        let e = parse_sql_predicate("region = 'EU' OR dept = 'eng'", &SessionIdentity::default())
-            .unwrap();
-        let sql = datafusion::sql::unparser::expr_to_sql(&e)
-            .unwrap()
-            .to_string();
-        assert!(sql.to_uppercase().contains("OR"));
+    fn rejects_malformed_predicates() {
+        let cases = [
+            ("rejects_garbage", "this is not sql !!!"),
+            ("rejects_empty", ""),
+            ("rejects_empty (whitespace only)", "   "),
+            // Fail-closed: a valid prefix followed by junk must not silently
+            // parse to just the prefix. DFParser::parse_into_expr enforces EOF
+            // after the expression, so this must return Err.
+            ("rejects_trailing_garbage", "region = 'EU' bogus"),
+        ];
+        let mut failures = Vec::new();
+        for (label, input) in cases {
+            if let Ok(e) = parse_sql_predicate(input, &SessionIdentity::default()) {
+                failures.push(format!("{label}: parsed {input:?} to {e:?}, want Err"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

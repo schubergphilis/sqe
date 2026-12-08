@@ -222,56 +222,57 @@ async fn nested_view_still_governed() {
     );
 }
 
-/// Test 4: through a view, governance applies and the restricted column is a
-/// forced NULL. `SELECT *` works (no error); `ssn` is present but entirely NULL,
-/// the row filter and salary mask still apply. Restriction is a forced Nullify,
-/// so the raw value never leaks and references resolve. See issue
-/// MED-restricted-column-select-star-ux.md (resolved: always-NULL).
+/// Tests 4 and 5: through a view or on the plain base table, governance applies
+/// and the restricted column is a forced NULL. `SELECT *` works (no error);
+/// `ssn` is present but entirely NULL, the row filter and salary mask still
+/// apply. Restriction is a forced Nullify, so the raw value never leaks and
+/// references resolve. See issue MED-restricted-column-select-star-ux.md
+/// (resolved: always-NULL). Test 5 is the regression for the plain base-table
+/// `SELECT *` (no view).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn view_select_star_restricted_column_is_nulled() {
-    let (ctx, _mem) = ctx_with_base_table();
-    register_view(&ctx, "v", "SELECT * FROM t").await;
-    let rewriter = PolicyPlanRewriter::new(Arc::new(governed_store().await));
+async fn select_star_restricted_column_is_nulled_through_view_and_base() {
+    // (label, view to register over t, query)
+    let cases: [(&str, Option<&str>, &str); 2] = [
+        (
+            "view_select_star_restricted_column_is_nulled",
+            Some("v"),
+            "SELECT * FROM v",
+        ),
+        (
+            "plain_base_table_select_star_restricted_column_is_nulled",
+            None,
+            "SELECT * FROM t",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, view, query) in cases {
+        let (ctx, _mem) = ctx_with_base_table();
+        if let Some(view) = view {
+            register_view(&ctx, view, "SELECT * FROM t").await;
+        }
+        let rewriter = PolicyPlanRewriter::new(Arc::new(governed_store().await));
 
-    let batches = enforce_and_run(&ctx, &rewriter, "SELECT * FROM v").await;
-    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(rows, 2, "row filter must apply to SELECT * through a view");
-    let ssn = batches[0]
-        .column_by_name("ssn")
-        .expect("ssn must be present (forced NULL), not dropped");
-    assert_eq!(
-        ssn.null_count(),
-        ssn.len(),
-        "restricted ssn must be entirely NULL"
-    );
-    let salary = batches[0].column_by_name("salary").unwrap();
-    assert_eq!(
-        salary.null_count(),
-        salary.len(),
-        "salary mask must apply through a view"
-    );
-}
-
-/// Test 5 (regression): a plain base-table `SELECT *` (no view) is governed: the
-/// row filter and mask apply, and the restricted column is a forced NULL.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_base_table_select_star_restricted_column_is_nulled() {
-    let (ctx, _mem) = ctx_with_base_table();
-    let rewriter = PolicyPlanRewriter::new(Arc::new(governed_store().await));
-
-    let batches = enforce_and_run(&ctx, &rewriter, "SELECT * FROM t").await;
-    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(rows, 2, "base row filter must apply to a plain SELECT *");
-    let ssn = batches[0]
-        .column_by_name("ssn")
-        .expect("ssn must be present (forced NULL), not dropped");
-    assert_eq!(
-        ssn.null_count(),
-        ssn.len(),
-        "restricted ssn must be entirely NULL"
-    );
-    let salary = batches[0].column_by_name("salary").unwrap();
-    assert_eq!(salary.null_count(), salary.len(), "salary mask must apply");
+        let batches = enforce_and_run(&ctx, &rewriter, query).await;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        if rows != 2 {
+            failures.push(format!("{label}: {rows} rows, row filter must leave 2"));
+        }
+        match batches[0].column_by_name("ssn") {
+            None => failures.push(format!(
+                "{label}: ssn must be present (forced NULL), not dropped"
+            )),
+            Some(ssn) => {
+                if ssn.null_count() != ssn.len() {
+                    failures.push(format!("{label}: restricted ssn must be entirely NULL"));
+                }
+            }
+        }
+        let salary = batches[0].column_by_name("salary").unwrap();
+        if salary.null_count() != salary.len() {
+            failures.push(format!("{label}: salary mask must apply"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Test 6 (defense-in-depth): a `ViewTable` reached through a directly
