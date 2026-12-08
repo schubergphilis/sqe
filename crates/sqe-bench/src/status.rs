@@ -339,145 +339,160 @@ mod tests {
     }
 
     #[test]
-    fn identical_results_pass() {
-        let batch = make_batch(vec![
-            (
+    fn compare_results_cases() {
+        #[derive(Clone, Copy)]
+        enum Want {
+            Pass,
+            Fail,
+            PassOrDiff,
+        }
+        let int_col = |v: Vec<i64>| {
+            make_batch(vec![(
                 "id",
-                Arc::new(Int64Array::from(vec![1i64, 2, 3])) as Arc<dyn Array>,
+                Arc::new(Int64Array::from(v)) as Arc<dyn Array>,
+            )])
+        };
+        let float_col = |v: Vec<f64>| {
+            make_batch(vec![(
+                "val",
+                Arc::new(Float64Array::from(v)) as Arc<dyn Array>,
+            )])
+        };
+        // 1234500 with scale 4 = 123.4500
+        let decimal = {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "amount",
+                DataType::Decimal128(10, 4),
+                false,
+            )]));
+            let arr = Decimal128Array::from(vec![1_234_500i128])
+                .with_precision_and_scale(10, 4)
+                .unwrap();
+            RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap()
+        };
+        // (label, batch, csv, want)
+        let cases: Vec<(&str, RecordBatch, &str, Want)> = vec![
+            (
+                "identical_results_pass",
+                make_batch(vec![
+                    (
+                        "id",
+                        Arc::new(Int64Array::from(vec![1i64, 2, 3])) as Arc<dyn Array>,
+                    ),
+                    (
+                        "name",
+                        Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"]))
+                            as Arc<dyn Array>,
+                    ),
+                ]),
+                "id,name\n1,alpha\n2,beta\n3,gamma\n",
+                Want::Pass,
             ),
             (
-                "name",
-                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"])) as Arc<dyn Array>,
+                "row_count_mismatch_fails",
+                int_col(vec![1, 2]),
+                "id\n1\n2\n3\n",
+                Want::Fail,
             ),
-        ]);
-        let csv = "id,name\n1,alpha\n2,beta\n3,gamma\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Pass), "{status:?}");
+            // 0.000001 < 1e-4 tolerance, so this is a Diff or Pass, not Fail
+            (
+                "float_within_epsilon_gives_diff",
+                float_col(vec![1.000_001]),
+                "val\n1.0\n",
+                Want::PassOrDiff,
+            ),
+            (
+                "float_outside_epsilon_fails",
+                float_col(vec![2.0]),
+                "val\n1.0\n",
+                Want::Fail,
+            ),
+            (
+                "string_mismatch_fails",
+                make_batch(vec![(
+                    "name",
+                    Arc::new(StringArray::from(vec!["wrong"])) as Arc<dyn Array>,
+                )]),
+                "name\ncorrect\n",
+                Want::Fail,
+            ),
+            (
+                "integer_trailing_zeros_are_significant",
+                int_col(vec![100]),
+                "id\n1\n",
+                Want::Fail,
+            ),
+            // CSV in a different order still passes after sorting
+            (
+                "order_independent_matching",
+                int_col(vec![3, 1, 2]),
+                "id\n1\n2\n3\n",
+                Want::Pass,
+            ),
+            ("empty_batches_pass", int_col(vec![]), "id\n", Want::Pass),
+            // trailing zeros should match
+            (
+                "test_compare_decimal_trailing_zeros",
+                decimal,
+                "amount\n123.45\n",
+                Want::Pass,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, batch, csv, want) in cases {
+            let status = compare_results(&[batch], csv, 1e-4).unwrap();
+            let ok = match want {
+                Want::Pass => matches!(status, CompareStatus::Pass),
+                Want::Fail => matches!(status, CompareStatus::Fail(_)),
+                Want::PassOrDiff => matches!(status, CompareStatus::Pass | CompareStatus::Diff(_)),
+            };
+            if !ok {
+                failures.push(format!("{label}: got {status:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn row_count_mismatch_fails() {
-        let batch = make_batch(vec![(
-            "id",
-            Arc::new(Int64Array::from(vec![1i64, 2])) as Arc<dyn Array>,
-        )]);
-        let csv = "id\n1\n2\n3\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Fail(_)), "{status:?}");
-    }
-
-    #[test]
-    fn float_within_epsilon_gives_diff() {
-        let batch = make_batch(vec![(
-            "val",
-            Arc::new(Float64Array::from(vec![1.000_001f64])) as Arc<dyn Array>,
-        )]);
-        let csv = "val\n1.0\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        // 0.000001 < 1e-4 tolerance, so this should be a Diff not Fail
-        assert!(
-            matches!(status, CompareStatus::Pass | CompareStatus::Diff(_)),
-            "{status:?}"
-        );
-    }
-
-    #[test]
-    fn float_outside_epsilon_fails() {
-        let batch = make_batch(vec![(
-            "val",
-            Arc::new(Float64Array::from(vec![2.0f64])) as Arc<dyn Array>,
-        )]);
-        let csv = "val\n1.0\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Fail(_)), "{status:?}");
-    }
-
-    #[test]
-    fn string_mismatch_fails() {
-        let batch = make_batch(vec![(
-            "name",
-            Arc::new(StringArray::from(vec!["wrong"])) as Arc<dyn Array>,
-        )]);
-        let csv = "name\ncorrect\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Fail(_)), "{status:?}");
-    }
-
-    #[test]
-    fn integer_trailing_zeros_are_significant() {
-        let batch = make_batch(vec![(
-            "id",
-            Arc::new(Int64Array::from(vec![100i64])) as Arc<dyn Array>,
-        )]);
-        let csv = "id\n1\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Fail(_)), "{status:?}");
-    }
-
-    #[test]
-    fn order_independent_matching() {
-        let batch = make_batch(vec![(
-            "id",
-            Arc::new(Int64Array::from(vec![3i64, 1, 2])) as Arc<dyn Array>,
-        )]);
-        // CSV in different order — should still pass after sorting
-        let csv = "id\n1\n2\n3\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Pass), "{status:?}");
-    }
-
-    #[test]
-    fn empty_batches_pass() {
-        let batch = make_batch(vec![(
-            "id",
-            Arc::new(Int64Array::from(Vec::<i64>::new())) as Arc<dyn Array>,
-        )]);
-        let csv = "id\n";
-        let status = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(matches!(status, CompareStatus::Pass), "{status:?}");
-    }
-
-    #[test]
-    fn test_cell_to_string_utf8view() {
-        let arr = StringViewArray::from(vec!["hello"]);
-        assert_eq!(cell_to_string(&arr, 0), "hello");
-    }
-
-    #[test]
-    fn test_cell_to_string_timestamp() {
-        let arr = TimestampMicrosecondArray::from(vec![1_710_000_000_000_000i64]);
-        let s = cell_to_string(&arr, 0);
-        assert!(s.contains("2024"), "timestamp should contain year: {s}");
-    }
-
-    #[test]
-    fn test_cell_to_string_date32_readable() {
-        let arr = Date32Array::from(vec![19800]);
-        let s = cell_to_string(&arr, 0);
-        assert!(s.contains("2024"), "date should be human-readable: {s}");
-    }
-
-    #[test]
-    fn test_compare_decimal_trailing_zeros() {
-        use std::sync::Arc;
-
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "amount",
-            DataType::Decimal128(10, 4),
-            false,
-        )]));
-        // 1234500 with scale 4 = 123.4500
-        let arr = Decimal128Array::from(vec![1_234_500i128])
-            .with_precision_and_scale(10, 4)
-            .unwrap();
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap();
-
-        let csv = "amount\n123.45\n";
-        let result = compare_results(&[batch], csv, 1e-4).unwrap();
-        assert!(
-            matches!(result, CompareStatus::Pass),
-            "trailing zeros should match: {result:?}"
-        );
+    fn cell_to_string_cases() {
+        // (label, array, exact text, substring)
+        let cases: Vec<(&str, Arc<dyn Array>, Option<&str>, Option<&str>)> = vec![
+            (
+                "test_cell_to_string_utf8view",
+                Arc::new(StringViewArray::from(vec!["hello"])),
+                Some("hello"),
+                None,
+            ),
+            (
+                "test_cell_to_string_timestamp",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    1_710_000_000_000_000i64,
+                ])),
+                None,
+                Some("2024"),
+            ),
+            (
+                "test_cell_to_string_date32_readable",
+                Arc::new(Date32Array::from(vec![19800])),
+                None,
+                Some("2024"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, arr, exact, contains) in cases {
+            let s = cell_to_string(arr.as_ref(), 0);
+            if let Some(want) = exact {
+                if s != want {
+                    failures.push(format!("{label}: got {s:?}, want {want:?}"));
+                }
+            }
+            if let Some(want) = contains {
+                if !s.contains(want) {
+                    failures.push(format!("{label}: {s:?} lacks {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
 

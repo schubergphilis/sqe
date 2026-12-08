@@ -365,54 +365,69 @@ mod tests {
     }
 
     #[test]
-    fn write_json_report_creates_file() {
-        let results = make_results();
-        let path = write_json_report("tpch", 0.001, "flight", &results).unwrap();
-        assert!(std::path::Path::new(&path).exists());
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(v["benchmark"], "tpch");
-        assert_eq!(v["summary"]["pass"], 1);
-        assert_eq!(v["summary"]["fail"], 1);
-        assert_eq!(v["summary"]["skip"], 1);
-        assert_eq!(v["queries"][1]["message"], "row count mismatch");
-
-        // Clean up
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn timeout_serializes_as_error_with_message() {
-        let results = vec![QueryResult {
-            id: "q04".to_string(),
-            outcome: QueryOutcome::Timeout(60),
-            duration: std::time::Duration::from_secs(60),
-            rows: 0,
-        }];
-        let path = write_json_report("tpch-timeout-test", 0.001, "flight", &results).unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(v["queries"][0]["status"], "error");
-        assert_eq!(v["queries"][0]["message"], "Timed out after 60s");
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn vacuous_serializes_as_pass_with_no_message() {
-        let results = vec![QueryResult {
-            id: "q05".to_string(),
-            outcome: QueryOutcome::Vacuous,
-            duration: std::time::Duration::from_millis(10),
-            rows: 0,
-        }];
-        let path = write_json_report("tpch-vacuous-test", 0.001, "flight", &results).unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(v["queries"][0]["status"], "pass");
-        assert!(v["queries"][0]["message"].is_null());
-
-        let _ = std::fs::remove_file(&path);
+    fn write_json_report_outcomes() {
+        use serde_json::{json, Value};
+        // (label, benchmark, results, (json pointer, expected value) pairs)
+        let cases: Vec<(&str, &str, Vec<QueryResult>, Vec<(&str, Value)>)> = vec![
+            (
+                "write_json_report_creates_file",
+                "tpch",
+                make_results(),
+                vec![
+                    ("/benchmark", json!("tpch")),
+                    ("/summary/pass", json!(1)),
+                    ("/summary/fail", json!(1)),
+                    ("/summary/skip", json!(1)),
+                    ("/queries/1/message", json!("row count mismatch")),
+                ],
+            ),
+            (
+                "timeout_serializes_as_error_with_message",
+                "tpch-timeout-test",
+                vec![QueryResult {
+                    id: "q04".to_string(),
+                    outcome: QueryOutcome::Timeout(60),
+                    duration: std::time::Duration::from_secs(60),
+                    rows: 0,
+                }],
+                vec![
+                    ("/queries/0/status", json!("error")),
+                    ("/queries/0/message", json!("Timed out after 60s")),
+                ],
+            ),
+            (
+                "vacuous_serializes_as_pass_with_no_message",
+                "tpch-vacuous-test",
+                vec![QueryResult {
+                    id: "q05".to_string(),
+                    outcome: QueryOutcome::Vacuous,
+                    duration: std::time::Duration::from_millis(10),
+                    rows: 0,
+                }],
+                vec![
+                    ("/queries/0/status", json!("pass")),
+                    ("/queries/0/message", Value::Null),
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, benchmark, results, expected) in cases {
+            let path = write_json_report(benchmark, 0.001, "flight", &results).unwrap();
+            if !std::path::Path::new(&path).exists() {
+                failures.push(format!("{label}: report file {path} missing"));
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap();
+            let v: Value = serde_json::from_str(&content).unwrap();
+            for (pointer, want) in expected {
+                let got = v.pointer(pointer).unwrap_or(&Value::Null);
+                if *got != want {
+                    failures.push(format!("{label}: {pointer} is {got}, want {want}"));
+                }
+            }
+            // Clean up
+            let _ = std::fs::remove_file(&path);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

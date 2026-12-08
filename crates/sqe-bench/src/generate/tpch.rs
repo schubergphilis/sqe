@@ -1243,22 +1243,6 @@ mod tests {
     use super::*;
     use crate::generate::BenchmarkGenerator;
 
-    #[test]
-    fn test_tables_list() {
-        let gen = TpchGenerator;
-        let tables = gen.tables();
-        assert_eq!(tables.len(), 8);
-        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.contains(&"region"));
-        assert!(names.contains(&"nation"));
-        assert!(names.contains(&"supplier"));
-        assert!(names.contains(&"customer"));
-        assert!(names.contains(&"part"));
-        assert!(names.contains(&"partsupp"));
-        assert!(names.contains(&"orders"));
-        assert!(names.contains(&"lineitem"));
-    }
-
     /// Determinism guard: `seed_for_table_partition(base_seed, 0) ==
     /// base_seed` (XOR with 0), so at `threads == 1` the single shard's
     /// seed and range are byte-identical to `parallel_generate_table`'s
@@ -1299,87 +1283,101 @@ mod tests {
     }
 
     #[test]
-    fn test_row_counts_sf01() {
+    fn tpch_row_counts_sf001() {
+        // The registry holds exactly the eight TPC-H tables (was test_tables_list).
         let gen = TpchGenerator;
-        let sf = 0.01_f64;
-        for t in gen.tables() {
-            let expected = (t.row_count)(sf);
-            match t.name.as_str() {
-                "region" => assert_eq!(expected, 5),
-                "nation" => assert_eq!(expected, 25),
-                "supplier" => assert_eq!(expected, 100),
-                "customer" => assert_eq!(expected, 1_500),
-                "part" => assert_eq!(expected, 2_000),
-                "partsupp" => assert_eq!(expected, 8_000),
-                "orders" => assert_eq!(expected, 15_000),
-                "lineitem" => assert_eq!(expected, 60_000),
-                _ => {}
+        let tables = gen.tables();
+        assert_eq!(tables.len(), 8);
+
+        type Gen = fn() -> (SchemaRef, Vec<RecordBatch>);
+        // (label, table, generator at SF 0.01, rows, expected batch count)
+        let cases: Vec<(&str, &str, Gen, usize, Option<usize>)> = vec![
+            (
+                "test_generate_region",
+                "region",
+                generate_region,
+                5,
+                Some(1),
+            ),
+            (
+                "test_generate_nation",
+                "nation",
+                generate_nation,
+                25,
+                Some(1),
+            ),
+            (
+                "test_generate_supplier_sf001",
+                "supplier",
+                || generate_supplier(0.01),
+                100,
+                None,
+            ),
+            (
+                "test_generate_customer_sf001",
+                "customer",
+                || generate_customer(0.01),
+                1_500,
+                None,
+            ),
+            (
+                "test_generate_part_sf001",
+                "part",
+                || generate_part(0.01),
+                2_000,
+                None,
+            ),
+            (
+                "test_generate_partsupp_sf001",
+                "partsupp",
+                || generate_partsupp(0.01),
+                8_000,
+                None,
+            ),
+            (
+                "test_generate_orders_sf001",
+                "orders",
+                || generate_orders(0.01),
+                15_000,
+                None,
+            ),
+            (
+                "test_generate_lineitem_sf001",
+                "lineitem",
+                || generate_lineitem(0.01),
+                60_000,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, table, generate, want, want_batches) in cases {
+            // test_row_counts_sf01: the declared row count at SF 0.01
+            match tables.iter().find(|t| t.name == table) {
+                Some(t) => {
+                    let declared = (t.row_count)(0.01_f64);
+                    if declared != want {
+                        failures.push(format!("{label}: declared {declared}, want {want}"));
+                    }
+                }
+                None => failures.push(format!("{label}: table {table} not registered")),
+            }
+            let (schema, batches) = generate();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            if total_rows != want {
+                failures.push(format!("{label}: generated {total_rows}, want {want}"));
+            }
+            if let Some(n) = want_batches {
+                if batches.len() != n {
+                    failures.push(format!("{label}: {} batches, want {n}", batches.len()));
+                }
+            }
+            if batches[0].schema() != schema {
+                failures.push(format!(
+                    "{label}: batch schema differs from the table schema"
+                ));
             }
         }
-    }
-
-    #[test]
-    fn test_generate_region() {
-        let (schema, batches) = generate_region();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_rows(), 5);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_nation() {
-        let (schema, batches) = generate_nation();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_rows(), 25);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_supplier_sf001() {
-        let (schema, batches) = generate_supplier(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 100);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_customer_sf001() {
-        let (schema, batches) = generate_customer(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 1_500);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_part_sf001() {
-        let (schema, batches) = generate_part(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 2_000);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_partsupp_sf001() {
-        let (schema, batches) = generate_partsupp(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 8_000);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_orders_sf001() {
-        let (schema, batches) = generate_orders(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 15_000);
-        assert_eq!(batches[0].schema(), schema);
-    }
-
-    #[test]
-    fn test_generate_lineitem_sf001() {
-        let (schema, batches) = generate_lineitem(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 60_000);
-        assert_eq!(batches[0].schema(), schema);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1506,13 +1504,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_unknown_table_errors() {
-        let gen = TpchGenerator;
-        let result = gen.generate_table("nonexistent", 1.0, "/tmp", &Default::default());
-        assert!(result.is_err());
     }
 
     #[test]

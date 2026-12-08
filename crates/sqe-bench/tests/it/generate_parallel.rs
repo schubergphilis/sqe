@@ -107,6 +107,13 @@ fn parallel_and_serial_produce_same_row_counts_for_every_tpch_table() {
             )
             .unwrap_or_else(|e| panic!("parallel generate failed for {}: {e}", table_def.name));
 
+        // serial_generation_at_threads_one_matches_expected_total_rows
+        assert_eq!(
+            serial_stats.rows,
+            (table_def.row_count)(TEST_SCALE),
+            "serial generation at threads=1 produced wrong row count for {}",
+            table_def.name
+        );
         assert_eq!(
             serial_stats.rows, parallel_stats.rows,
             "row count mismatch for {}: serial={}, parallel={}",
@@ -182,32 +189,6 @@ fn parallel_4_produces_disjoint_file_namespaces_per_partition() {
         names.len(),
         "parallel workers produced duplicate file names: {names:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn serial_generation_at_threads_one_matches_expected_total_rows() {
-    use sqe_bench::generate::{get_generator, GenerateConfig};
-
-    let gen = get_generator("tpch").unwrap();
-    let dir = tmpdir("serial_totals");
-    let cfg = GenerateConfig {
-        threads: 1,
-        ..GenerateConfig::default()
-    };
-
-    for table_def in gen.tables() {
-        let expected = (table_def.row_count)(TEST_SCALE);
-        let stats = gen
-            .generate_table(&table_def.name, TEST_SCALE, dir.to_str().unwrap(), &cfg)
-            .unwrap();
-        assert_eq!(
-            stats.rows, expected,
-            "serial generation at threads=1 produced wrong row count for {}",
-            table_def.name
-        );
-    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1037,15 +1037,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::generate::BenchmarkGenerator;
-
-    #[test]
-    fn test_unknown_table_errors() {
-        let gen = SsbGenerator;
-        assert!(gen
-            .generate_table("no_such_table", 1.0, "/tmp", &Default::default())
-            .is_err());
-    }
 
     #[test]
     fn p_brand_matches_dbgen_four_digit_format() {

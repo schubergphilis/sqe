@@ -85,14 +85,94 @@ fn find<'a>(stmts: &'a [String], table: &str) -> &'a str {
 }
 
 #[tokio::test]
-async fn tpch_lineitem_is_partitioned_and_not_sorted() {
-    let stmts = statements("tpch", false, false, None).await;
-    assert_eq!(stmts[0], "CREATE SCHEMA IF NOT EXISTS tpch_sf1");
-    assert_eq!(
-        find(&stmts, "tpch_sf1.lineitem"),
-        "CREATE TABLE tpch_sf1.lineitem PARTITIONED BY (month(l_shipdate)) \
-         AS SELECT * FROM read_parquet('data/tpch/sf1/lineitem/*.parquet', region => 'us-east-1')"
-    );
+async fn ctas_text_per_suite() {
+    // (label, benchmark, expected first statement (None = not asserted),
+    // table to find, exact CTAS text). Plain load: no bloom, puffin or catalog.
+    let cases: [(&str, &str, Option<&str>, &str, &str); 8] = [
+        (
+            "tpch_lineitem_is_partitioned_and_not_sorted",
+            "tpch",
+            Some("CREATE SCHEMA IF NOT EXISTS tpch_sf1"),
+            "tpch_sf1.lineitem",
+            "CREATE TABLE tpch_sf1.lineitem PARTITIONED BY (month(l_shipdate)) \
+             AS SELECT * FROM read_parquet('data/tpch/sf1/lineitem/*.parquet', region => 'us-east-1')",
+        ),
+        (
+            "ssb_lineorder_is_sorted_on_write",
+            "ssb",
+            None,
+            "ssb_sf1.lineorder",
+            "CREATE TABLE ssb_sf1.lineorder \
+             AS SELECT * FROM read_parquet('data/ssb/sf1/lineorder/*.parquet', region => 'us-east-1') \
+             ORDER BY lo_orderdate",
+        ),
+        (
+            "tpcds_store_sales_is_sorted_by_date_key",
+            "tpcds",
+            None,
+            "tpcds_sf1.store_sales",
+            "CREATE TABLE tpcds_sf1.store_sales \
+             AS SELECT * FROM read_parquet('data/tpcds/sf1/store_sales/*.parquet', region => 'us-east-1') \
+             ORDER BY ss_sold_date_sk",
+        ),
+        (
+            "tpcc_district_is_partitioned_by_warehouse_and_district",
+            "tpcc",
+            None,
+            "tpcc_sf1.district",
+            "CREATE TABLE tpcc_sf1.district PARTITIONED BY (d_w_id, d_id) \
+             AS SELECT * FROM read_parquet('data/tpcc/sf1/district/*.parquet', region => 'us-east-1')",
+        ),
+        (
+            "tpce_trade_is_plain",
+            "tpce",
+            None,
+            "tpce_sf1.trade ",
+            "CREATE TABLE tpce_sf1.trade \
+             AS SELECT * FROM read_parquet('data/tpce/sf1/trade/*.parquet', region => 'us-east-1')",
+        ),
+        (
+            "tpcbb_loads_into_the_tpcds_namespace",
+            "tpcbb",
+            Some("CREATE SCHEMA IF NOT EXISTS tpcds_sf1"),
+            "tpcds_sf1.web_clickstreams",
+            "CREATE TABLE tpcds_sf1.web_clickstreams \
+             AS SELECT * FROM read_parquet('data/tpcbb/sf1/web_clickstreams/*.parquet', region => 'us-east-1')",
+        ),
+        (
+            "clickbench_hits_is_plain",
+            "clickbench",
+            None,
+            "clickbench_sf1.hits",
+            "CREATE TABLE clickbench_sf1.hits \
+             AS SELECT * FROM read_parquet('data/clickbench/sf1/hits/*.parquet', region => 'us-east-1')",
+        ),
+        (
+            "bank_customer_is_plain",
+            "bank",
+            None,
+            "bank_sf1.customer",
+            "CREATE TABLE bank_sf1.customer \
+             AS SELECT * FROM read_parquet('data/bank/sf1/customer/*.parquet', region => 'us-east-1')",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, benchmark, first, table, want) in cases {
+        let stmts = statements(benchmark, false, false, None).await;
+        if let Some(first) = first {
+            if stmts[0] != first {
+                failures.push(format!(
+                    "{label}: first statement {:?}, want {first:?}",
+                    stmts[0]
+                ));
+            }
+        }
+        let got = find(&stmts, table);
+        if got != want {
+            failures.push(format!("{label}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]
@@ -132,78 +212,5 @@ async fn hive_load_is_a_located_parquet_ctas_sorted_not_partitioned() {
         "CREATE TABLE hive.tpch_sf1.region \
          STORED AS PARQUET LOCATION 's3://wh/_hive_bench/tpch_sf1/region/' \
          AS SELECT * FROM read_parquet('data/tpch/sf1/region/*.parquet', region => 'us-east-1')"
-    );
-}
-
-#[tokio::test]
-async fn ssb_lineorder_is_sorted_on_write() {
-    let stmts = statements("ssb", false, false, None).await;
-    assert_eq!(
-        find(&stmts, "ssb_sf1.lineorder"),
-        "CREATE TABLE ssb_sf1.lineorder \
-         AS SELECT * FROM read_parquet('data/ssb/sf1/lineorder/*.parquet', region => 'us-east-1') \
-         ORDER BY lo_orderdate"
-    );
-}
-
-#[tokio::test]
-async fn tpcds_store_sales_is_sorted_by_date_key() {
-    let stmts = statements("tpcds", false, false, None).await;
-    assert_eq!(
-        find(&stmts, "tpcds_sf1.store_sales"),
-        "CREATE TABLE tpcds_sf1.store_sales \
-         AS SELECT * FROM read_parquet('data/tpcds/sf1/store_sales/*.parquet', region => 'us-east-1') \
-         ORDER BY ss_sold_date_sk"
-    );
-}
-
-#[tokio::test]
-async fn tpcc_district_is_partitioned_by_warehouse_and_district() {
-    let stmts = statements("tpcc", false, false, None).await;
-    assert_eq!(
-        find(&stmts, "tpcc_sf1.district"),
-        "CREATE TABLE tpcc_sf1.district PARTITIONED BY (d_w_id, d_id) \
-         AS SELECT * FROM read_parquet('data/tpcc/sf1/district/*.parquet', region => 'us-east-1')"
-    );
-}
-
-#[tokio::test]
-async fn tpce_trade_is_plain() {
-    let stmts = statements("tpce", false, false, None).await;
-    assert_eq!(
-        find(&stmts, "tpce_sf1.trade "),
-        "CREATE TABLE tpce_sf1.trade \
-         AS SELECT * FROM read_parquet('data/tpce/sf1/trade/*.parquet', region => 'us-east-1')"
-    );
-}
-
-#[tokio::test]
-async fn tpcbb_loads_into_the_tpcds_namespace() {
-    let stmts = statements("tpcbb", false, false, None).await;
-    assert_eq!(stmts[0], "CREATE SCHEMA IF NOT EXISTS tpcds_sf1");
-    assert_eq!(
-        find(&stmts, "tpcds_sf1.web_clickstreams"),
-        "CREATE TABLE tpcds_sf1.web_clickstreams \
-         AS SELECT * FROM read_parquet('data/tpcbb/sf1/web_clickstreams/*.parquet', region => 'us-east-1')"
-    );
-}
-
-#[tokio::test]
-async fn clickbench_hits_is_plain() {
-    let stmts = statements("clickbench", false, false, None).await;
-    assert_eq!(
-        find(&stmts, "clickbench_sf1.hits"),
-        "CREATE TABLE clickbench_sf1.hits \
-         AS SELECT * FROM read_parquet('data/clickbench/sf1/hits/*.parquet', region => 'us-east-1')"
-    );
-}
-
-#[tokio::test]
-async fn bank_customer_is_plain() {
-    let stmts = statements("bank", false, false, None).await;
-    assert_eq!(
-        find(&stmts, "bank_sf1.customer"),
-        "CREATE TABLE bank_sf1.customer \
-         AS SELECT * FROM read_parquet('data/bank/sf1/customer/*.parquet', region => 'us-east-1')"
     );
 }
