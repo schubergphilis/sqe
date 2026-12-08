@@ -761,6 +761,7 @@ mod tests {
                 None,
                 false,
             ),
+            // #550
             (
                 "multi_statement_input_is_a_syntax_error",
                 WireDialect::Trino,

@@ -5828,6 +5828,7 @@ type = "aws"
                 Some(SqeErrorCode::CatalogUnavailable),
                 false,
             ),
+            // #522
             (
                 "classify_iceberg_does_not_match_forbidden_in_table_name",
                 iceberg::Error::new(
@@ -5896,6 +5897,7 @@ type = "aws"
                 )),
                 ErrNot(SqeErrorCode::AccessDenied),
             ),
+            // #413
             (
                 "namespace_visible_from_probe_5xx_propagates",
                 Err(iceberg::Error::new(

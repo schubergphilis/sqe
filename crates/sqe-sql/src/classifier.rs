@@ -2897,6 +2897,7 @@ mod tests {
                 "SHOW STATS FOR ",
                 None,
             ),
+            // #438
             // The remainder after the ASCII prefix can contain multi-byte
             // chars; slicing must land on a char boundary. No panic.
             (

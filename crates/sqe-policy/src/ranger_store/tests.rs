@@ -1054,6 +1054,7 @@ fn group_only_item_resolution() {
             &[],
             false,
         ),
+        // #398
         // A group-only item must fire when the session carries that group.
         (
             "group_only_item_matches_when_session_has_groups",
