@@ -262,42 +262,157 @@ mod tests {
         Expr::Column(Column::new_unqualified(name))
     }
 
-    #[test]
-    fn equality_keeps_only_the_matching_entry() {
-        let entries = vec![entry("2026-01-01"), entry("2026-01-02")];
-        let filters = vec![col("dt").eq(lit("2026-01-02"))];
-        let out = prune_entries(&entries, &filters, &types());
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].values.get("dt").unwrap(), "2026-01-02");
+    /// Build one partition entry per value, keyed by `key`.
+    fn entries_for(key: &str, vals: &[&str]) -> Vec<PartitionIndexEntry> {
+        vals.iter()
+            .map(|v| {
+                let mut values = BTreeMap::new();
+                values.insert(key.to_string(), v.to_string());
+                PartitionIndexEntry {
+                    values,
+                    location: format!("s3://x/{key}={v}/"),
+                    file_count: 1,
+                    total_bytes: 1,
+                }
+            })
+            .collect()
     }
 
+    /// Each row prunes a set of entries with the given filters and lists the
+    /// partition values that survive, in order.
     #[test]
-    fn in_list_keeps_listed_values() {
-        let entries = vec![entry("a"), entry("b"), entry("c")];
-        let filters = vec![col("dt").in_list(vec![lit("a"), lit("c")], false)];
-        let out = prune_entries(&entries, &filters, &types());
-        assert_eq!(out.len(), 2);
-    }
-
-    #[test]
-    fn range_on_int_column() {
-        let mut entries = Vec::new();
-        for n in 1..=5 {
-            let mut values = BTreeMap::new();
-            values.insert("n".into(), n.to_string());
-            entries.push(PartitionIndexEntry {
-                values,
-                location: format!("s3://x/n={n}/"),
-                file_count: 1,
-                total_bytes: 1,
-            });
+    fn prune_entries_table() {
+        let typed = |key: &str, ty: &str| vec![(key.to_string(), ty.to_string())];
+        // (label, entries, column types, filters, kept values of `key`, key)
+        type Row = (
+            &'static str,
+            Vec<PartitionIndexEntry>,
+            Vec<(String, String)>,
+            Vec<Expr>,
+            Vec<&'static str>,
+            &'static str,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "equality_keeps_only_the_matching_entry",
+                entries_for("dt", &["2026-01-01", "2026-01-02"]),
+                types(),
+                vec![col("dt").eq(lit("2026-01-02"))],
+                vec!["2026-01-02"],
+                "dt",
+            ),
+            (
+                "in_list_keeps_listed_values",
+                entries_for("dt", &["a", "b", "c"]),
+                types(),
+                vec![col("dt").in_list(vec![lit("a"), lit("c")], false)],
+                vec!["a", "c"],
+                "dt",
+            ),
+            (
+                "range_on_int_column",
+                entries_for("n", &["1", "2", "3", "4", "5"]),
+                typed("n", "int"),
+                vec![col("n").gt_eq(lit(3i32)).and(col("n").lt(lit(5i32)))],
+                vec!["3", "4"],
+                "n",
+            ),
+            (
+                "or_keeps_either_side",
+                entries_for("dt", &["a", "b", "c"]),
+                types(),
+                vec![col("dt").eq(lit("a")).or(col("dt").eq(lit("c")))],
+                vec!["a", "c"],
+                "dt",
+            ),
+            (
+                "not_in_drops_listed_values",
+                entries_for("dt", &["a", "b", "c"]),
+                types(),
+                vec![col("dt").in_list(vec![lit("a"), lit("c")], true)],
+                vec!["b"],
+                "dt",
+            ),
+            (
+                "date_equality_types_the_literal (hit)",
+                entries_for("dt", &["2026-01-02"]),
+                typed("dt", "date"),
+                vec![col("dt").eq(lit("2026-01-02"))],
+                vec!["2026-01-02"],
+                "dt",
+            ),
+            (
+                "date_equality_types_the_literal (miss)",
+                entries_for("dt", &["2026-01-02"]),
+                typed("dt", "date"),
+                vec![col("dt").eq(lit("2026-01-03"))],
+                vec![],
+                "dt",
+            ),
+            (
+                "zero_matches_is_empty_not_an_error",
+                entries_for("dt", &["a"]),
+                types(),
+                vec![col("dt").eq(lit("zzz"))],
+                vec![],
+                "dt",
+            ),
+            // `2 < n` keeps 3 only.
+            (
+                "flipped_literal_on_the_left_compares_with_the_operator_reversed",
+                entries_for("n", &["1", "2", "3"]),
+                typed("n", "int"),
+                vec![lit(2i32).lt(col("n"))],
+                vec!["3"],
+                "n",
+            ),
+            (
+                "varchar_compares_as_string",
+                entries_for("dt", &["eu", "us"]),
+                typed("dt", "varchar"),
+                vec![col("dt").eq(lit("eu"))],
+                vec!["eu"],
+                "dt",
+            ),
+            (
+                "bigint_equality_accepts_an_i64_literal (hit)",
+                entries_for("n", &["42"]),
+                typed("n", "bigint"),
+                vec![col("n").eq(lit(42i64))],
+                vec!["42"],
+                "n",
+            ),
+            (
+                "bigint_equality_accepts_an_i64_literal (miss)",
+                entries_for("n", &["42"]),
+                typed("n", "bigint"),
+                vec![col("n").eq(lit(7i64))],
+                vec![],
+                "n",
+            ),
+            (
+                "date_range_keeps_the_inclusive_start",
+                entries_for("dt", &["2026-01-01", "2026-01-02", "2026-01-03"]),
+                typed("dt", "date"),
+                vec![col("dt")
+                    .gt_eq(lit("2026-01-02"))
+                    .and(col("dt").lt(lit("2026-01-03")))],
+                vec!["2026-01-02"],
+                "dt",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, entries, types, filters, want, key) in rows {
+            let out = prune_entries(&entries, &filters, &types);
+            let got: Vec<String> = out
+                .iter()
+                .map(|e| e.values.get(key).unwrap().clone())
+                .collect();
+            if got != want {
+                failures.push(format!("{label}: kept {got:?}, want {want:?}"));
+            }
         }
-        let types = vec![("n".into(), "int".into())];
-        let filters = vec![col("n").gt_eq(lit(3i32)).and(col("n").lt(lit(5i32)))];
-        let out = prune_entries(&entries, &filters, &types);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].values.get("n").unwrap(), "3");
-        assert_eq!(out[1].values.get("n").unwrap(), "4");
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -330,47 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn or_keeps_either_side() {
-        let entries = vec![entry("a"), entry("b"), entry("c")];
-        let filters = vec![col("dt").eq(lit("a")).or(col("dt").eq(lit("c")))];
-        let out = prune_entries(&entries, &filters, &types());
-        assert_eq!(out.len(), 2);
-    }
-
-    #[test]
-    fn not_in_drops_listed_values() {
-        let entries = vec![entry("a"), entry("b"), entry("c")];
-        let filters = vec![col("dt").in_list(vec![lit("a"), lit("c")], true)];
-        let out = prune_entries(&entries, &filters, &types());
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].values.get("dt").unwrap(), "b");
-    }
-
-    #[test]
-    fn date_equality_types_the_literal() {
-        let mut values = BTreeMap::new();
-        values.insert("dt".into(), "2026-01-02".into());
-        let entries = vec![PartitionIndexEntry {
-            values,
-            location: "s3://x/dt=2026-01-02/".into(),
-            file_count: 1,
-            total_bytes: 1,
-        }];
-        let types = vec![("dt".into(), "date".into())];
-        let filters = vec![col("dt").eq(lit("2026-01-02"))];
-        assert_eq!(prune_entries(&entries, &filters, &types).len(), 1);
-        let miss = vec![col("dt").eq(lit("2026-01-03"))];
-        assert!(prune_entries(&entries, &miss, &types).is_empty());
-    }
-
-    #[test]
-    fn zero_matches_is_empty_not_an_error() {
-        let entries = vec![entry("a")];
-        let filters = vec![col("dt").eq(lit("zzz"))];
-        assert!(prune_entries(&entries, &filters, &types()).is_empty());
-    }
-
-    #[test]
     fn is_null_keeps_only_the_sentinel() {
         let entries = vec![entry("2026-01-01"), entry(HIVE_DEFAULT_PARTITION)];
         let filters = vec![col("dt").is_null()];
@@ -386,27 +460,6 @@ mod tests {
         let out = prune_entries(&entries, &filters, &types());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].values.get("dt").unwrap(), "2026-01-01");
-    }
-
-    #[test]
-    fn flipped_literal_on_the_left_compares_with_the_operator_reversed() {
-        let mut entries = Vec::new();
-        for n in 1..=3 {
-            let mut values = BTreeMap::new();
-            values.insert("n".into(), n.to_string());
-            entries.push(PartitionIndexEntry {
-                values,
-                location: format!("s3://x/n={n}/"),
-                file_count: 1,
-                total_bytes: 1,
-            });
-        }
-        let types = vec![("n".into(), "int".into())];
-        // `2 < n` keeps 3 only.
-        let filters = vec![lit(2i32).lt(col("n"))];
-        let out = prune_entries(&entries, &filters, &types);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].values.get("n").unwrap(), "3");
     }
 
     #[test]
@@ -428,53 +481,6 @@ mod tests {
     fn empty_filters_keep_every_entry() {
         let entries = vec![entry("a"), entry("b")];
         assert_eq!(prune_entries(&entries, &[], &types()).len(), 2);
-    }
-
-    #[test]
-    fn varchar_compares_as_string() {
-        let entries = vec![entry("eu"), entry("us")];
-        let types = vec![("dt".into(), "varchar".into())];
-        let filters = vec![col("dt").eq(lit("eu"))];
-        assert_eq!(prune_entries(&entries, &filters, &types).len(), 1);
-    }
-
-    #[test]
-    fn bigint_equality_accepts_an_i64_literal() {
-        let mut values = BTreeMap::new();
-        values.insert("n".into(), "42".into());
-        let entries = vec![PartitionIndexEntry {
-            values,
-            location: "s3://x/n=42/".into(),
-            file_count: 1,
-            total_bytes: 1,
-        }];
-        let types = vec![("n".into(), "bigint".into())];
-        let hit = vec![col("n").eq(lit(42i64))];
-        assert_eq!(prune_entries(&entries, &hit, &types).len(), 1);
-        let miss = vec![col("n").eq(lit(7i64))];
-        assert!(prune_entries(&entries, &miss, &types).is_empty());
-    }
-
-    #[test]
-    fn date_range_keeps_the_inclusive_start() {
-        let mut entries = Vec::new();
-        for d in ["2026-01-01", "2026-01-02", "2026-01-03"] {
-            let mut values = BTreeMap::new();
-            values.insert("dt".into(), d.into());
-            entries.push(PartitionIndexEntry {
-                values,
-                location: format!("s3://x/dt={d}/"),
-                file_count: 1,
-                total_bytes: 1,
-            });
-        }
-        let types = vec![("dt".into(), "date".into())];
-        let filters = vec![col("dt")
-            .gt_eq(lit("2026-01-02"))
-            .and(col("dt").lt(lit("2026-01-03")))];
-        let out = prune_entries(&entries, &filters, &types);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].values.get("dt").unwrap(), "2026-01-02");
     }
 
     #[test]

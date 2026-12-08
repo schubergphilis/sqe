@@ -2566,46 +2566,62 @@ mod tests {
     }
 
     #[test]
-    fn location_without_trailing_slash_is_normalized_to_a_directory() {
-        let url = table_location_url("file:///tmp/x/data").expect("parse");
-        assert!(url.is_collection(), "must be treated as a directory");
+    fn table_location_url_table() {
+        let rows = [
+            (
+                "location_without_trailing_slash_is_normalized_to_a_directory",
+                "file:///tmp/x/data",
+            ),
+            (
+                "location_with_trailing_slash_is_left_alone",
+                "file:///tmp/x/data/",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input) in rows {
+            let url = table_location_url(input).expect("parse");
+            if !url.is_collection() {
+                failures.push(format!("{label}: must be treated as a directory"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
-    fn location_with_trailing_slash_is_left_alone() {
-        let url = table_location_url("file:///tmp/x/data/").expect("parse");
-        assert!(url.is_collection());
-    }
-
-    #[test]
-    fn is_null_on_a_partition_column_becomes_a_sentinel_comparison() {
-        let filters = vec![col("dt").is_null()];
-        let out = normalize_default_partition_filters(&filters, &["dt".to_string()]).unwrap();
-        assert_eq!(out, vec![col("dt").eq(lit(HIVE_DEFAULT_PARTITION))]);
-    }
-
-    #[test]
-    fn is_not_null_on_a_partition_column_becomes_a_sentinel_inequality() {
-        let filters = vec![col("dt").is_not_null()];
-        let out = normalize_default_partition_filters(&filters, &["dt".to_string()]).unwrap();
-        assert_eq!(out, vec![col("dt").not_eq(lit(HIVE_DEFAULT_PARTITION))]);
-    }
-
-    #[test]
-    fn is_null_on_a_non_partition_column_is_untouched() {
-        let filters = vec![col("amount").is_null()];
-        let out = normalize_default_partition_filters(&filters, &["dt".to_string()]).unwrap();
-        assert_eq!(out, filters);
-    }
-
-    #[test]
-    fn is_null_nested_inside_another_expression_is_still_rewritten() {
-        let filters = vec![col("dt").is_null().or(col("amount").gt(lit(5.0)))];
-        let out = normalize_default_partition_filters(&filters, &["dt".to_string()]).unwrap();
-        let expected = col("dt")
-            .eq(lit(HIVE_DEFAULT_PARTITION))
-            .or(col("amount").gt(lit(5.0)));
-        assert_eq!(out, vec![expected]);
+    fn normalize_default_partition_filters_table() {
+        let parts = vec!["dt".to_string()];
+        let rows: Vec<(&str, Vec<Expr>, Vec<Expr>)> = vec![
+            (
+                "is_null_on_a_partition_column_becomes_a_sentinel_comparison",
+                vec![col("dt").is_null()],
+                vec![col("dt").eq(lit(HIVE_DEFAULT_PARTITION))],
+            ),
+            (
+                "is_not_null_on_a_partition_column_becomes_a_sentinel_inequality",
+                vec![col("dt").is_not_null()],
+                vec![col("dt").not_eq(lit(HIVE_DEFAULT_PARTITION))],
+            ),
+            (
+                "is_null_on_a_non_partition_column_is_untouched",
+                vec![col("amount").is_null()],
+                vec![col("amount").is_null()],
+            ),
+            (
+                "is_null_nested_inside_another_expression_is_still_rewritten",
+                vec![col("dt").is_null().or(col("amount").gt(lit(5.0)))],
+                vec![col("dt")
+                    .eq(lit(HIVE_DEFAULT_PARTITION))
+                    .or(col("amount").gt(lit(5.0)))],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, filters, expected) in rows {
+            let out = normalize_default_partition_filters(&filters, &parts).unwrap();
+            if out != expected {
+                failures.push(format!("{label}: {out:?} != {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -2717,29 +2733,44 @@ mod tests {
     }
 
     #[test]
-    fn claim_object_store_bucket_allows_a_different_table_under_the_same_secret() {
-        let cache = HiveMetadataCache::new();
-        cache
-            .claim_object_store_bucket("s3://bucket", "sales.orders", Some("s1"))
-            .expect("first claim");
-        cache
-            .claim_object_store_bucket("s3://bucket", "sales.shipments", Some("s1"))
-            .expect("same secret, different table, must not be refused");
-    }
-
-    #[test]
-    fn claim_object_store_bucket_refuses_a_different_table_under_a_different_secret() {
-        let cache = HiveMetadataCache::new();
-        cache
-            .claim_object_store_bucket("s3://bucket", "sales.orders", Some("s1"))
-            .expect("first claim");
-        let err = cache
-            .claim_object_store_bucket("s3://bucket", "sales.shipments", Some("s2"))
-            .expect_err("different table, different secret, must be refused");
-        assert!(err.contains("sales.orders"), "{err}");
-        assert!(err.contains("sales.shipments"), "{err}");
-        assert!(err.contains("s1"), "{err}");
-        assert!(err.contains("s2"), "{err}");
+    fn claim_object_store_bucket_table() {
+        // First claim is always ("sales.orders", "s1"); each row is the second
+        // claim and, when it must be refused, the texts the error names.
+        let rows: [(&str, &str, &str, Option<[&str; 4]>); 2] = [
+            (
+                "claim_object_store_bucket_allows_a_different_table_under_the_same_secret",
+                "sales.shipments",
+                "s1",
+                None,
+            ),
+            (
+                "claim_object_store_bucket_refuses_a_different_table_under_a_different_secret",
+                "sales.shipments",
+                "s2",
+                Some(["sales.orders", "sales.shipments", "s1", "s2"]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, table, secret, refused) in rows {
+            let cache = HiveMetadataCache::new();
+            cache
+                .claim_object_store_bucket("s3://bucket", "sales.orders", Some("s1"))
+                .expect("first claim");
+            let got = cache.claim_object_store_bucket("s3://bucket", table, Some(secret));
+            match (got, refused) {
+                (Ok(_), None) => {}
+                (Err(e), Some(names)) => {
+                    for n in names {
+                        if !e.contains(n) {
+                            failures.push(format!("{label}: error `{e}` does not name {n}"));
+                        }
+                    }
+                }
+                (Ok(_), Some(_)) => failures.push(format!("{label}: must be refused")),
+                (Err(e), None) => failures.push(format!("{label}: must not be refused: {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The sequence the review's fix-round found: a same-table re-claim
@@ -2977,58 +3008,58 @@ mod listing_tests {
     }
 
     #[tokio::test]
-    async fn two_part_names_and_the_session_schema_count_when_this_root_is_the_default_catalog() {
-        let source = ScriptedSource::new(&[("sales", &["orders"]), ("hr", &["people"])]);
-        let p = provider(Arc::clone(&source), Duration::from_secs(60));
-
-        p.refresh_referenced("SELECT * FROM sales.orders", Some("LAKE"), Some("hr"))
-            .await;
-        let mut calls = source.calls();
-        calls.sort();
-        assert_eq!(calls, vec!["hr".to_string(), "sales".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn an_information_schema_read_refreshes_every_database() {
-        let source = ScriptedSource::new(&[("sales", &["orders"]), ("hr", &["people"])]);
-        let p = provider(Arc::clone(&source), Duration::from_secs(60));
-
-        p.refresh_referenced(
-            "SELECT table_name FROM lake.information_schema.tables",
-            Some("main_warehouse"),
-            None,
-        )
-        .await;
-        let mut calls = source.calls();
-        calls.sort();
-        assert_eq!(calls, vec!["hr".to_string(), "sales".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn a_pinned_table_schema_refreshes_only_that_database() {
-        let source = ScriptedSource::new(&[("sales", &["orders"]), ("hr", &["people"])]);
-        let p = provider(Arc::clone(&source), Duration::from_secs(60));
-
-        p.refresh_referenced(
-            "SELECT table_name FROM lake.information_schema.tables \
-             WHERE table_schema = 'sales' AND table_name LIKE 'o%'",
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(source.calls(), vec!["sales".to_string()]);
-
-        // `OR` cannot pin: every database is refreshed.
-        p.refresh_referenced(
-            "SELECT table_name FROM lake.information_schema.tables \
-             WHERE table_schema = 'sales' OR table_schema = 'hr'",
-            None,
-            None,
-        )
-        .await;
-        let mut calls = source.calls();
-        calls.sort();
-        assert_eq!(calls, vec!["hr".to_string(), "sales".to_string()]);
+    async fn refresh_referenced_table() {
+        // (label, sql, default catalog, session schema, databases listed)
+        let rows: [(&str, &str, Option<&str>, Option<&str>, [&str; 2]); 4] = [
+            (
+                "two_part_names_and_the_session_schema_count_when_this_root_is_the_default_catalog",
+                "SELECT * FROM sales.orders",
+                Some("LAKE"),
+                Some("hr"),
+                ["hr", "sales"],
+            ),
+            (
+                "an_information_schema_read_refreshes_every_database",
+                "SELECT table_name FROM lake.information_schema.tables",
+                Some("main_warehouse"),
+                None,
+                ["hr", "sales"],
+            ),
+            (
+                "a_pinned_table_schema_refreshes_only_that_database (pinned)",
+                "SELECT table_name FROM lake.information_schema.tables \
+                 WHERE table_schema = 'sales' AND table_name LIKE 'o%'",
+                None,
+                None,
+                ["sales", ""],
+            ),
+            // `OR` cannot pin: every database is refreshed.
+            (
+                "a_pinned_table_schema_refreshes_only_that_database (or)",
+                "SELECT table_name FROM lake.information_schema.tables \
+                 WHERE table_schema = 'sales' OR table_schema = 'hr'",
+                None,
+                None,
+                ["hr", "sales"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, default_catalog, schema, want) in rows {
+            let source = ScriptedSource::new(&[("sales", &["orders"]), ("hr", &["people"])]);
+            let p = provider(Arc::clone(&source), Duration::from_secs(60));
+            p.refresh_referenced(sql, default_catalog, schema).await;
+            let mut calls = source.calls();
+            calls.sort();
+            let want: Vec<String> = want
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if calls != want {
+                failures.push(format!("{label}: {calls:?} != {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]

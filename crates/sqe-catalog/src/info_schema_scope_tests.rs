@@ -224,7 +224,10 @@ const LIST_RELATIONS: &str = r#"
     ORDER BY "name""#;
 
 #[tokio::test]
-async fn dbt_shapes_keep_their_rows_and_never_walk_another_catalog() {
+async fn dbt_shapes_walk_table() {
+    let mut failures: Vec<String> = Vec::new();
+
+    // dbt_shapes_keep_their_rows_and_never_walk_another_catalog
     let f = Fixture::lakes();
     for sql in [
         GET_CATALOG,
@@ -233,33 +236,45 @@ async fn dbt_shapes_keep_their_rows_and_never_walk_another_catalog() {
         LIST_RELATIONS,
     ] {
         let calls = f.same_rows(sql).await;
-        assert!(!touched(&calls, "other."), "{sql}\n{calls:?}");
+        if touched(&calls, "other.") {
+            failures.push(format!(
+                "dbt_shapes_keep_their_rows_and_never_walk_another_catalog: {sql}\n{calls:?}"
+            ));
+        }
     }
-}
 
-#[tokio::test]
-async fn get_columns_in_relation_loads_only_its_table() {
+    // get_columns_in_relation_loads_only_its_table
     let f = Fixture::lakes();
     let calls = f.same_rows(GET_COLUMNS_IN_RELATION).await;
     let loads: Vec<_> = calls.iter().filter(|c| c.starts_with("load:")).collect();
-    assert_eq!(loads, ["load:lake.sales.orders"], "{calls:?}");
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.starts_with("list:"))
-            .collect::<Vec<_>>(),
-        ["list:lake.sales"]
-    );
-}
+    if loads != ["load:lake.sales.orders"] {
+        failures.push(format!(
+            "get_columns_in_relation_loads_only_its_table: loads {calls:?}"
+        ));
+    }
+    let lists: Vec<_> = calls.iter().filter(|c| c.starts_with("list:")).collect();
+    if lists != ["list:lake.sales"] {
+        failures.push(format!(
+            "get_columns_in_relation_loads_only_its_table: lists {lists:?}"
+        ));
+    }
 
-#[tokio::test]
-async fn get_catalog_walks_only_the_listed_schemas() {
+    // get_catalog_walks_only_the_listed_schemas
     let f = Fixture::lakes();
     let calls = f.same_rows(GET_CATALOG).await;
     for schema in ["lake.x", "lake.y", "lake.z", "other."] {
-        assert!(!touched(&calls, schema), "{schema}: {calls:?}");
+        if touched(&calls, schema) {
+            failures.push(format!(
+                "get_catalog_walks_only_the_listed_schemas: {schema}: {calls:?}"
+            ));
+        }
     }
-    assert!(touched(&calls, "lake.sales") && touched(&calls, "lake.hr"));
+    if !(touched(&calls, "lake.sales") && touched(&calls, "lake.hr")) {
+        failures.push(format!(
+            "get_catalog_walks_only_the_listed_schemas: {calls:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // ── narrowing ────────────────────────────────────────────────────────────
@@ -363,38 +378,53 @@ const SEC_TABLES: &str = "SELECT table_name FROM \"lake\".information_schema.tab
                           WHERE table_schema = 'sec' ORDER BY 1";
 
 #[tokio::test]
-async fn a_table_the_user_may_not_read_is_left_out_of_the_listing() {
-    let f = d6(Load::Denied);
-    // The unscoped walk fails on the first 403.
-    assert!(f.unscoped(SEC_COLUMNS).await.is_err());
-    for sql in [SEC_COLUMNS, SEC_TABLES] {
-        let rows = f.scoped(sql).await.unwrap();
-        assert!(
-            rows.contains("open") && !rows.contains("closed"),
-            "{sql}\n{rows}"
-        );
+async fn listing_load_failure_table() {
+    // (label, how the `closed` table loads, text the scoped error must hold;
+    // None = denied, which is left out of the listing instead of failing)
+    let rows = [
+        (
+            "a_table_the_user_may_not_read_is_left_out_of_the_listing",
+            Load::Denied,
+            None,
+        ),
+        (
+            "an_unavailable_catalog_fails_the_listing",
+            Load::Unavailable,
+            Some("503"),
+        ),
+        (
+            "a_schema_that_cannot_be_converted_fails_the_listing",
+            Load::Unconvertible,
+            Some("Failed to convert Iceberg schema"),
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (label, load, needle) in rows {
+        let f = d6(load);
+        match needle {
+            None => {
+                // The unscoped walk fails on the first 403.
+                if f.unscoped(SEC_COLUMNS).await.is_ok() {
+                    failures.push(format!("{label}: unscoped walk must fail"));
+                }
+                for sql in [SEC_COLUMNS, SEC_TABLES] {
+                    let rows = f.scoped(sql).await.unwrap();
+                    if !(rows.contains("open") && !rows.contains("closed")) {
+                        failures.push(format!("{label}: {sql}\n{rows}"));
+                    }
+                }
+            }
+            Some(needle) => {
+                for sql in [SEC_COLUMNS, SEC_TABLES] {
+                    let error = f.scoped(sql).await.unwrap_err().to_string();
+                    if !error.contains(needle) {
+                        failures.push(format!("{label}: {sql}: {error}"));
+                    }
+                }
+            }
+        }
     }
-}
-
-#[tokio::test]
-async fn an_unavailable_catalog_fails_the_listing() {
-    let f = d6(Load::Unavailable);
-    for sql in [SEC_COLUMNS, SEC_TABLES] {
-        let error = f.scoped(sql).await.unwrap_err().to_string();
-        assert!(error.contains("503"), "{sql}: {error}");
-    }
-}
-
-#[tokio::test]
-async fn a_schema_that_cannot_be_converted_fails_the_listing() {
-    let f = d6(Load::Unconvertible);
-    for sql in [SEC_COLUMNS, SEC_TABLES] {
-        let error = f.scoped(sql).await.unwrap_err().to_string();
-        assert!(
-            error.contains("Failed to convert Iceberg schema"),
-            "{sql}: {error}"
-        );
-    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

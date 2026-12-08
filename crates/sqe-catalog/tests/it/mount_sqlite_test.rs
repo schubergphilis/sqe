@@ -91,34 +91,37 @@ async fn build_sqlite_warehouse_option_overrides_default() {
 }
 
 #[tokio::test]
-async fn build_sqlite_rejects_empty_location() {
-    let secrets = SecretStore::new();
-    let options: BTreeMap<String, OptionValue> = BTreeMap::new();
-    let err = build_catalog("", CatalogKind::Sqlite, &options, &secrets)
-        .await
-        .expect_err("empty location must error");
-    assert!(
-        err.contains("location must not be empty"),
-        "expected empty-location error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn build_sqlite_url_form_requires_warehouse() {
+async fn sqlite_build_catalog_option_errors() {
     let dir = tempdir().expect("tempdir");
-    let secrets = SecretStore::new();
-    // sqlite:// shape skips the auto-derived warehouse path. Without
-    // a WAREHOUSE option, the call must fail with a clear message.
+    // sqlite:// shape skips the auto-derived warehouse path. Without a
+    // WAREHOUSE option, the call must fail with a clear message.
     let url = format!(
         "sqlite://{}?mode=rwc",
         dir.path().join("explicit.db").display()
     );
-    let options: BTreeMap<String, OptionValue> = BTreeMap::new();
-    let err = build_catalog(&url, CatalogKind::Sqlite, &options, &secrets)
-        .await
-        .expect_err("URL-form sqlite without WAREHOUSE must error");
-    assert!(
-        err.contains("WAREHOUSE"),
-        "expected error to mention WAREHOUSE, got: {err}"
-    );
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "build_sqlite_rejects_empty_location",
+            "",
+            "location must not be empty",
+        ),
+        (
+            "build_sqlite_url_form_requires_warehouse",
+            url.as_str(),
+            "WAREHOUSE",
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (label, location, want) in cases {
+        let secrets = SecretStore::new();
+        let options: BTreeMap<String, OptionValue> = BTreeMap::new();
+        match build_catalog(location, CatalogKind::Sqlite, &options, &secrets).await {
+            Ok(_) => failures.push(format!("{label}: expected an error, got Ok")),
+            Err(e) if !e.contains(want) => {
+                failures.push(format!("{label}: error {e:?} should contain {want:?}"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }

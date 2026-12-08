@@ -5128,67 +5128,87 @@ type = "aws"
     /// not just one. Two users (different token fingerprints) cached the same
     /// `ns.tbl`; after a tag write both keys must be selected for eviction so
     /// the new tags are visible to all users immediately (issue: stale-tags-
-    /// cross-token). Entries for other tables must be left alone.
+    /// cross-token). Entries for other tables must be left alone. The `|`
+    /// boundary must be part of the match so a table `foo` does not evict an
+    /// entry for a table `barfoo` in the same namespace.
     #[test]
-    fn select_keys_for_suffix_matches_all_tokens_same_table() {
-        let keys = vec![
-            "tokA|sales.orders".to_string(),
-            "tokB|sales.orders".to_string(),
-            "tokA|sales.customers".to_string(), // different table, keep
-            "tokC|other.orders".to_string(),    // different namespace, keep
+    fn select_keys_for_suffix_table() {
+        let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // (label, keys, suffix, selected keys)
+        let rows: Vec<(&str, Vec<String>, &str, Vec<String>)> = vec![
+            (
+                // both tokens' entries for sales.orders must be selected; others untouched
+                "select_keys_for_suffix_matches_all_tokens_same_table",
+                k(&[
+                    "tokA|sales.orders",
+                    "tokB|sales.orders",
+                    "tokA|sales.customers", // different table, keep
+                    "tokC|other.orders",    // different namespace, keep
+                ]),
+                "sales.orders",
+                k(&["tokA|sales.orders", "tokB|sales.orders"]),
+            ),
+            (
+                "select_keys_for_suffix_respects_pipe_boundary",
+                k(&[
+                    "tokA|ns.foo",
+                    "tokA|ns.barfoo", // must NOT match suffix "ns.foo"
+                ]),
+                "ns.foo",
+                k(&["tokA|ns.foo"]),
+            ),
+            (
+                "select_keys_for_suffix_empty_when_no_match",
+                k(&["tokA|ns.other"]),
+                "ns.missing",
+                vec![],
+            ),
         ];
-        let mut got = select_keys_for_suffix(keys, "sales.orders");
-        got.sort();
-        assert_eq!(
-            got,
-            vec![
-                "tokA|sales.orders".to_string(),
-                "tokB|sales.orders".to_string()
-            ],
-            "both tokens' entries for sales.orders must be selected; others untouched"
-        );
+        let mut failures = Vec::new();
+        for (label, keys, suffix, want) in rows {
+            let mut got = select_keys_for_suffix(keys, suffix);
+            got.sort();
+            if got != want {
+                failures.push(format!("{label}: {got:?} != {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// The `|` boundary must be part of the match so a table `foo` does not
-    /// evict an entry for a table `barfoo` in the same namespace.
     #[test]
-    fn select_keys_for_suffix_respects_pipe_boundary() {
-        let keys = vec![
-            "tokA|ns.foo".to_string(),
-            "tokA|ns.barfoo".to_string(), // must NOT match suffix "ns.foo"
+    fn rest_catalog_keys_for_token_table() {
+        let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // (label, keys, token fingerprint, selected keys)
+        let rows: Vec<(&str, Vec<String>, &str, Vec<String>)> = vec![
+            (
+                "rest_catalog_keys_for_token_drops_only_that_fingerprint",
+                k(&[
+                    "http://polaris/a-whA-aaaabbbbccccdddd",
+                    "http://polaris/a-whB-aaaabbbbccccdddd",
+                    "http://polaris/a-whA-eeeeffff00001111",
+                ]),
+                "aaaabbbbccccdddd",
+                k(&[
+                    "http://polaris/a-whA-aaaabbbbccccdddd",
+                    "http://polaris/a-whB-aaaabbbbccccdddd",
+                ]),
+            ),
+            (
+                "rest_catalog_keys_for_token_empty_fingerprint_is_noop",
+                k(&["http://polaris/a-whA-aaaabbbbccccdddd"]),
+                "",
+                vec![],
+            ),
         ];
-        let got = select_keys_for_suffix(keys, "ns.foo");
-        assert_eq!(got, vec!["tokA|ns.foo".to_string()]);
-    }
-
-    #[test]
-    fn select_keys_for_suffix_empty_when_no_match() {
-        let keys = vec!["tokA|ns.other".to_string()];
-        assert!(select_keys_for_suffix(keys, "ns.missing").is_empty());
-    }
-
-    #[test]
-    fn rest_catalog_keys_for_token_drops_only_that_fingerprint() {
-        let keys = vec![
-            "http://polaris/a-whA-aaaabbbbccccdddd".to_string(),
-            "http://polaris/a-whB-aaaabbbbccccdddd".to_string(),
-            "http://polaris/a-whA-eeeeffff00001111".to_string(),
-        ];
-        let mut got = super::rest_catalog_keys_for_token(keys, "aaaabbbbccccdddd");
-        got.sort();
-        assert_eq!(
-            got,
-            vec![
-                "http://polaris/a-whA-aaaabbbbccccdddd".to_string(),
-                "http://polaris/a-whB-aaaabbbbccccdddd".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn rest_catalog_keys_for_token_empty_fingerprint_is_noop() {
-        let keys = vec!["http://polaris/a-whA-aaaabbbbccccdddd".to_string()];
-        assert!(super::rest_catalog_keys_for_token(keys, "").is_empty());
+        let mut failures = Vec::new();
+        for (label, keys, fp, want) in rows {
+            let mut got = super::rest_catalog_keys_for_token(keys, fp);
+            got.sort();
+            if got != want {
+                failures.push(format!("{label}: {got:?} != {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -5695,102 +5715,222 @@ type = "aws"
 
     use super::{NamespaceIdent, TableIdent, TableMetadataCache};
 
-    /// Shape 1: the typed ErrorResponse/ErrorModel path. The status only
+    /// Shape 1 (typed ErrorResponse/ErrorModel path): the status only
     /// survives as a `code` context entry on a DataInvalid error.
-    #[test]
-    fn forbidden_detected_on_typed_error_response_shape() {
-        let e = iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "Not authorized")
-            .with_context("type", "NotAuthorizedException")
-            .with_context("code", "403");
-        assert!(iceberg_error_is_forbidden(&e));
-    }
-
-    /// Shape 2: the wrapped raw HTTP status path
-    /// (`deserialize_unexpected_catalog_error`).
-    #[test]
-    fn forbidden_detected_on_wrapped_http_status_shape() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "403 Forbidden");
-        assert!(iceberg_error_is_forbidden(&e));
-    }
-
+    /// Shape 2 (wrapped raw HTTP status, `deserialize_unexpected_catalog_error`).
     /// Timeout- and 5xx-shaped errors must NOT read as forbidden: the
     /// visibility probe propagates them so the listing fails (#401).
     #[test]
-    fn timeout_and_5xx_shapes_are_not_forbidden() {
-        let timeout = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "error sending request: operation timed out",
-        );
-        assert!(!iceberg_error_is_forbidden(&timeout));
-
-        let server_err = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "500 Internal Server Error");
-        assert!(!iceberg_error_is_forbidden(&server_err));
-
-        let unauthorized = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "401 Unauthorized");
-        assert!(!iceberg_error_is_forbidden(&unauthorized));
+    fn iceberg_error_is_forbidden_table() {
+        let unexpected = |msg: &str, status: Option<&str>| {
+            let e = iceberg::Error::new(iceberg::ErrorKind::Unexpected, msg.to_string());
+            match status {
+                Some(s) => e.with_context("status", s),
+                None => e,
+            }
+        };
+        let rows: Vec<(&str, iceberg::Error, bool)> = vec![
+            (
+                "forbidden_detected_on_typed_error_response_shape",
+                iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "Not authorized")
+                    .with_context("type", "NotAuthorizedException")
+                    .with_context("code", "403"),
+                true,
+            ),
+            (
+                "forbidden_detected_on_wrapped_http_status_shape",
+                unexpected(
+                    "Received response with unexpected status code",
+                    Some("403 Forbidden"),
+                ),
+                true,
+            ),
+            (
+                "timeout_and_5xx_shapes_are_not_forbidden (timeout)",
+                unexpected("error sending request: operation timed out", None),
+                false,
+            ),
+            (
+                "timeout_and_5xx_shapes_are_not_forbidden (500)",
+                unexpected(
+                    "Received response with unexpected status code",
+                    Some("500 Internal Server Error"),
+                ),
+                false,
+            ),
+            (
+                "timeout_and_5xx_shapes_are_not_forbidden (401)",
+                unexpected(
+                    "Received response with unexpected status code",
+                    Some("401 Unauthorized"),
+                ),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, e, want) in rows {
+            if iceberg_error_is_forbidden(&e) != want {
+                failures.push(format!("{label}: expected forbidden = {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// A 403 whose status shows only in the Debug rendering (not the Display
     /// string the message-based classifier sees) must still be classified
     /// AccessDenied, so metadata-sweep enumerators skip it quietly (#318).
-    #[test]
-    fn classify_iceberg_catalog_error_marks_forbidden_as_access_denied() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "403 Forbidden");
-        let wrapped = super::classify_iceberg_catalog_error("Failed to list tables", e);
-        assert_eq!(wrapped.error_code(), sqe_core::SqeErrorCode::AccessDenied);
-        assert!(
-            wrapped.client_message().contains("403"),
-            "client message should carry the typed status, got {}",
-            wrapped.client_message()
-        );
-        assert!(super::listing_error_is_forbidden(&wrapped));
-    }
-
     /// Polaris' typed `not authorized for op 'LIST_TABLES'` answer carries the
-    /// 403 in a context entry; it must classify as AccessDenied too.
+    /// 403 in a context entry; it must classify as AccessDenied too. A genuine
+    /// failure (5xx / timeout) is NOT forbidden: enumerators still surface it
+    /// (WARN), they do not silently drop the namespace. A table whose name
+    /// contains "forbidden" with a 500 must not classify as AccessDenied:
+    /// status is the only signal (finding 305).
     #[test]
-    fn classify_iceberg_catalog_error_handles_polaris_not_authorized_shape() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::DataInvalid,
-            "Principal 'energyco-viewer' is not authorized for op 'LIST_TABLES' on namespace ontology",
-        )
-        .with_context("type", "NotAuthorizedException")
-        .with_context("code", "403");
-        let wrapped = super::classify_iceberg_catalog_error("Failed to list tables", e);
-        assert!(super::listing_error_is_forbidden(&wrapped));
+    fn classify_iceberg_catalog_error_table() {
+        use sqe_core::SqeErrorCode;
+        // (label, error, operation, forbidden, exact error code if pinned,
+        // whether the client message must carry "403")
+        let rows: Vec<(&str, iceberg::Error, &str, bool, Option<SqeErrorCode>, bool)> = vec![
+            (
+                "classify_iceberg_catalog_error_marks_forbidden_as_access_denied",
+                iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "Received response with unexpected status code",
+                )
+                .with_context("status", "403 Forbidden"),
+                "Failed to list tables",
+                true,
+                Some(SqeErrorCode::AccessDenied),
+                true,
+            ),
+            (
+                "classify_iceberg_catalog_error_handles_polaris_not_authorized_shape",
+                iceberg::Error::new(
+                    iceberg::ErrorKind::DataInvalid,
+                    "Principal 'energyco-viewer' is not authorized for op 'LIST_TABLES' on namespace ontology",
+                )
+                .with_context("type", "NotAuthorizedException")
+                .with_context("code", "403"),
+                "Failed to list tables",
+                true,
+                None,
+                false,
+            ),
+            (
+                "classify_iceberg_catalog_error_keeps_server_errors_non_forbidden",
+                iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "Received response with unexpected status code",
+                )
+                .with_context("status", "500 Internal Server Error"),
+                "Failed to list tables",
+                false,
+                Some(SqeErrorCode::CatalogUnavailable),
+                false,
+            ),
+            (
+                "classify_iceberg_does_not_match_forbidden_in_table_name",
+                iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "Failed to load table forbidden_words",
+                )
+                .with_context("status", "500 Internal Server Error"),
+                "load table forbidden_words",
+                false,
+                Some(SqeErrorCode::CatalogUnavailable),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, e, op, forbidden, code, carries_403) in rows {
+            let wrapped = super::classify_iceberg_catalog_error(op, e);
+            if let Some(code) = code {
+                if wrapped.error_code() != code {
+                    failures.push(format!("{label}: error code {:?}", wrapped.error_code()));
+                }
+            }
+            if carries_403 && !wrapped.client_message().contains("403") {
+                failures.push(format!(
+                    "{label}: client message should carry the typed status, got {}",
+                    wrapped.client_message()
+                ));
+            }
+            if super::listing_error_is_forbidden(&wrapped) != forbidden {
+                failures.push(format!("{label}: expected forbidden = {forbidden}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// A genuine failure (5xx / timeout) is NOT forbidden: enumerators still
-    /// surface it (WARN), they do not silently drop the namespace.
+    /// #401: a successful probe is visible; 403 hides the name; timeout/5xx
+    /// propagate so the listing fails instead of leaking the name.
     #[test]
-    fn classify_iceberg_catalog_error_keeps_server_errors_non_forbidden() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "500 Internal Server Error");
-        let wrapped = super::classify_iceberg_catalog_error("Failed to list tables", e);
-        assert!(!super::listing_error_is_forbidden(&wrapped));
-        assert_eq!(
-            wrapped.error_code(),
-            sqe_core::SqeErrorCode::CatalogUnavailable
-        );
+    fn namespace_visible_from_probe_table() {
+        use sqe_core::SqeErrorCode;
+        enum Want {
+            Visible(bool),
+            ErrNot(SqeErrorCode),
+            ErrIs(SqeErrorCode),
+        }
+        use Want::*;
+        let rows: Vec<(&str, Result<(), iceberg::Error>, Want)> = vec![
+            (
+                "namespace_visible_from_probe_ok_is_true",
+                Ok(()),
+                Visible(true),
+            ),
+            (
+                "namespace_visible_from_probe_403_is_false",
+                Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "Received response with unexpected status code",
+                )
+                .with_context("status", "403 Forbidden")),
+                Visible(false),
+            ),
+            (
+                "namespace_visible_from_probe_timeout_propagates",
+                Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "error sending request: operation timed out",
+                )),
+                ErrNot(SqeErrorCode::AccessDenied),
+            ),
+            (
+                "namespace_visible_from_probe_5xx_propagates",
+                Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "Received response with unexpected status code",
+                )
+                .with_context("status", "500 Internal Server Error")),
+                ErrIs(SqeErrorCode::CatalogUnavailable),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, probe, want) in rows {
+            match (super::namespace_visible_from_probe::<()>(probe), want) {
+                (Ok(v), Visible(w)) => {
+                    if v != w {
+                        failures.push(format!("{label}: visible = {v}"));
+                    }
+                }
+                (Err(e), ErrNot(c)) => {
+                    if e.error_code() == c {
+                        failures.push(format!("{label}: must not be {c:?}"));
+                    }
+                }
+                (Err(e), ErrIs(c)) => {
+                    if e.error_code() != c {
+                        failures.push(format!("{label}: error code {:?}", e.error_code()));
+                    }
+                }
+                (Ok(v), _) => failures.push(format!(
+                    "{label}: must fail the listing, not keep the name (visible = {v})"
+                )),
+                (Err(e), Visible(_)) => failures.push(format!("{label}: unexpected error {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// sqe#803: the bridge used to drop the status, leaving the commit retry
@@ -5820,65 +5960,6 @@ type = "aws"
         let other = super::bridge_error(sqe_core::SqeError::Catalog("boom".into()));
         assert_eq!(other.http_status(), None);
         assert_eq!(other.message(), "Catalog error: boom");
-    }
-
-    /// A table whose name contains "forbidden" with a 500 must not classify as
-    /// AccessDenied — status is the only signal (finding 305).
-    #[test]
-    fn classify_iceberg_does_not_match_forbidden_in_table_name() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Failed to load table forbidden_words",
-        )
-        .with_context("status", "500 Internal Server Error");
-        let wrapped = super::classify_iceberg_catalog_error("load table forbidden_words", e);
-        assert_eq!(
-            wrapped.error_code(),
-            sqe_core::SqeErrorCode::CatalogUnavailable
-        );
-        assert!(!super::listing_error_is_forbidden(&wrapped));
-    }
-
-    /// #401: a successful probe is visible; 403 hides the name; timeout/5xx
-    /// propagate so the listing fails instead of leaking the name.
-    #[test]
-    fn namespace_visible_from_probe_ok_is_true() {
-        let visible = super::namespace_visible_from_probe(Ok(())).unwrap();
-        assert!(visible);
-    }
-
-    #[test]
-    fn namespace_visible_from_probe_403_is_false() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "403 Forbidden");
-        let visible = super::namespace_visible_from_probe::<()>(Err(e)).unwrap();
-        assert!(!visible);
-    }
-
-    #[test]
-    fn namespace_visible_from_probe_timeout_propagates() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "error sending request: operation timed out",
-        );
-        let err = super::namespace_visible_from_probe::<()>(Err(e))
-            .expect_err("timeout must fail the listing, not keep the name");
-        assert_ne!(err.error_code(), sqe_core::SqeErrorCode::AccessDenied);
-    }
-
-    #[test]
-    fn namespace_visible_from_probe_5xx_propagates() {
-        let e = iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            "Received response with unexpected status code",
-        )
-        .with_context("status", "500 Internal Server Error");
-        let err = super::namespace_visible_from_probe::<()>(Err(e))
-            .expect_err("5xx must fail the listing, not keep the name");
-        assert_eq!(err.error_code(), sqe_core::SqeErrorCode::CatalogUnavailable);
     }
 }
 
@@ -6108,69 +6189,95 @@ mod invalidation_tests {
             .build()
     }
 
-    #[tokio::test]
-    async fn bridge_create_table_evicts_every_token() {
-        let cache = cache_with_two_tokens("tok_create", &[orders()]).await;
-        let bridge = bridged(
-            Arc::new(StubCatalog::default()),
-            cache.clone(),
-            "tok_create",
-        );
-
-        bridge
-            .create_table(&NamespaceIdent::new(NS.to_string()), creation("orders"))
-            .await
-            .expect("stub create_table succeeds");
-
-        assert_evicted_for_both_tokens(&cache, "tok_create", &orders()).await;
+    #[derive(Clone, Copy)]
+    enum BridgeVerb {
+        Create,
+        Drop,
+        Rename,
+        Register,
     }
 
+    /// Every DDL verb through the bridge evicts the table for every token
+    /// (finding 302): the committer's own entry and another principal's.
     #[tokio::test]
-    async fn bridge_drop_table_evicts_every_token() {
-        let cache = cache_with_two_tokens("tok_drop", &[orders()]).await;
-        let bridge = bridged(Arc::new(StubCatalog::default()), cache.clone(), "tok_drop");
-
-        bridge
-            .drop_table(&orders())
-            .await
-            .expect("stub drop_table succeeds");
-
-        assert_evicted_for_both_tokens(&cache, "tok_drop", &orders()).await;
-    }
-
-    #[tokio::test]
-    async fn bridge_rename_table_evicts_every_token_for_source_and_destination() {
-        let cache = cache_with_two_tokens("tok_rename", &[orders(), orders_v2()]).await;
-        let bridge = bridged(
-            Arc::new(StubCatalog::default()),
-            cache.clone(),
-            "tok_rename",
-        );
-
-        bridge
-            .rename_table(&orders(), &orders_v2())
-            .await
-            .expect("stub rename_table succeeds");
-
-        assert_evicted_for_both_tokens(&cache, "tok_rename", &orders()).await;
-        assert_evicted_for_both_tokens(&cache, "tok_rename", &orders_v2()).await;
-    }
-
-    #[tokio::test]
-    async fn bridge_register_table_evicts_every_token() {
-        let cache = cache_with_two_tokens("tok_register", &[orders()]).await;
-        let bridge = bridged(
-            Arc::new(StubCatalog::default()),
-            cache.clone(),
-            "tok_register",
-        );
-
-        bridge
-            .register_table(&orders(), "s3://bucket/meta.json".to_string())
-            .await
-            .expect("stub register_table succeeds");
-
-        assert_evicted_for_both_tokens(&cache, "tok_register", &orders()).await;
+    async fn bridge_ddl_evicts_every_token() {
+        use BridgeVerb::*;
+        // (label, verb, committer token, idents seeded and expected evicted)
+        let rows: Vec<(&str, BridgeVerb, &str, Vec<TableIdent>)> = vec![
+            (
+                "bridge_create_table_evicts_every_token",
+                Create,
+                "tok_create",
+                vec![orders()],
+            ),
+            (
+                "bridge_drop_table_evicts_every_token",
+                Drop,
+                "tok_drop",
+                vec![orders()],
+            ),
+            (
+                "bridge_rename_table_evicts_every_token_for_source_and_destination",
+                Rename,
+                "tok_rename",
+                vec![orders(), orders_v2()],
+            ),
+            (
+                "bridge_register_table_evicts_every_token",
+                Register,
+                "tok_register",
+                vec![orders()],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, verb, token, idents) in rows {
+            let cache = cache_with_two_tokens(token, &idents).await;
+            let bridge = bridged(Arc::new(StubCatalog::default()), cache.clone(), token);
+            match verb {
+                Create => {
+                    bridge
+                        .create_table(&NamespaceIdent::new(NS.to_string()), creation("orders"))
+                        .await
+                        .expect("stub create_table succeeds");
+                }
+                Drop => {
+                    bridge
+                        .drop_table(&orders())
+                        .await
+                        .expect("stub drop_table succeeds");
+                }
+                Rename => {
+                    bridge
+                        .rename_table(&orders(), &orders_v2())
+                        .await
+                        .expect("stub rename_table succeeds");
+                }
+                Register => {
+                    bridge
+                        .register_table(&orders(), "s3://bucket/meta.json".to_string())
+                        .await
+                        .expect("stub register_table succeeds");
+                }
+            }
+            for ident in &idents {
+                if cache.get_fresh(&key_for(token, ident)).await.is_some() {
+                    failures.push(format!(
+                        "{label}: the committer's own entry for {ident} survived"
+                    ));
+                }
+                if cache
+                    .get_fresh(&key_for(OTHER_TOKEN, ident))
+                    .await
+                    .is_some()
+                {
+                    failures.push(format!(
+                        "{label}: another principal's entry for {ident} survived: they keep \
+                         planning against pre-commit metadata until the soft TTL (finding 302)"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
@@ -6226,75 +6333,76 @@ mod invalidation_tests {
         assert_evicted_for_both_tokens(&cache, &fingerprint, &orders()).await;
     }
 
-    /// Positive control for the test below: the identical blocked load, with no
-    /// invalidation, DOES populate the cache. Without this, an eviction
-    /// assertion would pass just as happily against a load that never caches.
-    #[tokio::test]
-    async fn load_blocked_without_an_invalidation_populates_the_cache() {
-        let cache = TableMetadataCache::new(300);
-        let stub = Arc::new(StubCatalog::blocking());
-        let session = Arc::new(SessionCatalog::for_test_with_backend(
-            stub.clone(),
-            cache.clone(),
-            "tok_unblocked",
-        ));
-        let key = key_for("tok_unblocked", &orders());
-
-        let loader = {
-            let session = Arc::clone(&session);
-            tokio::spawn(async move { session.load_table(&orders()).await })
-        };
-
-        stub.entered.notified().await;
-        stub.release.notify_one();
-        loader.await.expect("loader task").expect("load succeeds");
-
-        assert!(
-            cache.get_fresh(&key).await.is_some(),
-            "the load path must cache when nothing invalidated"
-        );
-    }
-
     /// Finding 304, the case the eviction alone cannot cover: while the reader
     /// is inside the catalog fetch there is no entry for the writer's eviction
     /// to remove, so only the generation fence can stop the pre-commit snapshot
-    /// from being stored and marked fresh for a whole soft TTL.
+    /// from being stored and marked fresh for a whole soft TTL. The row without
+    /// an invalidation is the positive control: the identical blocked load
+    /// DOES populate the cache. Without it, an eviction assertion would pass
+    /// just as happily against a load that never caches.
     #[tokio::test]
-    async fn load_blocked_across_an_invalidation_does_not_repopulate_the_cache() {
-        let cache = TableMetadataCache::new(300);
-        let stub = Arc::new(StubCatalog::blocking());
-        let session = Arc::new(SessionCatalog::for_test_with_backend(
-            stub.clone(),
-            cache.clone(),
-            "tok_blocked",
-        ));
-        let key = key_for("tok_blocked", &orders());
+    async fn load_blocked_generation_table() {
+        // (label, token, whether the table is invalidated while the load is blocked)
+        let rows = [
+            (
+                "load_blocked_without_an_invalidation_populates_the_cache",
+                "tok_unblocked",
+                false,
+            ),
+            (
+                "load_blocked_across_an_invalidation_does_not_repopulate_the_cache",
+                "tok_blocked",
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, token, invalidate) in rows {
+            let cache = TableMetadataCache::new(300);
+            let stub = Arc::new(StubCatalog::blocking());
+            let session = Arc::new(SessionCatalog::for_test_with_backend(
+                stub.clone(),
+                cache.clone(),
+                token,
+            ));
+            let key = key_for(token, &orders());
 
-        let loader = {
-            let session = Arc::clone(&session);
-            tokio::spawn(async move { session.load_table(&orders()).await })
-        };
+            let loader = {
+                let session = Arc::clone(&session);
+                tokio::spawn(async move { session.load_table(&orders()).await })
+            };
 
-        // The load is now inside the backend fetch, holding the pre-commit
-        // metadata it is about to return.
-        stub.entered.notified().await;
-        cache.invalidate_table_all_tokens(SUFFIX).await;
-        stub.release.notify_one();
+            // The load is now inside the backend fetch, holding the pre-commit
+            // metadata it is about to return.
+            stub.entered.notified().await;
+            if invalidate {
+                cache.invalidate_table_all_tokens(SUFFIX).await;
+            }
+            stub.release.notify_one();
 
-        loader
-            .await
-            .expect("loader task")
-            .expect("the blocked load still answers its own caller");
+            loader
+                .await
+                .expect("loader task")
+                .expect("the blocked load still answers its own caller");
 
-        assert!(
-            cache.get_fresh(&key).await.is_none(),
-            "a load that started before the commit repopulated the cache with \
-             pre-commit metadata (finding 304)"
-        );
-        assert!(
-            cache.get_stale(&key).await.is_none(),
-            "the stale copy is what ETag revalidation would rebuild from"
-        );
+            if invalidate {
+                if cache.get_fresh(&key).await.is_some() {
+                    failures.push(format!(
+                        "{label}: a load that started before the commit repopulated the cache \
+                         with pre-commit metadata (finding 304)"
+                    ));
+                }
+                if cache.get_stale(&key).await.is_some() {
+                    failures.push(format!(
+                        "{label}: the stale copy is what ETag revalidation would rebuild from"
+                    ));
+                }
+            } else if cache.get_fresh(&key).await.is_none() {
+                failures.push(format!(
+                    "{label}: the load path must cache when nothing invalidated"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Control for the fenced-insert tests: the unfenced primitive — what the
@@ -6344,73 +6452,73 @@ mod invalidation_tests {
         );
     }
 
-    #[tokio::test]
-    async fn fenced_insert_on_a_cold_key_is_refused_after_a_commit() {
-        let cache = TableMetadataCache::new(300);
-        let key = key_for("tok_cold", &orders());
-
-        // Nothing cached yet: this is exactly the window the all-token eviction
-        // scan cannot see.
-        let generation = cache.generation(&key, SUFFIX);
-        cache.invalidate_table_all_tokens(SUFFIX).await;
-
-        assert!(
-            !cache
-                .insert_if_generation(key.clone(), &generation, test_table(), None)
-                .await,
-            "the insert must be refused"
-        );
-        assert!(cache.get_fresh(&key).await.is_none());
+    #[derive(Clone, Copy)]
+    enum FenceAction {
+        Nothing,
+        /// The authorization-revoke path: one principal's entry, dropped
+        /// because their vended credentials are no longer valid.
+        InvalidateKey,
+        /// An admin catalog refresh must not be undone by a load already in flight.
+        InvalidateAll,
+        /// Nothing cached yet: exactly the window the all-token eviction scan
+        /// cannot see.
+        Commit,
     }
 
     #[tokio::test]
-    async fn fenced_insert_is_refused_after_a_single_key_invalidate() {
-        let cache = TableMetadataCache::new(300);
-        let key = key_for("tok_revoked", &orders());
-
-        let generation = cache.generation(&key, SUFFIX);
-        // The authorization-revoke path: one principal's entry, dropped because
-        // their vended credentials are no longer valid.
-        cache.invalidate(&key).await;
-
-        assert!(
-            !cache
+    async fn fenced_insert_table() {
+        use FenceAction::*;
+        // (label, token, what happens after the generation is read, whether
+        // the fenced insert must be accepted)
+        let rows = [
+            (
+                "fenced_insert_on_a_cold_key_is_refused_after_a_commit",
+                "tok_cold",
+                Commit,
+                false,
+            ),
+            (
+                "fenced_insert_is_refused_after_a_single_key_invalidate",
+                "tok_revoked",
+                InvalidateKey,
+                false,
+            ),
+            (
+                "fenced_insert_is_refused_after_invalidate_all",
+                "tok_refresh",
+                InvalidateAll,
+                false,
+            ),
+            // The fence must not block the ordinary path.
+            (
+                "fenced_insert_succeeds_when_nothing_was_invalidated",
+                "tok_quiet",
+                Nothing,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, token, action, accepted) in rows {
+            let cache = TableMetadataCache::new(300);
+            let key = key_for(token, &orders());
+            let generation = cache.generation(&key, SUFFIX);
+            match action {
+                Nothing => {}
+                InvalidateKey => cache.invalidate(&key).await,
+                InvalidateAll => cache.invalidate_all().await,
+                Commit => cache.invalidate_table_all_tokens(SUFFIX).await,
+            }
+            let inserted = cache
                 .insert_if_generation(key.clone(), &generation, test_table(), None)
-                .await
-        );
-        assert!(cache.get_fresh(&key).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn fenced_insert_is_refused_after_invalidate_all() {
-        let cache = TableMetadataCache::new(300);
-        let key = key_for("tok_refresh", &orders());
-
-        let generation = cache.generation(&key, SUFFIX);
-        cache.invalidate_all().await;
-
-        assert!(
-            !cache
-                .insert_if_generation(key.clone(), &generation, test_table(), None)
-                .await,
-            "an admin catalog refresh must not be undone by a load already in flight"
-        );
-        assert!(cache.get_fresh(&key).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn fenced_insert_succeeds_when_nothing_was_invalidated() {
-        let cache = TableMetadataCache::new(300);
-        let key = key_for("tok_quiet", &orders());
-        let generation = cache.generation(&key, SUFFIX);
-
-        assert!(
-            cache
-                .insert_if_generation(key.clone(), &generation, test_table(), None)
-                .await,
-            "the fence must not block the ordinary path"
-        );
-        assert!(cache.get_fresh(&key).await.is_some());
+                .await;
+            if inserted != accepted {
+                failures.push(format!("{label}: insert_if_generation returned {inserted}"));
+            }
+            if cache.get_fresh(&key).await.is_some() != accepted {
+                failures.push(format!("{label}: cache entry present = {}", !accepted));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
@@ -7435,24 +7543,57 @@ mod view_rest_tests {
     }
 
     /// #900: a replace that would drop another engine's text is refused,
-    /// names the dialect and the opt-in, and commits nothing.
+    /// names the dialect and the opt-in, and commits nothing. The opt-in
+    /// covers only the dialects it names.
     #[tokio::test]
-    async fn replace_refuses_to_drop_spark_representation() {
-        let server = MockServer::start().await;
-        let reps = [("sqe", "SELECT 1 AS x"), ("Spark", "SELECT 1 AS x")];
-        let session = replace_session(&server, &reps).await;
-
-        let err = replace_v(&session, &[])
-            .await
-            .expect_err("spark text would be dropped");
-        assert_eq!(err.error_code(), sqe_core::SqeErrorCode::NotSupported);
-        let text = err.to_string();
-        assert!(text.contains("spark"), "{text}");
-        assert!(text.contains("drop_dialects = 'spark'"), "{text}");
-        assert!(
-            posts(&server).await.is_empty(),
-            "a refused replace commits nothing"
-        );
+    async fn replace_refuses_uncovered_dialects() {
+        // (label, representations, drop_dialects, texts the error must hold,
+        // whether the error code must be NotSupported)
+        let rows: Vec<(&str, Vec<(&str, &str)>, Vec<String>, Vec<&str>, bool)> = vec![
+            (
+                "replace_refuses_to_drop_spark_representation",
+                vec![("sqe", "SELECT 1 AS x"), ("Spark", "SELECT 1 AS x")],
+                vec![],
+                vec!["spark", "drop_dialects = 'spark'"],
+                true,
+            ),
+            (
+                "replace_names_only_the_uncovered_dialects",
+                vec![
+                    ("sqe", "SELECT 1 AS x"),
+                    ("spark", "SELECT 1 AS x"),
+                    ("trino", "SELECT 1 AS x"),
+                ],
+                vec!["SPARK".to_string()],
+                vec!["drop the trino representation", "drop_dialects = 'trino'"],
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, reps, drop, needles, not_supported) in rows {
+            let server = MockServer::start().await;
+            let session = replace_session(&server, &reps).await;
+            let err = match replace_v(&session, &drop).await {
+                Ok(_) => {
+                    failures.push(format!("{label}: the replace must be refused"));
+                    continue;
+                }
+                Err(e) => e,
+            };
+            if not_supported && err.error_code() != sqe_core::SqeErrorCode::NotSupported {
+                failures.push(format!("{label}: error code {:?}", err.error_code()));
+            }
+            let text = err.to_string();
+            for n in needles {
+                if !text.contains(n) {
+                    failures.push(format!("{label}: `{text}` lacks {n}"));
+                }
+            }
+            if !posts(&server).await.is_empty() {
+                failures.push(format!("{label}: a refused replace commits nothing"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// #900: with the opt-in, the replace commits a version with `sqe` only.
@@ -7523,26 +7664,6 @@ mod view_rest_tests {
             .map(|u| u["action"].as_str().unwrap())
             .collect();
         assert!(!actions.contains(&"set-properties"), "{actions:?}");
-    }
-
-    /// #900: the opt-in covers only the dialects it names.
-    #[tokio::test]
-    async fn replace_names_only_the_uncovered_dialects() {
-        let server = MockServer::start().await;
-        let reps = [
-            ("sqe", "SELECT 1 AS x"),
-            ("spark", "SELECT 1 AS x"),
-            ("trino", "SELECT 1 AS x"),
-        ];
-        let session = replace_session(&server, &reps).await;
-
-        let err = replace_v(&session, &["SPARK".to_string()])
-            .await
-            .expect_err("trino text is not covered");
-        let text = err.to_string();
-        assert!(text.contains("drop the trino representation"), "{text}");
-        assert!(text.contains("drop_dialects = 'trino'"), "{text}");
-        assert!(posts(&server).await.is_empty());
     }
 
     fn update_actions(updates: &[iceberg::ViewUpdate]) -> Vec<String> {
@@ -8224,30 +8345,32 @@ mod rest_prefix_tests {
     }
 
     #[tokio::test]
-    async fn access_check_uses_the_advertised_prefix_verbatim() {
-        // Already percent-encoded on the wire; wiremock matches the raw path.
-        let server = server_with(
-            serde_json::json!({"prefix": "main%7Cwarehouse"}),
-            "/v1/main%7Cwarehouse/namespaces/demo/tables/events",
-        )
-        .await;
-        session(&server, "tok-prefix")
-            .await
-            .authorize_table_access(&events())
-            .await
-            .expect("HEAD under the advertised prefix");
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn no_advertised_prefix_means_no_segment() {
-        let server = server_with(serde_json::json!({}), "/v1/namespaces/demo/tables/events").await;
-        session(&server, "tok-noprefix")
-            .await
-            .authorize_table_access(&events())
-            .await
-            .expect("HEAD without a prefix segment");
-        server.verify().await;
+    async fn access_check_prefix_table() {
+        // (label, config overrides, token, the table HEAD path the check must hit)
+        let rows = [
+            (
+                // Already percent-encoded on the wire; wiremock matches the raw path.
+                "access_check_uses_the_advertised_prefix_verbatim",
+                serde_json::json!({"prefix": "main%7Cwarehouse"}),
+                "tok-prefix",
+                "/v1/main%7Cwarehouse/namespaces/demo/tables/events",
+            ),
+            (
+                "no_advertised_prefix_means_no_segment",
+                serde_json::json!({}),
+                "tok-noprefix",
+                "/v1/namespaces/demo/tables/events",
+            ),
+        ];
+        for (label, overrides, token, table_path) in rows {
+            let server = server_with(overrides, table_path).await;
+            session(&server, token)
+                .await
+                .authorize_table_access(&events())
+                .await
+                .unwrap_or_else(|e| panic!("{label}: HEAD under the expected path: {e}"));
+            server.verify().await;
+        }
     }
 
     /// A breaker due for its recovery probe: the URL is built before the

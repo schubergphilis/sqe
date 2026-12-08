@@ -490,20 +490,42 @@ mod scope_tests {
     /// `--glue-database Claude,billing_raw` scopes to `claude` and `billing_raw`
     /// and a lookup in either case is answered.
     #[test]
-    fn the_scope_is_lower_cased_trimmed_and_deduplicated() {
-        let s = source(&["Claude", " billing_raw ", "claude", ""]);
-        assert_eq!(s.scope(), ["billing_raw", "claude"]);
-        assert!(!s.database_blocked("claude"));
-        assert!(!s.database_blocked("CLAUDE"));
-        assert!(!s.database_blocked("billing_raw"));
-        assert!(s.database_blocked("usage_data_raw"));
-    }
-
-    #[test]
-    fn an_empty_scope_blocks_nothing() {
-        let s = source(&[]);
-        assert!(s.scope().is_empty());
-        assert!(!s.database_blocked("anything"));
+    fn glue_scope_table() {
+        // (label, configured scope, folded scope, names not blocked, names blocked)
+        let rows: [(&str, &[&str], &[&str], &[&str], &[&str]); 2] = [
+            (
+                "the_scope_is_lower_cased_trimmed_and_deduplicated",
+                &["Claude", " billing_raw ", "claude", ""],
+                &["billing_raw", "claude"],
+                &["claude", "CLAUDE", "billing_raw"],
+                &["usage_data_raw"],
+            ),
+            (
+                "an_empty_scope_blocks_nothing",
+                &[],
+                &[],
+                &["anything"],
+                &[],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, configured, folded, open, blocked) in rows {
+            let s = source(configured);
+            if format!("{:?}", s.scope()) != format!("{:?}", folded) {
+                failures.push(format!("{label}: scope {:?} != {folded:?}", s.scope()));
+            }
+            for n in open {
+                if s.database_blocked(n) {
+                    failures.push(format!("{label}: {n} must not be blocked"));
+                }
+            }
+            for n in blocked {
+                if !s.database_blocked(n) {
+                    failures.push(format!("{label}: {n} must be blocked"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
 
@@ -604,55 +626,83 @@ mod error_classification_tests {
     }
 
     #[test]
-    fn a_dispatch_failure_about_credentials_names_the_cause_and_region() {
-        // What the SDK produces when the SSO session is over: Display is
-        // "dispatch failure", the reason is two sources down.
-        let err = classify_glue_error(
-            "get_databases",
-            Some("eu-central-1"),
-            "DispatchFailure(DispatchFailure { source: ConnectorError { kind: User, .. } })",
-            &chain(&[
-                "dispatch failure",
-                "user error",
-                "failed to load credentials: the SSO session has expired",
-            ]),
-        );
-        let text = err.to_string();
-        assert!(matches!(err, HiveError::Credentials(_)), "{text}");
-        assert!(text.contains("AWS credentials missing or expired for the Glue catalog"), "{text}");
-        assert!(text.contains("region=eu-central-1"), "{text}");
-        assert!(text.contains("op=get_databases"), "{text}");
-        assert!(text.contains("SSO session has expired"), "{text}");
-        assert!(text.contains("aws sso login"), "{text}");
-    }
-
-    #[test]
-    fn no_credentials_in_the_chain_is_a_credential_failure_too() {
-        let err = classify_glue_error(
-            "get_table",
-            None,
-            "DispatchFailure(DispatchFailure { source: ConnectorError { kind: User, .. } })",
-            &chain(&["dispatch failure", "user error", "no providers in chain provided credentials"]),
-        );
-        assert!(matches!(err, HiveError::Credentials(_)), "{err}");
-        assert!(err.to_string().contains("region=unset"), "{err}");
-    }
-
-    #[test]
-    fn a_stale_session_token_rejected_by_sts_is_a_credential_failure() {
-        for code in [
+    fn classify_glue_error_credentials_table() {
+        let dispatch_user =
+            "DispatchFailure(DispatchFailure { source: ConnectorError { kind: User, .. } })";
+        let sts_chain = [
+            "service error",
+            "unhandled error",
+            "The security token included in the request is invalid",
+        ];
+        let sts_codes = [
             "UnrecognizedClientException",
             "ExpiredTokenException",
             "InvalidSignatureException",
-        ] {
-            let err = classify_glue_error(
+        ];
+        let sts = |code: &str| {
+            format!(
+                "ServiceError(ServiceError {{ source: Unhandled(Unhandled {{ code: {code} }}) }})"
+            )
+        };
+        // (label, op, region, Debug text, error chain, text the message must hold)
+        let mut rows: Vec<(String, &str, Option<&str>, String, Vec<String>, Vec<&str>)> = vec![
+            (
+                // What the SDK produces when the SSO session is over: Display is
+                // "dispatch failure", the reason is two sources down.
+                "a_dispatch_failure_about_credentials_names_the_cause_and_region".into(),
+                "get_databases",
+                Some("eu-central-1"),
+                dispatch_user.into(),
+                chain(&[
+                    "dispatch failure",
+                    "user error",
+                    "failed to load credentials: the SSO session has expired",
+                ]),
+                vec![
+                    "AWS credentials missing or expired for the Glue catalog",
+                    "region=eu-central-1",
+                    "op=get_databases",
+                    "SSO session has expired",
+                    "aws sso login",
+                ],
+            ),
+            (
+                "no_credentials_in_the_chain_is_a_credential_failure_too".into(),
+                "get_table",
+                None,
+                dispatch_user.into(),
+                chain(&[
+                    "dispatch failure",
+                    "user error",
+                    "no providers in chain provided credentials",
+                ]),
+                vec!["region=unset"],
+            ),
+        ];
+        for code in sts_codes {
+            rows.push((
+                format!("a_stale_session_token_rejected_by_sts_is_a_credential_failure ({code})"),
                 "get_tables",
                 Some("eu-west-1"),
-                &format!("ServiceError(ServiceError {{ source: Unhandled(Unhandled {{ code: {code} }}) }})"),
-                &chain(&["service error", "unhandled error", "The security token included in the request is invalid"]),
-            );
-            assert!(matches!(err, HiveError::Credentials(_)), "{code}: {err}");
+                sts(code),
+                chain(&sts_chain),
+                vec![],
+            ));
         }
+        let mut failures = Vec::new();
+        for (label, op, region, debug, ch, needles) in rows {
+            let err = classify_glue_error(op, region, &debug, &ch);
+            let text = err.to_string();
+            if !matches!(err, HiveError::Credentials(_)) {
+                failures.push(format!("{label}: not a credentials error: {text}"));
+            }
+            for n in needles {
+                if !text.contains(n) {
+                    failures.push(format!("{label}: `{text}` lacks {n}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

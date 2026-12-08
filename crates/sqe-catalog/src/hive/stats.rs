@@ -136,27 +136,61 @@ mod tests {
     }
 
     #[test]
-    fn total_bytes_is_exact_and_row_count_divides_by_the_width_hint() {
-        let files = vec![meta(1000), meta(1000)];
-        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        let stats = size_only_statistics(&files, row_width_hint(&schema), &schema);
-        assert_eq!(stats.total_byte_size, Precision::Exact(2000));
-        assert_eq!(stats.num_rows, Precision::Inexact(2000 / 8));
-    }
-
-    #[test]
-    fn zero_width_hint_is_clamped_so_division_never_panics() {
-        let files = vec![meta(100)];
-        let schema = Schema::empty();
-        let stats = size_only_statistics(&files, 0, &schema);
-        assert_eq!(stats.num_rows, Precision::Inexact(100));
-    }
-
-    #[test]
-    fn no_files_is_zero_bytes_and_zero_rows_not_absent() {
-        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        let stats = size_only_statistics(&[], row_width_hint(&schema), &schema);
-        assert_eq!(stats.total_byte_size, Precision::Exact(0));
-        assert_eq!(stats.num_rows, Precision::Inexact(0));
+    fn size_only_statistics_table() {
+        // (label, file sizes, schema, width hint (None = derive from schema),
+        //  expected total bytes, expected rows)
+        let int_schema = || Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let rows: Vec<(
+            &str,
+            Vec<u64>,
+            Schema,
+            Option<usize>,
+            Precision<usize>,
+            Precision<usize>,
+        )> = vec![
+            (
+                "total_bytes_is_exact_and_row_count_divides_by_the_width_hint",
+                vec![1000, 1000],
+                int_schema(),
+                None,
+                Precision::Exact(2000),
+                Precision::Inexact(2000 / 8),
+            ),
+            (
+                "zero_width_hint_is_clamped_so_division_never_panics",
+                vec![100],
+                Schema::empty(),
+                Some(0),
+                Precision::Exact(100),
+                Precision::Inexact(100),
+            ),
+            (
+                "no_files_is_zero_bytes_and_zero_rows_not_absent",
+                vec![],
+                int_schema(),
+                None,
+                Precision::Exact(0),
+                Precision::Inexact(0),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sizes, schema, hint, want_bytes, want_rows) in rows {
+            let files: Vec<ObjectMeta> = sizes.into_iter().map(meta).collect();
+            let hint = hint.unwrap_or_else(|| row_width_hint(&schema));
+            let stats = size_only_statistics(&files, hint, &schema);
+            if stats.total_byte_size != want_bytes {
+                failures.push(format!(
+                    "{label}: bytes {:?}, want {want_bytes:?}",
+                    stats.total_byte_size
+                ));
+            }
+            if stats.num_rows != want_rows {
+                failures.push(format!(
+                    "{label}: rows {:?}, want {want_rows:?}",
+                    stats.num_rows
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -33,99 +33,80 @@ fn warehouse_opt(path: &str) -> BTreeMap<String, OptionValue> {
     o
 }
 
-/// A SQL catalog stores metadata pointers, not the data, so the data root cannot
-/// be inferred from the connection URL. Missing `WAREHOUSE` has to be an error
-/// rather than a guess, and it must be raised before any connection attempt.
+/// Contract errors raised BEFORE the builder opens a connection.
+/// - missing `WAREHOUSE`: a SQL catalog stores metadata pointers, not the data,
+///   so the data root cannot be inferred from the URL; an error, not a guess.
+/// - a secret of the wrong kind is a configuration mistake worth naming;
+///   silently ignoring it would connect unauthenticated and fail later with a
+///   confusing database error.
 #[tokio::test]
-async fn warehouse_is_required() {
-    let secrets = SecretStore::new();
-    let err = build_catalog(
-        "jdbc:postgresql://127.0.0.1:1/db",
-        CatalogKind::Jdbc,
-        &BTreeMap::new(),
-        &secrets,
-    )
-    .await
-    .expect_err("missing WAREHOUSE must fail");
-    assert!(
-        err.contains("WAREHOUSE"),
-        "error should name the missing option, got: {err}"
-    );
-}
+async fn jdbc_build_catalog_option_errors() {
+    let url = "jdbc:postgresql://127.0.0.1:1/db";
+    let bearer = || Secret::Bearer {
+        token: "not-a-basic-secret".to_string(),
+    };
+    let secret_opt = |name: &str| {
+        let mut o = warehouse_opt("/tmp/sqe-jdbc-test");
+        o.insert(
+            "SECRET".to_string(),
+            OptionValue::SecretRef(name.to_string()),
+        );
+        o
+    };
+    // (label, location, secret to create, options, substring the error must carry)
+    let cases: Vec<(
+        &str,
+        &str,
+        Option<(&str, Secret)>,
+        BTreeMap<String, OptionValue>,
+        &str,
+    )> = vec![
+        (
+            "warehouse_is_required",
+            url,
+            None,
+            BTreeMap::new(),
+            "WAREHOUSE",
+        ),
+        (
+            "empty_location_is_rejected",
+            "   ",
+            None,
+            warehouse_opt("/tmp/sqe-jdbc-test"),
+            "location",
+        ),
+        (
+            "a_non_basic_secret_is_refused_by_kind",
+            url,
+            Some(("wrong_kind", bearer())),
+            secret_opt("wrong_kind"),
+            "basic",
+        ),
+        (
+            // An unresolvable secret must fail with some message.
+            "an_unknown_secret_reference_is_refused",
+            url,
+            None,
+            secret_opt("no_such_secret"),
+            "",
+        ),
+    ];
 
-#[tokio::test]
-async fn empty_location_is_rejected() {
-    let secrets = SecretStore::new();
-    let err = build_catalog(
-        "   ",
-        CatalogKind::Jdbc,
-        &warehouse_opt("/tmp/sqe-jdbc-test"),
-        &secrets,
-    )
-    .await
-    .expect_err("blank location must fail");
-    assert!(
-        err.contains("location"),
-        "error should mention the location, got: {err}"
-    );
-}
-
-/// A secret of the wrong kind is a configuration mistake worth naming. Silently
-/// ignoring it would connect unauthenticated and fail later with a confusing
-/// database error instead.
-#[tokio::test]
-async fn a_non_basic_secret_is_refused_by_kind() {
-    let secrets = SecretStore::new();
-    secrets
-        .create(
-            "wrong_kind",
-            Secret::Bearer {
-                token: "not-a-basic-secret".to_string(),
-            },
-        )
-        .expect("create secret");
-
-    let mut options = warehouse_opt("/tmp/sqe-jdbc-test");
-    options.insert(
-        "SECRET".to_string(),
-        OptionValue::SecretRef("wrong_kind".to_string()),
-    );
-
-    let err = build_catalog(
-        "jdbc:postgresql://127.0.0.1:1/db",
-        CatalogKind::Jdbc,
-        &options,
-        &secrets,
-    )
-    .await
-    .expect_err("a bearer secret must be refused for TYPE jdbc");
-    assert!(
-        err.contains("basic"),
-        "error should say basic is expected, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn an_unknown_secret_reference_is_refused() {
-    let secrets = SecretStore::new();
-    let mut options = warehouse_opt("/tmp/sqe-jdbc-test");
-    options.insert(
-        "SECRET".to_string(),
-        OptionValue::SecretRef("no_such_secret".to_string()),
-    );
-
-    let err = build_catalog(
-        "jdbc:postgresql://127.0.0.1:1/db",
-        CatalogKind::Jdbc,
-        &options,
-        &secrets,
-    )
-    .await
-    .expect_err("an unresolvable secret must fail");
-    assert!(
-        !err.is_empty(),
-        "an unresolvable secret must produce a message"
-    );
+    let mut failures: Vec<String> = Vec::new();
+    for (label, location, secret, options, want) in cases {
+        let secrets = SecretStore::new();
+        if let Some((name, sec)) = secret {
+            secrets.create(name, sec).expect("create secret");
+        }
+        match build_catalog(location, CatalogKind::Jdbc, &options, &secrets).await {
+            Ok(_) => failures.push(format!("{label}: expected an error, got Ok")),
+            Err(e) if e.is_empty() || !e.contains(want) => {
+                failures.push(format!("{label}: error {e:?} should contain {want:?}"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
 
 /// The ATTACH surface end to end against a real database: prefix stripping, the
