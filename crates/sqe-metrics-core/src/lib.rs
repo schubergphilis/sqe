@@ -1864,19 +1864,49 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_fragments_executed_counter() {
-        let m = WorkerMetricsRegistry::new().unwrap();
-        m.fragments_executed.inc();
-        m.fragments_executed.inc();
-        assert_eq!(m.fragments_executed.get(), 2.0);
-    }
-
-    #[test]
-    fn test_worker_rows_scanned_counter() {
-        let m = WorkerMetricsRegistry::new().unwrap();
-        m.rows_scanned.inc_by(500.0);
-        m.rows_scanned.inc_by(300.0);
-        assert_eq!(m.rows_scanned.get(), 800.0);
+    fn worker_counters_accumulate() {
+        // (label, registry, drive the counter and read it back, want)
+        type Drive = fn(&WorkerMetricsRegistry) -> f64;
+        let cases: Vec<(&str, WorkerMetricsRegistry, Drive, f64)> = vec![
+            (
+                "test_worker_fragments_executed_counter",
+                WorkerMetricsRegistry::new().unwrap(),
+                |m| {
+                    m.fragments_executed.inc();
+                    m.fragments_executed.inc();
+                    m.fragments_executed.get()
+                },
+                2.0,
+            ),
+            (
+                "test_worker_rows_scanned_counter",
+                WorkerMetricsRegistry::new().unwrap(),
+                |m| {
+                    m.rows_scanned.inc_by(500.0);
+                    m.rows_scanned.inc_by(300.0);
+                    m.rows_scanned.get()
+                },
+                800.0,
+            ),
+            // Confirm the Default trait works.
+            (
+                "test_worker_metrics_default",
+                WorkerMetricsRegistry::default(),
+                |m| {
+                    m.fragments_executed.inc();
+                    m.fragments_executed.get()
+                },
+                1.0,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, m, drive, want) in cases {
+            let got = drive(&m);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1896,13 +1926,5 @@ mod tests {
         assert_eq!(m.fragment_duration.get_sample_count(), 3);
         let sum = m.fragment_duration.get_sample_sum();
         assert!((sum - 2.6).abs() < 1e-9);
-    }
-
-    #[test]
-    fn test_worker_metrics_default() {
-        let m = WorkerMetricsRegistry::default();
-        // Confirm Default trait works
-        m.fragments_executed.inc();
-        assert_eq!(m.fragments_executed.get(), 1.0);
     }
 }
