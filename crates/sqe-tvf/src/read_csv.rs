@@ -420,48 +420,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_single_byte_accepts_one_char() {
-        assert_eq!(parse_single_byte("delimiter", ",").unwrap(), b',');
-        assert_eq!(parse_single_byte("delimiter", "\t").unwrap(), b'\t');
+    fn parse_single_byte_cases() {
+        // (label, input, expected: Some(byte) = Ok, None = Err)
+        let cases: [(&str, &str, Option<u8>); 4] = [
+            ("parse_single_byte_accepts_one_char/comma", ",", Some(b',')),
+            ("parse_single_byte_accepts_one_char/tab", "\t", Some(b'\t')),
+            ("parse_single_byte_rejects_multi_char/arrow", "->", None),
+            ("parse_single_byte_rejects_multi_char/empty", "", None),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = parse_single_byte("delimiter", input).ok();
+            if got != want {
+                failures.push(format!("{label}: {input:?}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn parse_single_byte_rejects_multi_char() {
-        assert!(parse_single_byte("delimiter", "->").is_err());
-        assert!(parse_single_byte("delimiter", "").is_err());
+    fn parse_bool_cases() {
+        // (label, input, expected: Some(bool) = Ok, None = Err)
+        let cases: [(&str, &str, Option<bool>); 7] = [
+            ("parse_bool_accepts_common_forms/true", "true", Some(true)),
+            ("parse_bool_accepts_common_forms/TRUE", "TRUE", Some(true)),
+            ("parse_bool_accepts_common_forms/1", "1", Some(true)),
+            ("parse_bool_accepts_common_forms/yes", "yes", Some(true)),
+            (
+                "parse_bool_accepts_common_forms/false",
+                "false",
+                Some(false),
+            ),
+            ("parse_bool_accepts_common_forms/0", "0", Some(false)),
+            ("parse_bool_rejects_garbage", "maybe", None),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = parse_bool("has_header", input).ok();
+            if got != want {
+                failures.push(format!("{label}: {input:?}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn parse_bool_accepts_common_forms() {
-        assert!(parse_bool("has_header", "true").unwrap());
-        assert!(parse_bool("has_header", "TRUE").unwrap());
-        assert!(parse_bool("has_header", "1").unwrap());
-        assert!(parse_bool("has_header", "yes").unwrap());
-        assert!(!parse_bool("has_header", "false").unwrap());
-        assert!(!parse_bool("has_header", "0").unwrap());
-    }
-
-    #[test]
-    fn parse_bool_rejects_garbage() {
-        assert!(parse_bool("has_header", "maybe").is_err());
-    }
-
-    #[test]
-    fn delimiter_for_extension_picks_per_format() {
-        assert_eq!(delimiter_for_extension("data.csv"), Some(b','));
-        assert_eq!(delimiter_for_extension("data.tsv"), Some(b'\t'));
-        assert_eq!(delimiter_for_extension("data.psv"), Some(b'|'));
-        assert_eq!(delimiter_for_extension("data.ssv"), Some(b';'));
-        assert_eq!(delimiter_for_extension("data.txt"), None);
-    }
-
-    #[test]
-    fn delimiter_for_extension_strips_compression() {
-        // .csv.gz -> still ',' (TSV-and-gz means tab)
-        assert_eq!(delimiter_for_extension("data.csv.gz"), Some(b','));
-        assert_eq!(delimiter_for_extension("data.tsv.bz2"), Some(b'\t'));
-        assert_eq!(delimiter_for_extension("data.tsv.zst"), Some(b'\t'));
-        assert_eq!(delimiter_for_extension("data.psv.xz"), Some(b'|'));
+    fn delimiter_for_extension_cases() {
+        // (label, file name, expected)
+        let cases: [(&str, &str, Option<u8>); 9] = [
+            (
+                "delimiter_for_extension_picks_per_format/csv",
+                "data.csv",
+                Some(b','),
+            ),
+            (
+                "delimiter_for_extension_picks_per_format/tsv",
+                "data.tsv",
+                Some(b'\t'),
+            ),
+            (
+                "delimiter_for_extension_picks_per_format/psv",
+                "data.psv",
+                Some(b'|'),
+            ),
+            (
+                "delimiter_for_extension_picks_per_format/ssv",
+                "data.ssv",
+                Some(b';'),
+            ),
+            (
+                "delimiter_for_extension_picks_per_format/txt",
+                "data.txt",
+                None,
+            ),
+            // .csv.gz -> still ',' (TSV-and-gz means tab)
+            (
+                "delimiter_for_extension_strips_compression/csv.gz",
+                "data.csv.gz",
+                Some(b','),
+            ),
+            (
+                "delimiter_for_extension_strips_compression/tsv.bz2",
+                "data.tsv.bz2",
+                Some(b'\t'),
+            ),
+            (
+                "delimiter_for_extension_strips_compression/tsv.zst",
+                "data.tsv.zst",
+                Some(b'\t'),
+            ),
+            (
+                "delimiter_for_extension_strips_compression/psv.xz",
+                "data.psv.xz",
+                Some(b'|'),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, name, want) in cases {
+            let got = delimiter_for_extension(name);
+            if got != want {
+                failures.push(format!("{label}: {name}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -489,33 +550,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_compression_accepts_aliases() {
-        assert!(parse_compression("auto").unwrap().is_none());
-        assert!(matches!(
-            parse_compression("gzip").unwrap(),
-            Some(FileCompressionType::GZIP)
-        ));
-        assert!(matches!(
-            parse_compression("gz").unwrap(),
-            Some(FileCompressionType::GZIP)
-        ));
-        assert!(matches!(
-            parse_compression("zstd").unwrap(),
-            Some(FileCompressionType::ZSTD)
-        ));
-        assert!(matches!(
-            parse_compression("zst").unwrap(),
-            Some(FileCompressionType::ZSTD)
-        ));
-        assert!(matches!(
-            parse_compression("none").unwrap(),
-            Some(FileCompressionType::UNCOMPRESSED)
-        ));
-    }
-
-    #[test]
-    fn parse_compression_rejects_garbage() {
-        assert!(parse_compression("rar").is_err());
+    fn parse_compression_cases() {
+        // Render a parse result as a short name: "err", "auto", or the codec.
+        fn name(r: Result<Option<FileCompressionType>, impl Sized>) -> &'static str {
+            match r {
+                Err(_) => "err",
+                Ok(None) => "auto",
+                Ok(Some(FileCompressionType::GZIP)) => "gzip",
+                Ok(Some(FileCompressionType::ZSTD)) => "zstd",
+                Ok(Some(FileCompressionType::UNCOMPRESSED)) => "none",
+                Ok(Some(_)) => "other",
+            }
+        }
+        // (label, input, expected name)
+        let cases: [(&str, &str, &str); 7] = [
+            ("parse_compression_accepts_aliases/auto", "auto", "auto"),
+            ("parse_compression_accepts_aliases/gzip", "gzip", "gzip"),
+            ("parse_compression_accepts_aliases/gz", "gz", "gzip"),
+            ("parse_compression_accepts_aliases/zstd", "zstd", "zstd"),
+            ("parse_compression_accepts_aliases/zst", "zst", "zstd"),
+            ("parse_compression_accepts_aliases/none", "none", "none"),
+            ("parse_compression_rejects_garbage", "rar", "err"),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = name(parse_compression(input));
+            if got != want {
+                failures.push(format!("{label}: {input:?}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

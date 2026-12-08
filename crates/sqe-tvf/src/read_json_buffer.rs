@@ -652,24 +652,57 @@ mod tests {
     }
 
     #[test]
-    fn reshape_array_yields_one_line_per_element() {
-        let out = reshape_array_to_ndjson(b"[{\"a\":1},{\"a\":2}]", &mut unbounded()).unwrap();
-        let s = String::from_utf8(out).unwrap();
-        let lines: Vec<&str> = s.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "{\"a\":1}");
-        assert_eq!(lines[1], "{\"a\":2}");
-    }
-
-    #[test]
-    fn reshape_accepts_single_object() {
-        let out = reshape_array_to_ndjson(b"{\"a\":1}", &mut unbounded()).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
-    }
-
-    #[test]
-    fn reshape_rejects_malformed() {
-        assert!(reshape_array_to_ndjson(b"[not json", &mut unbounded()).is_err());
+    fn reshape_cases() {
+        /// What `reshape_array_to_ndjson` should return for a row.
+        enum Want {
+            /// Exactly these lines, in order.
+            Lines(&'static [&'static str]),
+            /// This many lines, content not asserted.
+            Count(usize),
+            Err,
+        }
+        // (label, input, expected)
+        let cases: [(&str, &[u8], Want); 5] = [
+            (
+                "reshape_array_yields_one_line_per_element",
+                b"[{\"a\":1},{\"a\":2}]",
+                Want::Lines(&["{\"a\":1}", "{\"a\":2}"]),
+            ),
+            (
+                "reshape_accepts_single_object",
+                b"{\"a\":1}",
+                Want::Count(1),
+            ),
+            ("reshape_rejects_malformed", b"[not json", Want::Err),
+            ("reshape_rejects_top_level_scalar/number", b"42", Want::Err),
+            (
+                "reshape_rejects_top_level_scalar/string",
+                b"\"hello\"",
+                Want::Err,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = reshape_array_to_ndjson(input, &mut unbounded())
+                .map(|out| String::from_utf8(out).unwrap());
+            match (got, want) {
+                (Ok(s), Want::Lines(w)) => {
+                    let lines: Vec<&str> = s.lines().collect();
+                    if lines != w {
+                        failures.push(format!("{label}: got {lines:?}, want {w:?}"));
+                    }
+                }
+                (Ok(s), Want::Count(n)) => {
+                    if s.lines().count() != n {
+                        failures.push(format!("{label}: got {:?}, want {n} lines", s));
+                    }
+                }
+                (Err(_), Want::Err) => {}
+                (Ok(s), Want::Err) => failures.push(format!("{label}: want Err, got {s:?}")),
+                (Err(e), _) => failures.push(format!("{label}: unexpected Err: {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -706,12 +739,6 @@ mod tests {
             .unwrap()
             .value(0);
         assert_eq!(n, 2);
-    }
-
-    #[test]
-    fn reshape_rejects_top_level_scalar() {
-        assert!(reshape_array_to_ndjson(b"42", &mut unbounded()).is_err());
-        assert!(reshape_array_to_ndjson(b"\"hello\"", &mut unbounded()).is_err());
     }
 
     #[test]
