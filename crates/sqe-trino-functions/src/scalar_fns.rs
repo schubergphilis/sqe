@@ -416,25 +416,52 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn bitwise_and_or_xor() {
-        assert_eq!(scalar_i64("SELECT bitwise_and(5, 3)").await, Some(1));
-        assert_eq!(scalar_i64("SELECT bitwise_or(5, 3)").await, Some(7));
-        assert_eq!(scalar_i64("SELECT bitwise_xor(5, 3)").await, Some(6));
-        assert_eq!(scalar_i64("SELECT bitwise_and(-1, 5)").await, Some(5));
-    }
-
-    #[tokio::test]
-    async fn bitwise_not_matches_trino() {
-        assert_eq!(scalar_i64("SELECT bitwise_not(0)").await, Some(-1));
-        assert_eq!(scalar_i64("SELECT bitwise_not(5)").await, Some(-6));
-    }
-
     // The shift tests moved to `math_fns`, which owns the shifts.
 
     #[tokio::test]
-    async fn bitwise_null_propagates() {
-        assert_eq!(scalar_i64("SELECT bitwise_and(NULL, 3)").await, None);
+    async fn bitwise_matches_trino() {
+        // (label, sql, expected). #346
+        let cases: [(&str, &str, Option<i64>); 7] = [
+            (
+                "bitwise_and_or_xor/and",
+                "SELECT bitwise_and(5, 3)",
+                Some(1),
+            ),
+            ("bitwise_and_or_xor/or", "SELECT bitwise_or(5, 3)", Some(7)),
+            (
+                "bitwise_and_or_xor/xor",
+                "SELECT bitwise_xor(5, 3)",
+                Some(6),
+            ),
+            (
+                "bitwise_and_or_xor/and_negative",
+                "SELECT bitwise_and(-1, 5)",
+                Some(5),
+            ),
+            (
+                "bitwise_not_matches_trino/0",
+                "SELECT bitwise_not(0)",
+                Some(-1),
+            ),
+            (
+                "bitwise_not_matches_trino/5",
+                "SELECT bitwise_not(5)",
+                Some(-6),
+            ),
+            (
+                "bitwise_null_propagates",
+                "SELECT bitwise_and(NULL, 3)",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = scalar_i64(sql).await;
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     async fn array_i64(sql: &str) -> Vec<i64> {
@@ -546,53 +573,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filter_lambda_trino_alias() {
-        // Trino: filter(array, x -> pred) keeps matching elements in order.
-        assert_eq!(
-            hof_i64("SELECT filter(make_array(1,2,3,4), x -> x > 2)").await,
-            vals(&[3, 4])
-        );
-        // The DataFusion name still resolves: the alias did not clobber it.
-        assert_eq!(
-            hof_i64("SELECT array_filter(make_array(1,2,3,4), x -> x > 2)").await,
-            vals(&[3, 4])
-        );
-    }
-
-    #[tokio::test]
-    async fn transform_lambda_trino_alias() {
-        assert_eq!(
-            hof_i64("SELECT transform(make_array(1,2,3), x -> x * 10)").await,
-            vals(&[10, 20, 30])
-        );
-        assert_eq!(
-            hof_i64("SELECT array_transform(make_array(1,2,3), x -> x * 10)").await,
-            vals(&[10, 20, 30])
-        );
-    }
-
-    #[tokio::test]
-    async fn filter_lambda_dropping_all_yields_empty() {
-        // A predicate that matches nothing -> empty array, matching Trino.
-        assert_eq!(
-            hof_i64("SELECT filter(make_array(1,2), x -> x > 9)").await,
-            vals(&[])
-        );
-    }
-
-    #[tokio::test]
-    async fn higher_order_null_element_handling() {
-        // NULL element: transform applies the lambda per element; NULL * 10 is
-        // NULL, so the NULL slot survives in place (Trino parity).
-        assert_eq!(
-            hof_i64("SELECT transform(make_array(1, CAST(NULL AS bigint), 3), x -> x * 10)").await,
-            Some(vec![Some(10), None, Some(30)])
-        );
-        // NULL element under filter: the predicate is NULL (not true), so the
-        // NULL element is dropped, matching Trino's SQL three-valued logic.
-        assert_eq!(
-            hof_i64("SELECT filter(make_array(1, CAST(NULL AS bigint), 3), x -> x > 1)").await,
-            vals(&[3])
-        );
+    async fn lambda_aliases_match_trino() {
+        // (label, sql, expected). #354
+        let cases: Vec<(&str, &str, Option<Vec<Option<i64>>>)> = vec![
+            // Trino: filter(array, x -> pred) keeps matching elements in order.
+            (
+                "filter_lambda_trino_alias/filter",
+                "SELECT filter(make_array(1,2,3,4), x -> x > 2)",
+                vals(&[3, 4]),
+            ),
+            // The DataFusion name still resolves: the alias did not clobber it.
+            (
+                "filter_lambda_trino_alias/array_filter",
+                "SELECT array_filter(make_array(1,2,3,4), x -> x > 2)",
+                vals(&[3, 4]),
+            ),
+            (
+                "transform_lambda_trino_alias/transform",
+                "SELECT transform(make_array(1,2,3), x -> x * 10)",
+                vals(&[10, 20, 30]),
+            ),
+            (
+                "transform_lambda_trino_alias/array_transform",
+                "SELECT array_transform(make_array(1,2,3), x -> x * 10)",
+                vals(&[10, 20, 30]),
+            ),
+            // A predicate that matches nothing -> empty array, matching Trino.
+            (
+                "filter_lambda_dropping_all_yields_empty",
+                "SELECT filter(make_array(1,2), x -> x > 9)",
+                vals(&[]),
+            ),
+            // NULL element: transform applies the lambda per element; NULL * 10 is
+            // NULL, so the NULL slot survives in place (Trino parity).
+            (
+                "higher_order_null_element_handling/transform",
+                "SELECT transform(make_array(1, CAST(NULL AS bigint), 3), x -> x * 10)",
+                Some(vec![Some(10), None, Some(30)]),
+            ),
+            // NULL element under filter: the predicate is NULL (not true), so the
+            // NULL element is dropped, matching Trino's SQL three-valued logic.
+            (
+                "higher_order_null_element_handling/filter",
+                "SELECT filter(make_array(1, CAST(NULL AS bigint), 3), x -> x > 1)",
+                vals(&[3]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = hof_i64(sql).await;
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

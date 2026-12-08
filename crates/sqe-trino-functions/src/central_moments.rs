@@ -333,41 +333,75 @@ mod tests {
     }
 
     #[test]
-    fn skewness_matches_trino_formula() {
-        // [1,2,3,4,10]: mean 4, m2=50, m3=180 -> sqrt(5)*180/50^1.5.
-        let got = run(Moment::Skewness, &[1.0, 2.0, 3.0, 4.0, 10.0]).unwrap();
-        assert!(
-            (got - 1.138_419_957_660_617).abs() < 1e-8,
-            "skewness got {got}"
-        );
-    }
-
-    #[test]
-    fn skewness_of_symmetric_data_is_zero() {
-        let got = run(Moment::Skewness, &[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
-        assert!(
-            got.abs() < 1e-12,
-            "symmetric skewness should be 0, got {got}"
-        );
-    }
-
-    #[test]
-    fn kurtosis_matches_trino_formula() {
-        // [1,2,3,4,10]: m2=50, m4=1394, n=5 -> 20*1394/2500 - 8 = 3.152.
-        let got = run(Moment::Kurtosis, &[1.0, 2.0, 3.0, 4.0, 10.0]).unwrap();
-        assert!((got - 3.152).abs() < 1e-9, "kurtosis got {got}");
-    }
-
-    #[test]
-    fn skewness_needs_three_values() {
-        assert_eq!(run(Moment::Skewness, &[1.0, 2.0]), None);
-        assert!(run(Moment::Skewness, &[1.0, 2.0, 4.0]).is_some());
-    }
-
-    #[test]
-    fn kurtosis_needs_four_values() {
-        assert_eq!(run(Moment::Kurtosis, &[1.0, 2.0, 3.0]), None);
-        assert!(run(Moment::Kurtosis, &[1.0, 2.0, 3.0, 5.0]).is_some());
+    fn moments_match_trino() {
+        enum Want {
+            /// Within the tolerance of the value.
+            Near(f64, f64),
+            Null,
+            NotNull,
+        }
+        use Want::*;
+        // (label, moment, values, expected)
+        let cases: Vec<(&str, Moment, &[f64], Want)> = vec![
+            // [1,2,3,4,10]: mean 4, m2=50, m3=180 -> sqrt(5)*180/50^1.5.
+            (
+                "skewness_matches_trino_formula",
+                Moment::Skewness,
+                &[1.0, 2.0, 3.0, 4.0, 10.0],
+                Near(1.138_419_957_660_617, 1e-8),
+            ),
+            (
+                "skewness_of_symmetric_data_is_zero",
+                Moment::Skewness,
+                &[1.0, 2.0, 3.0, 4.0, 5.0],
+                Near(0.0, 1e-12),
+            ),
+            // [1,2,3,4,10]: m2=50, m4=1394, n=5 -> 20*1394/2500 - 8 = 3.152.
+            (
+                "kurtosis_matches_trino_formula",
+                Moment::Kurtosis,
+                &[1.0, 2.0, 3.0, 4.0, 10.0],
+                Near(3.152, 1e-9),
+            ),
+            (
+                "skewness_needs_three_values/two",
+                Moment::Skewness,
+                &[1.0, 2.0],
+                Null,
+            ),
+            (
+                "skewness_needs_three_values/three",
+                Moment::Skewness,
+                &[1.0, 2.0, 4.0],
+                NotNull,
+            ),
+            (
+                "kurtosis_needs_four_values/three",
+                Moment::Kurtosis,
+                &[1.0, 2.0, 3.0],
+                Null,
+            ),
+            (
+                "kurtosis_needs_four_values/four",
+                Moment::Kurtosis,
+                &[1.0, 2.0, 3.0, 5.0],
+                NotNull,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, moment, vals, want) in cases {
+            let got = run(moment, vals);
+            let ok = match (&want, got) {
+                (Near(v, tol), Some(g)) => (g - v).abs() < *tol,
+                (Null, None) => true,
+                (NotNull, Some(_)) => true,
+                _ => false,
+            };
+            if !ok {
+                failures.push(format!("{label}: got {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

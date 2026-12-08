@@ -1073,56 +1073,132 @@ async fn test_word_stem_lang_alias_still_works() {
 // Aggregate aliases — same UDAF as the DataFusion built-in, exposed under
 // the Trino-spelled name via `with_aliases([...])`.
 
+/// What one aggregate-alias row expects from its single result row.
+enum AggWant {
+    /// First column rendered as text equals this.
+    Text(&'static str),
+    /// First column is an Int64 with this value.
+    Int64(i64),
+    /// First column's text contains every one of these substrings.
+    ContainsAll(&'static [&'static str]),
+    /// First column parses as f64 inside the inclusive band.
+    Band(f64, f64),
+    /// Column 0 is within 1e-9 of the value and of column 1.
+    VarianceOf(f64),
+}
+
 #[tokio::test]
-async fn test_listagg_alias_resolves_to_string_agg() {
+async fn test_aggregate_aliases_table() {
+    // (label, sql, expected). #333 on the variance row.
+    let cases: Vec<(&str, &str, AggWant)> = vec![
+        (
+            "test_listagg_alias_resolves_to_string_agg",
+            "SELECT listagg(v, ',') FROM (VALUES ('a'), ('b'), ('c')) t(v)",
+            // Order is implementation-defined for string_agg without ORDER BY,
+            // but we should see all three letters in the output.
+            AggWant::ContainsAll(&["a", "b", "c"]),
+        ),
+        (
+            "test_bitwise_and_agg_alias",
+            "SELECT bitwise_and_agg(v) FROM (VALUES (12), (10), (6)) t(v)",
+            // 12 & 10 & 6 = 0b1100 & 0b1010 & 0b0110 = 0b0000 = 0
+            AggWant::Int64(0),
+        ),
+        (
+            "test_bitwise_or_agg_alias",
+            "SELECT bitwise_or_agg(v) FROM (VALUES (1), (2), (4)) t(v)",
+            // 1 | 2 | 4 = 7
+            AggWant::Int64(7),
+        ),
+        (
+            // arg_max is a registered alias on max_by (DuckDB / ClickHouse spelling).
+            "test_arg_max_alias_resolves_to_max_by",
+            "SELECT arg_max(v, k) FROM (VALUES ('x', 1), ('y', 5), ('z', 3)) t(v, k)",
+            AggWant::Text("y"),
+        ),
+        (
+            "test_arg_min_alias_resolves_to_min_by",
+            "SELECT arg_min(v, k) FROM (VALUES ('x', 1), ('y', 5), ('z', 3)) t(v, k)",
+            AggWant::Text("x"),
+        ),
+        (
+            // every(x) is the Trino spelling for bool_and(x); aggregates ALL
+            // booleans in the group.
+            "test_every_alias_resolves_to_bool_and/all_true",
+            "SELECT every(v) FROM (VALUES (true), (true), (true)) t(v)",
+            AggWant::Text("true"),
+        ),
+        (
+            // One false row should flip the answer.
+            "test_every_alias_resolves_to_bool_and/one_false",
+            "SELECT every(v) FROM (VALUES (true), (false), (true)) t(v)",
+            AggWant::Text("false"),
+        ),
+        (
+            // variance(x) is the Trino spelling for the sample variance
+            // var_samp(x). var_samp of [1,2,3,4,5] = 2.5. (#333)
+            "test_variance_alias_resolves_to_var_samp",
+            "SELECT variance(v), var_samp(v) \
+             FROM (VALUES (1.0), (2.0), (3.0), (4.0), (5.0)) t(v)",
+            AggWant::VarianceOf(2.5),
+        ),
+        (
+            // approx_percentile(x, p) shares the impl with approx_percentile_cont.
+            // Median of 1..=9 is 5; assert the result is in a tight band around 5.
+            "test_approx_percentile_alias",
+            "SELECT approx_percentile(v, 0.5) FROM \
+             (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9)) t(v)",
+            AggWant::Band(4.0, 6.0),
+        ),
+    ];
     let ctx = ctx().await;
-    let df = ctx
-        .sql("SELECT listagg(v, ',') FROM (VALUES ('a'), ('b'), ('c')) t(v)")
-        .await
-        .expect("listagg parse");
-    let batches = df.collect().await.expect("listagg execute");
-    let s = array_value_to_string(batches[0].column(0), 0).unwrap();
-    // Order is implementation-defined for string_agg without ORDER BY,
-    // but we should see all three letters in the output.
-    for ch in ["a", "b", "c"] {
-        assert!(s.contains(ch), "listagg output should contain '{ch}': {s}");
+    let mut failures = Vec::new();
+    for (label, sql, want) in cases {
+        let df = ctx.sql(sql).await.expect("aggregate alias parse");
+        let batches = df.collect().await.expect("aggregate alias execute");
+        let col = batches[0].column(0);
+        let text = array_value_to_string(col, 0).unwrap();
+        match want {
+            AggWant::Text(w) => {
+                if text != w {
+                    failures.push(format!("{label}: got {text:?}, want {w:?}"));
+                }
+            }
+            AggWant::Int64(w) => match col.as_any().downcast_ref::<Int64Array>() {
+                Some(a) if a.value(0) == w => {}
+                Some(a) => failures.push(format!("{label}: got {}, want {w}", a.value(0))),
+                None => failures.push(format!("{label}: result is not Int64: {text}")),
+            },
+            AggWant::ContainsAll(parts) => {
+                for ch in parts {
+                    if !text.contains(ch) {
+                        failures.push(format!("{label}: output should contain {ch:?}: {text}"));
+                    }
+                }
+            }
+            AggWant::Band(lo, hi) => match text.parse::<f64>() {
+                Ok(v) if (lo..=hi).contains(&v) => {}
+                Ok(v) => failures.push(format!("{label}: {v} outside {lo}..={hi}")),
+                Err(e) => failures.push(format!("{label}: {text:?} is not f64: {e}")),
+            },
+            AggWant::VarianceOf(w) => {
+                let variance: f64 = text.parse().expect("variance result must parse as f64");
+                let var_samp: f64 = array_value_to_string(batches[0].column(1), 0)
+                    .unwrap()
+                    .parse()
+                    .expect("var_samp result must parse as f64");
+                if (variance - w).abs() >= 1e-9 {
+                    failures.push(format!("{label}: variance should be {w}, got {variance}"));
+                }
+                if (variance - var_samp).abs() >= 1e-9 {
+                    failures.push(format!(
+                        "{label}: variance must equal var_samp ({variance} vs {var_samp})"
+                    ));
+                }
+            }
+        }
     }
-}
-
-#[tokio::test]
-async fn test_bitwise_and_agg_alias() {
-    let ctx = ctx().await;
-    let df = ctx
-        .sql("SELECT bitwise_and_agg(v) FROM (VALUES (12), (10), (6)) t(v)")
-        .await
-        .expect("bitwise_and_agg parse");
-    let batches = df.collect().await.expect("bitwise_and_agg execute");
-    // 12 & 10 & 6 = 0b1100 & 0b1010 & 0b0110 = 0b0000 = 0
-    let v = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("Int64 result")
-        .value(0);
-    assert_eq!(v, 0);
-}
-
-#[tokio::test]
-async fn test_bitwise_or_agg_alias() {
-    let ctx = ctx().await;
-    let df = ctx
-        .sql("SELECT bitwise_or_agg(v) FROM (VALUES (1), (2), (4)) t(v)")
-        .await
-        .expect("bitwise_or_agg parse");
-    let batches = df.collect().await.expect("bitwise_or_agg execute");
-    let v = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("Int64 result")
-        .value(0);
-    // 1 | 2 | 4 = 7
-    assert_eq!(v, 7);
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]
@@ -1157,31 +1233,6 @@ async fn test_min_by_picks_correct_row() {
 }
 
 #[tokio::test]
-async fn test_arg_max_alias_resolves_to_max_by() {
-    // arg_max is a registered alias on max_by (DuckDB / ClickHouse spelling).
-    let ctx = ctx().await;
-    let df = ctx
-        .sql("SELECT arg_max(v, k) FROM (VALUES ('x', 1), ('y', 5), ('z', 3)) t(v, k)")
-        .await
-        .expect("arg_max parse");
-    let batches = df.collect().await.expect("arg_max execute");
-    let s = array_value_to_string(batches[0].column(0), 0).unwrap();
-    assert_eq!(s, "y");
-}
-
-#[tokio::test]
-async fn test_arg_min_alias_resolves_to_min_by() {
-    let ctx = ctx().await;
-    let df = ctx
-        .sql("SELECT arg_min(v, k) FROM (VALUES ('x', 1), ('y', 5), ('z', 3)) t(v, k)")
-        .await
-        .expect("arg_min parse");
-    let batches = df.collect().await.expect("arg_min execute");
-    let s = array_value_to_string(batches[0].column(0), 0).unwrap();
-    assert_eq!(s, "x");
-}
-
-#[tokio::test]
 async fn test_max_by_with_group_by() {
     // dbt's typical use: max_by per partition. Here we group by region
     // and pick the customer with the highest score per region.
@@ -1207,60 +1258,6 @@ async fn test_max_by_with_group_by() {
     assert_eq!(region, "EU");
     assert_eq!(top_eu, "bob", "EU top scorer");
     assert_eq!(top_us, "dave", "US top scorer");
-}
-
-#[tokio::test]
-async fn test_every_alias_resolves_to_bool_and() {
-    // every(x) is the Trino spelling for bool_and(x); aggregates ALL
-    // booleans in the group.
-    let ctx = ctx().await;
-    let df = ctx
-        .sql("SELECT every(v) FROM (VALUES (true), (true), (true)) t(v)")
-        .await
-        .expect("every parse");
-    let batches = df.collect().await.expect("every execute");
-    let s = array_value_to_string(batches[0].column(0), 0).unwrap();
-    assert_eq!(s, "true", "every of all-true should be true");
-
-    // One false row should flip the answer.
-    let df2 = ctx
-        .sql("SELECT every(v) FROM (VALUES (true), (false), (true)) t(v)")
-        .await
-        .expect("every2 parse");
-    let batches2 = df2.collect().await.expect("every2 execute");
-    let s2 = array_value_to_string(batches2[0].column(0), 0).unwrap();
-    assert_eq!(s2, "false", "every with one false should be false");
-}
-
-#[tokio::test]
-async fn test_variance_alias_resolves_to_var_samp() {
-    // variance(x) is the Trino spelling for the sample variance var_samp(x).
-    // var_samp of [1,2,3,4,5] = 2.5. (#333)
-    let ctx = ctx().await;
-    let df = ctx
-        .sql(
-            "SELECT variance(v), var_samp(v) \
-             FROM (VALUES (1.0), (2.0), (3.0), (4.0), (5.0)) t(v)",
-        )
-        .await
-        .expect("variance parse");
-    let batches = df.collect().await.expect("variance execute");
-    let variance: f64 = array_value_to_string(batches[0].column(0), 0)
-        .unwrap()
-        .parse()
-        .expect("variance result must parse as f64");
-    let var_samp: f64 = array_value_to_string(batches[0].column(1), 0)
-        .unwrap()
-        .parse()
-        .expect("var_samp result must parse as f64");
-    assert!(
-        (variance - 2.5).abs() < 1e-9,
-        "variance([1..5]) should be 2.5, got {variance}"
-    );
-    assert!(
-        (variance - var_samp).abs() < 1e-9,
-        "variance must equal var_samp ({variance} vs {var_samp})"
-    );
 }
 
 #[tokio::test]
@@ -1292,29 +1289,6 @@ async fn test_skewness_and_kurtosis_over_sql() {
     assert!(
         (kurtosis - 3.152).abs() < 1e-9,
         "kurtosis([1,2,3,4,10]) should be 3.152, got {kurtosis}"
-    );
-}
-
-#[tokio::test]
-async fn test_approx_percentile_alias() {
-    let ctx = ctx().await;
-    // approx_percentile(x, p) shares the impl with approx_percentile_cont.
-    // Median of 1..=9 is 5; assert the result is in a tight band around 5.
-    let df = ctx
-        .sql(
-            "SELECT approx_percentile(v, 0.5) FROM \
-             (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9)) t(v)",
-        )
-        .await
-        .expect("approx_percentile parse");
-    let batches = df.collect().await.expect("approx_percentile execute");
-    let s = array_value_to_string(batches[0].column(0), 0).unwrap();
-    let parsed: f64 = s
-        .parse()
-        .expect("approx_percentile result must parse as f64");
-    assert!(
-        (4.0..=6.0).contains(&parsed),
-        "approx_percentile median should land near 5, got {parsed}"
     );
 }
 

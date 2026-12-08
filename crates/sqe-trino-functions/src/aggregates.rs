@@ -422,48 +422,60 @@ mod tests {
     }
 
     #[test]
-    fn max_by_picks_x_at_max_y() {
-        let mut acc = make_acc(Direction::Max);
-        let x: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-        let y: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 3.0, 2.0]));
-        acc.update_batch(&[x, y]).unwrap();
-        let result = acc.evaluate().unwrap();
-        assert_eq!(result, ScalarValue::Utf8(Some("b".to_string())));
-    }
-
-    #[test]
-    fn min_by_picks_x_at_min_y() {
-        let mut acc = make_acc(Direction::Min);
-        let x: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-        let y: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 3.0, 2.0]));
-        acc.update_batch(&[x, y]).unwrap();
-        assert_eq!(
-            acc.evaluate().unwrap(),
-            ScalarValue::Utf8(Some("a".to_string()))
+    fn max_min_by_cases() {
+        // (label, direction, x, y, expected)
+        type Case = (
+            &'static str,
+            Direction,
+            Vec<Option<&'static str>>,
+            Vec<Option<f64>>,
+            Option<&'static str>,
         );
-    }
-
-    #[test]
-    fn null_ys_are_skipped() {
-        let mut acc = make_acc(Direction::Max);
-        let x: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c")]));
-        let y: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), None, Some(2.0)]));
-        acc.update_batch(&[x, y]).unwrap();
-        // The NULL y at index 1 should be skipped; max y is 2.0 -> x = "c".
-        assert_eq!(
-            acc.evaluate().unwrap(),
-            ScalarValue::Utf8(Some("c".to_string()))
-        );
-    }
-
-    #[test]
-    fn empty_group_returns_typed_null() {
-        let mut acc = make_acc(Direction::Max);
-        let x: ArrayRef = Arc::new(StringArray::from(vec![Option::<&str>::None]));
-        let y: ArrayRef = Arc::new(Float64Array::from(vec![Option::<f64>::None]));
-        acc.update_batch(&[x, y]).unwrap();
-        // All NULL y -> nothing observed -> typed NULL of x's type.
-        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Utf8(None));
+        let cases: Vec<Case> = vec![
+            (
+                "max_by_picks_x_at_max_y",
+                Direction::Max,
+                vec![Some("a"), Some("b"), Some("c")],
+                vec![Some(1.0), Some(3.0), Some(2.0)],
+                Some("b"),
+            ),
+            (
+                "min_by_picks_x_at_min_y",
+                Direction::Min,
+                vec![Some("a"), Some("b"), Some("c")],
+                vec![Some(1.0), Some(3.0), Some(2.0)],
+                Some("a"),
+            ),
+            // The NULL y at index 1 should be skipped; max y is 2.0 -> x = "c".
+            (
+                "null_ys_are_skipped",
+                Direction::Max,
+                vec![Some("a"), Some("b"), Some("c")],
+                vec![Some(1.0), None, Some(2.0)],
+                Some("c"),
+            ),
+            // All NULL y -> nothing observed -> typed NULL of x's type.
+            (
+                "empty_group_returns_typed_null",
+                Direction::Max,
+                vec![None],
+                vec![None],
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, direction, x, y, want) in cases {
+            let mut acc = make_acc(direction);
+            let x: ArrayRef = Arc::new(StringArray::from(x));
+            let y: ArrayRef = Arc::new(Float64Array::from(y));
+            acc.update_batch(&[x, y]).unwrap();
+            let got = acc.evaluate().unwrap();
+            let want = ScalarValue::Utf8(want.map(str::to_string));
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

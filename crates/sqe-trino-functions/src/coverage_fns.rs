@@ -773,20 +773,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contains_array_is_three_valued() {
-        assert_eq!(
-            one_bool("SELECT contains(make_array(1,2,3), 2)").await,
-            Some(true)
-        );
-        assert_eq!(
-            one_bool("SELECT contains(make_array(1,2,3), 9)").await,
-            Some(false)
-        );
-        // absent + a NULL present -> NULL
-        assert_eq!(
-            one_bool("SELECT contains(make_array(1, CAST(NULL AS int), 3), 2)").await,
-            None
-        );
+    async fn contains_cases() {
+        // (label, sql, expected). #356
+        let cases: [(&str, &str, Option<bool>); 5] = [
+            (
+                "contains_array_is_three_valued/present",
+                "SELECT contains(make_array(1,2,3), 2)",
+                Some(true),
+            ),
+            (
+                "contains_array_is_three_valued/absent",
+                "SELECT contains(make_array(1,2,3), 9)",
+                Some(false),
+            ),
+            // absent + a NULL present -> NULL
+            (
+                "contains_array_is_three_valued/null_element",
+                "SELECT contains(make_array(1, CAST(NULL AS int), 3), 2)",
+                None,
+            ),
+            (
+                "contains_string_still_works/present",
+                "SELECT contains('hello world', 'world')",
+                Some(true),
+            ),
+            (
+                "contains_string_still_works/absent",
+                "SELECT contains('hello', 'zzz')",
+                Some(false),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = one_bool(sql).await;
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     async fn one_f64(sql: &str) -> Option<f64> {
@@ -870,17 +894,5 @@ mod tests {
         )
         .await;
         assert!((got.unwrap() - 1.0).abs() < 1e-12);
-    }
-
-    #[tokio::test]
-    async fn contains_string_still_works() {
-        assert_eq!(
-            one_bool("SELECT contains('hello world', 'world')").await,
-            Some(true)
-        );
-        assert_eq!(
-            one_bool("SELECT contains('hello', 'zzz')").await,
-            Some(false)
-        );
     }
 }
