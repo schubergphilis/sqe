@@ -10094,65 +10094,68 @@ mod tests {
     }
 
     #[test]
-    fn resolve_table_ident_unqualified_uses_session_schema() {
-        // #357: an unqualified write target resolves against the session's
-        // X-Trino-Schema, matching the read path, not the hard-coded `default`.
+    fn resolve_table_ident_table() {
         use sqlparser::ast::Ident;
-        let session = test_session(Some("sesstest"));
-        let name = ObjectName::from(vec![Ident::new("s357")]);
-        let ident = resolve_table_ident(&name, &session).unwrap();
-        assert_eq!(
-            ident.namespace(),
-            &NamespaceIdent::new("sesstest".to_string())
-        );
-        assert_eq!(ident.name(), "s357");
-    }
-
-    #[test]
-    fn resolve_table_ident_unqualified_falls_back_to_default() {
-        // No session schema set (and empty-string treated as unset) -> `default`.
-        use sqlparser::ast::Ident;
-        let name = ObjectName::from(vec![Ident::new("s357")]);
-
-        let unset = resolve_table_ident(&name, &test_session(None)).unwrap();
-        assert_eq!(
-            unset.namespace(),
-            &NamespaceIdent::new("default".to_string())
-        );
-
-        let empty = resolve_table_ident(&name, &test_session(Some(""))).unwrap();
-        assert_eq!(
-            empty.namespace(),
-            &NamespaceIdent::new("default".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_table_ident_qualified_names_unchanged() {
-        // A 2- or 3-part name already names its namespace; the session schema
-        // must not override it.
-        use sqlparser::ast::Ident;
-        let session = test_session(Some("sesstest"));
-
-        let two = ObjectName::from(vec![Ident::new("otherns"), Ident::new("t")]);
-        let ident = resolve_table_ident(&two, &session).unwrap();
-        assert_eq!(
-            ident.namespace(),
-            &NamespaceIdent::new("otherns".to_string())
-        );
-        assert_eq!(ident.name(), "t");
-
-        let three = ObjectName::from(vec![
-            Ident::new("cat"),
-            Ident::new("otherns"),
-            Ident::new("t"),
-        ]);
-        let ident = resolve_table_ident(&three, &session).unwrap();
-        assert_eq!(
-            ident.namespace(),
-            &NamespaceIdent::new("otherns".to_string())
-        );
-        assert_eq!(ident.name(), "t");
+        // (label, session schema, name parts, expected namespace, expected table)
+        let cases: [(&str, Option<&str>, &[&str], &str, &str); 5] = [
+            // #357: an unqualified write target resolves against the session's
+            // X-Trino-Schema, matching the read path, not the hard-coded
+            // `default`.
+            (
+                "resolve_table_ident_unqualified_uses_session_schema",
+                Some("sesstest"),
+                &["s357"],
+                "sesstest",
+                "s357",
+            ),
+            // No session schema set (and empty-string treated as unset) ->
+            // `default`.
+            (
+                "resolve_table_ident_unqualified_falls_back_to_default/unset",
+                None,
+                &["s357"],
+                "default",
+                "s357",
+            ),
+            (
+                "resolve_table_ident_unqualified_falls_back_to_default/empty",
+                Some(""),
+                &["s357"],
+                "default",
+                "s357",
+            ),
+            // A 2- or 3-part name already names its namespace; the session
+            // schema must not override it.
+            (
+                "resolve_table_ident_qualified_names_unchanged/two_parts",
+                Some("sesstest"),
+                &["otherns", "t"],
+                "otherns",
+                "t",
+            ),
+            (
+                "resolve_table_ident_qualified_names_unchanged/three_parts",
+                Some("sesstest"),
+                &["cat", "otherns", "t"],
+                "otherns",
+                "t",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, schema, parts, namespace, table) in cases {
+            let name = ObjectName::from(parts.iter().map(|p| Ident::new(*p)).collect::<Vec<_>>());
+            let ident = resolve_table_ident(&name, &test_session(schema)).unwrap();
+            if ident.namespace() != &NamespaceIdent::new(namespace.to_string())
+                || ident.name() != table
+            {
+                failures.push(format!(
+                    "{label}: got {:?}.{}, want {namespace}.{table}",
+                    ident.namespace(),
+                    ident.name()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -------------------------------------------------------------------------
@@ -10404,43 +10407,255 @@ mod tests {
     // sql_type_to_arrow tests (private fn accessed via super::)
     // -------------------------------------------------------------------------
 
-    #[test]
-    fn test_sql_type_to_arrow_boolean() {
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Boolean).unwrap(),
-            DataType::Boolean
-        );
+    /// What `sql_type_to_arrow` returns for one row of the scalar table.
+    enum ArrowWant {
+        Is(DataType),
+        /// `NotImplemented` whose message contains this text.
+        NotImplemented(&'static str),
     }
 
     #[test]
-    fn test_sql_type_to_arrow_integer_variants() {
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::TinyInt(None)).unwrap(),
-            DataType::Int8
+    fn sql_type_to_arrow_scalar_table() {
+        use sqlparser::ast::{Ident, ObjectName};
+        use ArrowWant::{Is, NotImplemented};
+        let ts_us = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let ts_ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let utc = || Some("UTC".into());
+        let custom = |name: &str| {
+            SqlType::Custom(
+                ObjectName::from(vec![Ident::new(name)]),
+                vec!["9".to_string()],
+            )
+        };
+        // (label, SQL type, expected)
+        let mut cases: Vec<(String, SqlType, ArrowWant)> = Vec::new();
+        let mut row = |label: &str, sql: SqlType, want: ArrowWant| {
+            cases.push((label.to_string(), sql, want));
+        };
+
+        row(
+            "test_sql_type_to_arrow_boolean",
+            SqlType::Boolean,
+            Is(DataType::Boolean),
         );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Int8(None)).unwrap(),
-            DataType::Int8
+        for (name, sql, want) in [
+            ("tinyint", SqlType::TinyInt(None), DataType::Int8),
+            ("int8", SqlType::Int8(None), DataType::Int8),
+            ("smallint", SqlType::SmallInt(None), DataType::Int16),
+            ("int16", SqlType::Int16, DataType::Int16),
+            ("int", SqlType::Int(None), DataType::Int32),
+            ("integer", SqlType::Integer(None), DataType::Int32),
+            ("int32", SqlType::Int32, DataType::Int32),
+            ("bigint", SqlType::BigInt(None), DataType::Int64),
+            ("int64", SqlType::Int64, DataType::Int64),
+        ] {
+            row(
+                &format!("test_sql_type_to_arrow_integer_variants/{name}"),
+                sql,
+                Is(want),
+            );
+        }
+        for (name, sql, want) in [
+            (
+                "float",
+                SqlType::Float(ExactNumberInfo::None),
+                DataType::Float32,
+            ),
+            ("real", SqlType::Real, DataType::Float32),
+            (
+                "double",
+                SqlType::Double(ExactNumberInfo::None),
+                DataType::Float64,
+            ),
+            (
+                "double_precision",
+                SqlType::DoublePrecision,
+                DataType::Float64,
+            ),
+        ] {
+            row(
+                &format!("test_sql_type_to_arrow_float_variants/{name}"),
+                sql,
+                Is(want),
+            );
+        }
+        for (name, sql) in [
+            ("varchar", SqlType::Varchar(None)),
+            ("text", SqlType::Text),
+            ("char", SqlType::Char(None)),
+            ("character", SqlType::Character(None)),
+            ("char_varying", SqlType::CharVarying(None)),
+            ("string", SqlType::String(None)),
+            ("uuid", SqlType::Uuid),
+        ] {
+            row(
+                &format!("test_sql_type_to_arrow_string_variants/{name}"),
+                sql,
+                Is(DataType::Utf8),
+            );
+        }
+        for (name, sql) in [
+            ("binary", SqlType::Binary(None)),
+            ("varbinary", SqlType::Varbinary(None)),
+            ("bytea", SqlType::Bytea),
+        ] {
+            row(
+                &format!("test_sql_type_to_arrow_binary_variants/{name}"),
+                sql,
+                Is(DataType::Binary),
+            );
+        }
+        row(
+            "test_sql_type_to_arrow_date",
+            SqlType::Date,
+            Is(DataType::Date32),
         );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::SmallInt(None)).unwrap(),
-            DataType::Int16
+        // No precision -> defaults to 6 -> Microsecond.
+        row(
+            "test_sql_type_to_arrow_timestamp_default_precision",
+            SqlType::Timestamp(None, TimezoneInfo::None),
+            Is(ts_us.clone()),
         );
-        assert_eq!(sql_type_to_arrow(&SqlType::Int16).unwrap(), DataType::Int16);
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Int(None)).unwrap(),
-            DataType::Int32
+        // Precision 0-3 widens to Microsecond, the unit Iceberg stores (the
+        // way CTAS widens), so `timestamp(3)` columns can be created.
+        for p in 0u64..=3 {
+            row(
+                &format!("test_sql_type_to_arrow_timestamp_low_precision/{p}"),
+                SqlType::Timestamp(Some(p), TimezoneInfo::None),
+                Is(ts_us.clone()),
+            );
+            row(
+                &format!("test_sql_type_to_arrow_timestamp_low_precision/{p}_with_time_zone"),
+                SqlType::Timestamp(Some(p), TimezoneInfo::WithTimeZone),
+                Is(DataType::Timestamp(TimeUnit::Microsecond, utc())),
+            );
+        }
+        // Precision 4-6 -> Microsecond.
+        for p in 4u64..=6 {
+            row(
+                &format!("test_sql_type_to_arrow_timestamp_mid_precision/{p}"),
+                SqlType::Timestamp(Some(p), TimezoneInfo::None),
+                Is(ts_us.clone()),
+            );
+        }
+        // Precision 7+ -> Nanosecond.
+        row(
+            "test_sql_type_to_arrow_timestamp_high_precision",
+            SqlType::Timestamp(Some(9), TimezoneInfo::None),
+            Is(ts_ns.clone()),
         );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Integer(None)).unwrap(),
-            DataType::Int32
+        // TIMESTAMP_NS(9) lands in sqlparser as DataType::Custom; lowercase
+        // maps to the same type (identifiers are case-insensitive).
+        row(
+            "test_sql_type_to_arrow_timestamp_ns_custom_type",
+            custom("TIMESTAMP_NS"),
+            Is(ts_ns.clone()),
         );
-        assert_eq!(sql_type_to_arrow(&SqlType::Int32).unwrap(), DataType::Int32);
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::BigInt(None)).unwrap(),
-            DataType::Int64
+        row(
+            "test_sql_type_to_arrow_timestamp_ns_custom_type/lowercase",
+            custom("timestamp_ns"),
+            Is(ts_ns.clone()),
         );
-        assert_eq!(sql_type_to_arrow(&SqlType::Int64).unwrap(), DataType::Int64);
+        row(
+            "test_sql_type_to_arrow_timestamptz_ns_custom_type",
+            custom("TIMESTAMPTZ_NS"),
+            Is(DataType::Timestamp(TimeUnit::Nanosecond, utc())),
+        );
+        // Through the parser: locks behaviour across the full parser -> mapper
+        // path.
+        row(
+            "test_sql_type_to_arrow_ns_via_parser/timestamp_ns",
+            col_sql_type("TIMESTAMP_NS(9)"),
+            Is(ts_ns.clone()),
+        );
+        row(
+            "test_sql_type_to_arrow_ns_via_parser/timestamptz_ns",
+            col_sql_type("TIMESTAMPTZ_NS(9)"),
+            Is(DataType::Timestamp(TimeUnit::Nanosecond, utc())),
+        );
+        row(
+            "test_sql_type_to_arrow_decimal_full",
+            SqlType::Decimal(ExactNumberInfo::PrecisionAndScale(18, 4)),
+            Is(DataType::Decimal128(18, 4)),
+        );
+        // Scale defaults to 0.
+        row(
+            "test_sql_type_to_arrow_decimal_precision_only",
+            SqlType::Decimal(ExactNumberInfo::Precision(10)),
+            Is(DataType::Decimal128(10, 0)),
+        );
+        // Defaults to Decimal128(38, 10).
+        row(
+            "test_sql_type_to_arrow_decimal_no_info",
+            SqlType::Decimal(ExactNumberInfo::None),
+            Is(DataType::Decimal128(38, 10)),
+        );
+        // NUMERIC is the same as DECIMAL in the implementation.
+        row(
+            "test_sql_type_to_arrow_numeric_alias/decimal",
+            SqlType::Decimal(ExactNumberInfo::PrecisionAndScale(12, 2)),
+            Is(DataType::Decimal128(12, 2)),
+        );
+        row(
+            "test_sql_type_to_arrow_numeric_alias/numeric",
+            SqlType::Numeric(ExactNumberInfo::PrecisionAndScale(12, 2)),
+            Is(DataType::Decimal128(12, 2)),
+        );
+        // JSON has no native Arrow logical type. The Stage-1 path is to alias
+        // it to Utf8 so CAST(json_col AS BIGINT|VARCHAR|DOUBLE) rides
+        // DataFusion's built-in Utf8 -> target coercion. JSON extraction stays
+        // available via the json_extract / json_get_str / json_get_int /
+        // json_get_float / json_get_bool UDFs registered at session start.
+        row(
+            "test_sql_type_to_arrow_json_aliases_to_utf8",
+            SqlType::JSON,
+            Is(DataType::Utf8),
+        );
+        // Default TIME (no precision) is microsecond, matching Iceberg's `time`
+        // primitive and iceberg-rust's arrow bridge.
+        row(
+            "test_sql_type_to_arrow_time_default_precision",
+            SqlType::Time(None, TimezoneInfo::None),
+            Is(DataType::Time64(TimeUnit::Microsecond)),
+        );
+        // Iceberg's `time` primitive is microsecond-only; precisions 0..=6
+        // collapse to Time64(Microsecond). Higher precisions are rejected with
+        // a clear NotImplemented since Iceberg has no `time_ns` type.
+        for p in 0u64..=6 {
+            row(
+                &format!("test_sql_type_to_arrow_time_precision_branches/{p}"),
+                SqlType::Time(Some(p), TimezoneInfo::None),
+                Is(DataType::Time64(TimeUnit::Microsecond)),
+            );
+        }
+        row(
+            "test_sql_type_to_arrow_time_precision_branches/9",
+            SqlType::Time(Some(9), TimezoneInfo::None),
+            NotImplemented("TIME(9)"),
+        );
+        // TIME WITH TIME ZONE has no Arrow equivalent. Reject with a clear
+        // NotImplemented so users see the TIMESTAMP WITH TIME ZONE workaround
+        // in the error message.
+        row(
+            "test_sql_type_to_arrow_time_with_timezone_rejected",
+            SqlType::Time(None, TimezoneInfo::WithTimeZone),
+            NotImplemented("TIME WITH TIME ZONE"),
+        );
+
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            match (sql_type_to_arrow(&sql), want) {
+                (Ok(got), Is(want)) => {
+                    if got != want {
+                        failures.push(format!("{label}: got {got:?}, want {want:?}"));
+                    }
+                }
+                (Err(sqe_core::SqeError::NotImplemented(msg)), NotImplemented(text))
+                    if msg.contains(text) => {}
+                (got, _) => failures.push(format!("{label}: unexpected result {got:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Parse `CREATE TABLE x (c <type_decl>)` and return the column's SQL type,
@@ -10459,48 +10674,65 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_type_to_arrow_struct_native() {
-        // STRUCT<a INT, b VARCHAR> -> Arrow Struct with mapped, named fields.
-        let dt = sql_type_to_arrow(&col_sql_type("STRUCT<a INT, b VARCHAR>")).unwrap();
-        let DataType::Struct(fields) = dt else {
-            panic!("expected Struct, got {dt:?}");
-        };
-        assert_eq!(fields.len(), 2);
-        assert_eq!(fields[0].name(), "a");
-        assert_eq!(fields[0].data_type(), &DataType::Int32);
-        assert_eq!(fields[1].name(), "b");
-        assert_eq!(fields[1].data_type(), &DataType::Utf8);
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_row_maps_to_struct() {
-        // #321: Trino ROW(a integer, b varchar) lands as Custom and must map to
-        // the same Arrow Struct as the STRUCT<...> spelling.
-        let dt = sql_type_to_arrow(&col_sql_type("ROW(a integer, b varchar)")).unwrap();
-        let DataType::Struct(fields) = dt else {
-            panic!("expected Struct, got {dt:?}");
-        };
-        assert_eq!(fields.len(), 2);
-        assert_eq!(fields[0].name(), "a");
-        assert_eq!(fields[0].data_type(), &DataType::Int32);
-        assert_eq!(fields[1].name(), "b");
-        assert_eq!(fields[1].data_type(), &DataType::Utf8);
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_nested_struct() {
-        // Nested struct recurses through the field-type mapping.
-        let dt = sql_type_to_arrow(&col_sql_type("STRUCT<inner STRUCT<x BIGINT>>")).unwrap();
-        let DataType::Struct(fields) = dt else {
-            panic!("expected Struct, got {dt:?}");
-        };
-        assert_eq!(fields[0].name(), "inner");
-        assert!(
-            matches!(fields[0].data_type(), DataType::Struct(inner) if inner[0].name() == "x"
-                && inner[0].data_type() == &DataType::Int64),
-            "nested struct field not mapped: {:?}",
-            fields[0].data_type()
-        );
+    fn sql_type_to_arrow_struct_shapes() {
+        // (label, type declaration, expected top-level (name, type) fields)
+        let cases: [(&str, &str, Vec<(&str, DataType)>); 3] = [
+            // STRUCT<a INT, b VARCHAR> -> Arrow Struct with mapped, named fields.
+            (
+                "test_sql_type_to_arrow_struct_native",
+                "STRUCT<a INT, b VARCHAR>",
+                vec![("a", DataType::Int32), ("b", DataType::Utf8)],
+            ),
+            // #321: Trino ROW(a integer, b varchar) lands as Custom and must map
+            // to the same Arrow Struct as the STRUCT<...> spelling.
+            (
+                "test_sql_type_to_arrow_row_maps_to_struct",
+                "ROW(a integer, b varchar)",
+                vec![("a", DataType::Int32), ("b", DataType::Utf8)],
+            ),
+            // Nested struct recurses through the field-type mapping.
+            (
+                "test_sql_type_to_arrow_nested_struct",
+                "STRUCT<inner STRUCT<x BIGINT>>",
+                vec![(
+                    "inner",
+                    DataType::Struct(
+                        vec![arrow_schema::Field::new("x", DataType::Int64, true)].into(),
+                    ),
+                )],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, decl, want) in cases {
+            let dt = sql_type_to_arrow(&col_sql_type(decl)).unwrap();
+            let DataType::Struct(fields) = &dt else {
+                failures.push(format!("{label}: expected Struct, got {dt:?}"));
+                continue;
+            };
+            let got: Vec<(&str, &DataType)> = fields
+                .iter()
+                .map(|f| (f.name().as_str(), f.data_type()))
+                .collect();
+            let want: Vec<(&str, &DataType)> = want.iter().map(|(n, t)| (*n, t)).collect();
+            // The nested field's nullability is not part of the contract.
+            let same = got.len() == want.len()
+                && got.iter().zip(&want).all(|((gn, gt), (wn, wt))| {
+                    gn == wn
+                        && match (gt, wt) {
+                            (DataType::Struct(g), DataType::Struct(w)) => {
+                                g.len() == w.len()
+                                    && g.iter().zip(w.iter()).all(|(g, w)| {
+                                        g.name() == w.name() && g.data_type() == w.data_type()
+                                    })
+                            }
+                            (g, w) => g == w,
+                        }
+                });
+            if !same {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -10567,186 +10799,6 @@ mod tests {
             panic!("expected a map: {ty:?}");
         };
         assert_eq!((m.key_field.id, m.value_field.id, last), (12, 13, 13));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_float_variants() {
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Float(ExactNumberInfo::None)).unwrap(),
-            DataType::Float32
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Real).unwrap(),
-            DataType::Float32
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Double(sqlparser::ast::ExactNumberInfo::None)).unwrap(),
-            DataType::Float64
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::DoublePrecision).unwrap(),
-            DataType::Float64
-        );
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_string_variants() {
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Varchar(None)).unwrap(),
-            DataType::Utf8
-        );
-        assert_eq!(sql_type_to_arrow(&SqlType::Text).unwrap(), DataType::Utf8);
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Char(None)).unwrap(),
-            DataType::Utf8
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Character(None)).unwrap(),
-            DataType::Utf8
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::CharVarying(None)).unwrap(),
-            DataType::Utf8
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::String(None)).unwrap(),
-            DataType::Utf8
-        );
-        assert_eq!(sql_type_to_arrow(&SqlType::Uuid).unwrap(), DataType::Utf8);
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_binary_variants() {
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Binary(None)).unwrap(),
-            DataType::Binary
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Varbinary(None)).unwrap(),
-            DataType::Binary
-        );
-        assert_eq!(
-            sql_type_to_arrow(&SqlType::Bytea).unwrap(),
-            DataType::Binary
-        );
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_date() {
-        assert_eq!(sql_type_to_arrow(&SqlType::Date).unwrap(), DataType::Date32);
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_timestamp_default_precision() {
-        // No precision → defaults to 6 → Microsecond
-        let result = sql_type_to_arrow(&SqlType::Timestamp(None, TimezoneInfo::None)).unwrap();
-        assert_eq!(result, DataType::Timestamp(TimeUnit::Microsecond, None));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_timestamp_low_precision() {
-        // Precision 0-3 widens to Microsecond, the unit Iceberg stores (the
-        // way CTAS widens), so `timestamp(3)` columns can be created.
-        for p in 0u64..=3 {
-            let result =
-                sql_type_to_arrow(&SqlType::Timestamp(Some(p), TimezoneInfo::None)).unwrap();
-            assert_eq!(
-                result,
-                DataType::Timestamp(TimeUnit::Microsecond, None),
-                "precision {p} should map to Microsecond"
-            );
-            let zoned = sql_type_to_arrow(&SqlType::Timestamp(Some(p), TimezoneInfo::WithTimeZone))
-                .unwrap();
-            assert_eq!(
-                zoned,
-                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                "precision {p} with time zone"
-            );
-        }
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_timestamp_mid_precision() {
-        // Precision 4-6 → Microsecond
-        for p in 4u64..=6 {
-            let result =
-                sql_type_to_arrow(&SqlType::Timestamp(Some(p), TimezoneInfo::None)).unwrap();
-            assert_eq!(
-                result,
-                DataType::Timestamp(TimeUnit::Microsecond, None),
-                "precision {p} should map to Microsecond"
-            );
-        }
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_timestamp_high_precision() {
-        // Precision 7+ → Nanosecond
-        let result = sql_type_to_arrow(&SqlType::Timestamp(Some(9), TimezoneInfo::None)).unwrap();
-        assert_eq!(result, DataType::Timestamp(TimeUnit::Nanosecond, None));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_timestamp_ns_custom_type() {
-        // TIMESTAMP_NS(9) lands in sqlparser as DataType::Custom.
-        use sqlparser::ast::ObjectName;
-
-        let custom = SqlType::Custom(
-            ObjectName::from(vec![sqlparser::ast::Ident::new("TIMESTAMP_NS")]),
-            vec!["9".to_string()],
-        );
-        let result = sql_type_to_arrow(&custom).unwrap();
-        assert_eq!(result, DataType::Timestamp(TimeUnit::Nanosecond, None));
-
-        // Lowercase should map to the same type (identifiers are case-insensitive).
-        let custom_lower = SqlType::Custom(
-            ObjectName::from(vec![sqlparser::ast::Ident::new("timestamp_ns")]),
-            vec!["9".to_string()],
-        );
-        let result_lower = sql_type_to_arrow(&custom_lower).unwrap();
-        assert_eq!(
-            result_lower,
-            DataType::Timestamp(TimeUnit::Nanosecond, None)
-        );
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_timestamptz_ns_custom_type() {
-        use sqlparser::ast::ObjectName;
-
-        let custom = SqlType::Custom(
-            ObjectName::from(vec![sqlparser::ast::Ident::new("TIMESTAMPTZ_NS")]),
-            vec!["9".to_string()],
-        );
-        let result = sql_type_to_arrow(&custom).unwrap();
-        assert_eq!(
-            result,
-            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
-        );
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_ns_via_parser() {
-        // Parse CREATE TABLE and feed the resulting column type through the
-        // conversion. Locks behaviour across the full parser -> mapper path.
-        use sqlparser::dialect::GenericDialect;
-        use sqlparser::parser::Parser;
-
-        let sql = "CREATE TABLE events (ts TIMESTAMP_NS(9), utcts TIMESTAMPTZ_NS(9))";
-        let stmt = Parser::parse_sql(&GenericDialect {}, sql)
-            .unwrap()
-            .remove(0);
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        assert_eq!(
-            sql_type_to_arrow(&ct.columns[0].data_type).unwrap(),
-            DataType::Timestamp(TimeUnit::Nanosecond, None)
-        );
-        assert_eq!(
-            sql_type_to_arrow(&ct.columns[1].data_type).unwrap(),
-            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
-        );
     }
 
     #[test]
@@ -11025,33 +11077,44 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_partition_eq_constraints_and_conjuncts() {
-        let c = extract_partition_eq_constraints(&parse_where(
-            "ol_w_id = 1 AND ol_d_id = 2 AND ol_delivery_d IS NULL",
-        ));
-        assert_eq!(c.get("ol_w_id"), Some(&PartitionConstraintValue::Int(1)));
-        assert_eq!(c.get("ol_d_id"), Some(&PartitionConstraintValue::Int(2)));
-        assert!(!c.contains_key("ol_delivery_d")); // IS NULL is not an equality
-    }
-
-    #[test]
-    fn test_extract_partition_eq_constraints_literal_on_left_and_string() {
-        let c = extract_partition_eq_constraints(&parse_where("1 = w_id AND name = 'BAR'"));
-        assert_eq!(c.get("w_id"), Some(&PartitionConstraintValue::Int(1)));
-        assert_eq!(
-            c.get("name"),
-            Some(&PartitionConstraintValue::Str("BAR".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_extract_partition_eq_constraints_ignores_or() {
-        // OR at the top level is not safe to prune on.
-        assert!(extract_partition_eq_constraints(&parse_where("w_id = 1 OR d_id = 2")).is_empty());
-        // An OR nested under AND: only the AND-level equality is lifted.
-        let c = extract_partition_eq_constraints(&parse_where("w_id = 1 AND (a = 2 OR b = 3)"));
-        assert_eq!(c.get("w_id"), Some(&PartitionConstraintValue::Int(1)));
-        assert!(!c.contains_key("a") && !c.contains_key("b"));
+    fn extract_partition_eq_constraints_table() {
+        use PartitionConstraintValue::{Int, Str};
+        // (label, WHERE clause, lifted equalities (nothing else is lifted))
+        let cases: Vec<(&str, &str, Vec<(&str, PartitionConstraintValue)>)> = vec![
+            // IS NULL is not an equality.
+            (
+                "test_extract_partition_eq_constraints_and_conjuncts",
+                "ol_w_id = 1 AND ol_d_id = 2 AND ol_delivery_d IS NULL",
+                vec![("ol_w_id", Int(1)), ("ol_d_id", Int(2))],
+            ),
+            (
+                "test_extract_partition_eq_constraints_literal_on_left_and_string",
+                "1 = w_id AND name = 'BAR'",
+                vec![("w_id", Int(1)), ("name", Str("BAR".to_string()))],
+            ),
+            // OR at the top level is not safe to prune on.
+            (
+                "test_extract_partition_eq_constraints_ignores_or/top_level",
+                "w_id = 1 OR d_id = 2",
+                vec![],
+            ),
+            // An OR nested under AND: only the AND-level equality is lifted.
+            (
+                "test_extract_partition_eq_constraints_ignores_or/nested",
+                "w_id = 1 AND (a = 2 OR b = 3)",
+                vec![("w_id", Int(1))],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, cond, want) in cases {
+            let c = extract_partition_eq_constraints(&parse_where(cond));
+            let same =
+                c.len() == want.len() && want.iter().all(|(key, value)| c.get(*key) == Some(value));
+            if !same {
+                failures.push(format!("{label}: got {c:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -11087,63 +11150,60 @@ mod tests {
     }
 
     #[test]
-    fn test_default_string_sets_write_default() {
+    fn default_literal_table() {
         use iceberg::spec::{Literal, PrimitiveLiteral};
-
-        let ct =
-            parse_create_table("CREATE TABLE orders (id BIGINT, status STRING DEFAULT 'pending')");
-        let arrow_fields: Vec<_> = ct
-            .columns
-            .iter()
-            .map(|c| {
-                let ty = sql_type_to_arrow(&c.data_type).unwrap();
-                Field::new(c.name.value.clone(), ty, true)
-            })
-            .collect();
-        let arrow_schema = ArrowSchema::new(arrow_fields);
-        let iceberg = arrow_schema_to_iceberg_with_defaults(&arrow_schema, &ct.columns).unwrap();
-        let fields: Vec<_> = iceberg.as_struct().fields().to_vec();
-
-        let status = fields.iter().find(|f| f.name == "status").unwrap();
-        assert!(
-            matches!(
-                status.write_default.as_ref(),
-                Some(Literal::Primitive(PrimitiveLiteral::String(s))) if s == "pending"
+        // (label, DDL, column, expected write_default, expected initial_default
+        //  (None = not asserted))
+        let cases: [(&str, &str, &str, Literal, Option<Literal>); 2] = [
+            (
+                "test_default_string_sets_write_default",
+                "CREATE TABLE orders (id BIGINT, status STRING DEFAULT 'pending')",
+                "status",
+                Literal::Primitive(PrimitiveLiteral::String("pending".into())),
+                Some(Literal::Primitive(PrimitiveLiteral::String(
+                    "pending".into(),
+                ))),
             ),
-            "write_default should be 'pending', got {:?}",
-            status.write_default
-        );
-        assert!(
-            matches!(
-                status.initial_default.as_ref(),
-                Some(Literal::Primitive(PrimitiveLiteral::String(s))) if s == "pending"
+            (
+                "test_default_integer_on_bigint",
+                "CREATE TABLE t (n BIGINT DEFAULT 42)",
+                "n",
+                Literal::Primitive(PrimitiveLiteral::Long(42)),
+                None,
             ),
-            "initial_default should be 'pending', got {:?}",
-            status.initial_default
-        );
-    }
-
-    #[test]
-    fn test_default_integer_on_bigint() {
-        use iceberg::spec::{Literal, PrimitiveLiteral};
-
-        let ct = parse_create_table("CREATE TABLE t (n BIGINT DEFAULT 42)");
-        let arrow_fields: Vec<_> = ct
-            .columns
-            .iter()
-            .map(|c| {
-                let ty = sql_type_to_arrow(&c.data_type).unwrap();
-                Field::new(c.name.value.clone(), ty, true)
-            })
-            .collect();
-        let arrow_schema = ArrowSchema::new(arrow_fields);
-        let iceberg = arrow_schema_to_iceberg_with_defaults(&arrow_schema, &ct.columns).unwrap();
-        let fields: Vec<_> = iceberg.as_struct().fields().to_vec();
-
-        assert!(matches!(
-            fields[0].write_default.as_ref(),
-            Some(Literal::Primitive(PrimitiveLiteral::Long(42)))
-        ));
+        ];
+        let mut failures = Vec::new();
+        for (label, ddl, column, write_default, initial_default) in cases {
+            let ct = parse_create_table(ddl);
+            let arrow_fields: Vec<_> = ct
+                .columns
+                .iter()
+                .map(|c| {
+                    let ty = sql_type_to_arrow(&c.data_type).unwrap();
+                    Field::new(c.name.value.clone(), ty, true)
+                })
+                .collect();
+            let arrow_schema = ArrowSchema::new(arrow_fields);
+            let iceberg =
+                arrow_schema_to_iceberg_with_defaults(&arrow_schema, &ct.columns).unwrap();
+            let fields: Vec<_> = iceberg.as_struct().fields().to_vec();
+            let field = fields.iter().find(|f| f.name == column).unwrap();
+            if field.write_default.as_ref() != Some(&write_default) {
+                failures.push(format!(
+                    "{label}: write_default should be {write_default:?}, got {:?}",
+                    field.write_default
+                ));
+            }
+            if let Some(initial_default) = initial_default {
+                if field.initial_default.as_ref() != Some(&initial_default) {
+                    failures.push(format!(
+                        "{label}: initial_default should be {initial_default:?}, got {:?}",
+                        field.initial_default
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -11171,37 +11231,46 @@ mod tests {
     }
 
     #[test]
-    fn test_requires_v3_on_nanosec_timestamp() {
-        let ct = parse_create_table("CREATE TABLE t (ts TIMESTAMP_NS(9))");
-        let arrow_fields: Vec<_> = ct
-            .columns
-            .iter()
-            .map(|c| {
-                let ty = sql_type_to_arrow(&c.data_type).unwrap();
-                Field::new(c.name.value.clone(), ty, true)
-            })
-            .collect();
-        let iceberg =
-            arrow_schema_to_iceberg_with_defaults(&ArrowSchema::new(arrow_fields), &ct.columns)
-                .unwrap();
-        assert!(requires_v3_features(&ct.columns, &iceberg));
-    }
-
-    #[test]
-    fn test_requires_v3_on_write_default() {
-        let ct = parse_create_table("CREATE TABLE t (id BIGINT, status STRING DEFAULT 'pending')");
-        let arrow_fields: Vec<_> = ct
-            .columns
-            .iter()
-            .map(|c| {
-                let ty = sql_type_to_arrow(&c.data_type).unwrap();
-                Field::new(c.name.value.clone(), ty, true)
-            })
-            .collect();
-        let iceberg =
-            arrow_schema_to_iceberg_with_defaults(&ArrowSchema::new(arrow_fields), &ct.columns)
-                .unwrap();
-        assert!(requires_v3_features(&ct.columns, &iceberg));
+    fn requires_v3_features_table() {
+        // (label, DDL, requires v3)
+        let cases = [
+            (
+                "test_requires_v3_on_nanosec_timestamp",
+                "CREATE TABLE t (ts TIMESTAMP_NS(9))",
+                true,
+            ),
+            // #849
+            (
+                "test_requires_v3_on_write_default",
+                "CREATE TABLE t (id BIGINT, status STRING DEFAULT 'pending')",
+                true,
+            ),
+            (
+                "test_does_not_require_v3_when_v2_only",
+                "CREATE TABLE t (id BIGINT, name STRING)",
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, ddl, want) in cases {
+            let ct = parse_create_table(ddl);
+            let arrow_fields: Vec<_> = ct
+                .columns
+                .iter()
+                .map(|c| {
+                    let ty = sql_type_to_arrow(&c.data_type).unwrap();
+                    Field::new(c.name.value.clone(), ty, true)
+                })
+                .collect();
+            let iceberg =
+                arrow_schema_to_iceberg_with_defaults(&ArrowSchema::new(arrow_fields), &ct.columns)
+                    .unwrap();
+            let got = requires_v3_features(&ct.columns, &iceberg);
+            if got != want {
+                failures.push(format!("{label}: requires_v3_features {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// #849: VARIANT maps to an Iceberg variant, nested ones included, and
@@ -11300,44 +11369,70 @@ mod tests {
     }
 
     #[test]
-    fn json_is_a_string_on_a_v2_table() {
-        let (schema, version) =
-            plan("CREATE TABLE t (id BIGINT, j JSON)", FormatVersion::V2).unwrap();
-        assert_eq!(version, FormatVersion::V2);
-        assert!(!is_variant_column(&schema, 1));
-        assert!(!schema_has_variant(&schema));
-    }
-
-    #[test]
-    fn json_is_a_variant_when_the_default_is_v3() {
-        let (schema, version) =
-            plan("CREATE TABLE t (id BIGINT, j JSON)", FormatVersion::V3).unwrap();
-        assert_eq!(version, FormatVersion::V3);
-        assert!(is_variant_column(&schema, 1));
-    }
-
-    #[test]
-    fn json_is_a_variant_when_v3_is_requested() {
-        for sql in [
-            "CREATE TABLE t (id BIGINT, j JSON) WITH ('format-version' = '3')",
-            "CREATE TABLE t (id BIGINT, j JSON) WITH (format_version = 3)",
-            "CREATE TABLE t (id BIGINT, j JSON) TBLPROPERTIES ('format-version' = '3')",
-        ] {
-            let (schema, version) = plan(sql, FormatVersion::V2).unwrap();
-            assert_eq!(version, FormatVersion::V3, "{sql}");
-            assert!(is_variant_column(&schema, 1), "{sql}");
+    fn plan_format_version_table() {
+        // (label, DDL, configured default, planned version, `j` is a variant)
+        let cases = [
+            (
+                "json_is_a_string_on_a_v2_table",
+                "CREATE TABLE t (id BIGINT, j JSON)",
+                FormatVersion::V2,
+                FormatVersion::V2,
+                false,
+            ),
+            (
+                "json_is_a_variant_when_the_default_is_v3",
+                "CREATE TABLE t (id BIGINT, j JSON)",
+                FormatVersion::V3,
+                FormatVersion::V3,
+                true,
+            ),
+            (
+                "json_is_a_variant_when_v3_is_requested/with_string_key",
+                "CREATE TABLE t (id BIGINT, j JSON) WITH ('format-version' = '3')",
+                FormatVersion::V2,
+                FormatVersion::V3,
+                true,
+            ),
+            (
+                "json_is_a_variant_when_v3_is_requested/with_ident_key",
+                "CREATE TABLE t (id BIGINT, j JSON) WITH (format_version = 3)",
+                FormatVersion::V2,
+                FormatVersion::V3,
+                true,
+            ),
+            (
+                "json_is_a_variant_when_v3_is_requested/tblproperties",
+                "CREATE TABLE t (id BIGINT, j JSON) TBLPROPERTIES ('format-version' = '3')",
+                FormatVersion::V2,
+                FormatVersion::V3,
+                true,
+            ),
+            (
+                "requested_v2_wins_over_a_v3_default",
+                "CREATE TABLE t (id BIGINT, j JSON) WITH ('format-version' = '2')",
+                FormatVersion::V3,
+                FormatVersion::V2,
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, default, want_version, want_variant) in cases {
+            let (schema, version) = plan(sql, default).unwrap();
+            if version != want_version {
+                failures.push(format!(
+                    "{label}: version {version:?}, want {want_version:?}"
+                ));
+            }
+            if is_variant_column(&schema, 1) != want_variant {
+                failures.push(format!("{label}: variant column should be {want_variant}"));
+            }
+            if schema_has_variant(&schema) != want_variant {
+                failures.push(format!(
+                    "{label}: schema_has_variant should be {want_variant}"
+                ));
+            }
         }
-    }
-
-    #[test]
-    fn requested_v2_wins_over_a_v3_default() {
-        let (schema, version) = plan(
-            "CREATE TABLE t (id BIGINT, j JSON) WITH ('format-version' = '2')",
-            FormatVersion::V3,
-        )
-        .unwrap();
-        assert_eq!(version, FormatVersion::V2);
-        assert!(!is_variant_column(&schema, 1));
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -11363,128 +11458,28 @@ mod tests {
     }
 
     #[test]
-    fn v3_column_contradicting_a_requested_v2_is_refused() {
-        let err = plan(
-            "CREATE TABLE t (v VARIANT) WITH ('format-version' = '2')",
-            FormatVersion::V2,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("needs format v3"), "{err}");
-    }
-
-    #[test]
-    fn unknown_format_version_is_refused() {
-        let err = plan(
-            "CREATE TABLE t (id BIGINT) WITH ('format-version' = '4')",
-            FormatVersion::V2,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("expected 1, 2 or 3"), "{err}");
-    }
-
-    #[test]
-    fn test_does_not_require_v3_when_v2_only() {
-        let ct = parse_create_table("CREATE TABLE t (id BIGINT, name STRING)");
-        let arrow_fields: Vec<_> = ct
-            .columns
-            .iter()
-            .map(|c| {
-                let ty = sql_type_to_arrow(&c.data_type).unwrap();
-                Field::new(c.name.value.clone(), ty, true)
-            })
-            .collect();
-        let iceberg =
-            arrow_schema_to_iceberg_with_defaults(&ArrowSchema::new(arrow_fields), &ct.columns)
-                .unwrap();
-        assert!(!requires_v3_features(&ct.columns, &iceberg));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_decimal_full() {
-        let result =
-            sql_type_to_arrow(&SqlType::Decimal(ExactNumberInfo::PrecisionAndScale(18, 4)))
-                .unwrap();
-        assert_eq!(result, DataType::Decimal128(18, 4));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_decimal_precision_only() {
-        let result = sql_type_to_arrow(&SqlType::Decimal(ExactNumberInfo::Precision(10))).unwrap();
-        // Scale defaults to 0
-        assert_eq!(result, DataType::Decimal128(10, 0));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_decimal_no_info() {
-        let result = sql_type_to_arrow(&SqlType::Decimal(ExactNumberInfo::None)).unwrap();
-        // Defaults to Decimal128(38, 10)
-        assert_eq!(result, DataType::Decimal128(38, 10));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_numeric_alias() {
-        // NUMERIC is the same as DECIMAL in the implementation.
-        let decimal_result =
-            sql_type_to_arrow(&SqlType::Decimal(ExactNumberInfo::PrecisionAndScale(12, 2)))
-                .unwrap();
-        let numeric_result =
-            sql_type_to_arrow(&SqlType::Numeric(ExactNumberInfo::PrecisionAndScale(12, 2)))
-                .unwrap();
-        assert_eq!(decimal_result, numeric_result);
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_json_aliases_to_utf8() {
-        // JSON has no native Arrow logical type. The Stage-1 path is to
-        // alias it to Utf8 so CAST(json_col AS BIGINT|VARCHAR|DOUBLE)
-        // rides DataFusion's built-in Utf8 -> target coercion. JSON
-        // extraction stays available via the json_extract /
-        // json_get_str / json_get_int / json_get_float / json_get_bool
-        // UDFs registered at session start.
-        let result = sql_type_to_arrow(&SqlType::JSON).unwrap();
-        assert_eq!(result, DataType::Utf8);
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_time_default_precision() {
-        // Default TIME (no precision) is microsecond, matching Iceberg's
-        // `time` primitive and iceberg-rust's arrow bridge.
-        let result = sql_type_to_arrow(&SqlType::Time(None, TimezoneInfo::None)).unwrap();
-        assert_eq!(result, DataType::Time64(TimeUnit::Microsecond));
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_time_precision_branches() {
-        // Iceberg's `time` primitive is microsecond-only; precisions 0..=6
-        // collapse to Time64(Microsecond). Higher precisions are rejected
-        // with a clear NotImplemented since Iceberg has no `time_ns` type.
-        for p in 0u64..=6 {
-            let result = sql_type_to_arrow(&SqlType::Time(Some(p), TimezoneInfo::None)).unwrap();
-            assert_eq!(
-                result,
-                DataType::Time64(TimeUnit::Microsecond),
-                "TIME({p}) should map to Time64(Microsecond) for Iceberg compatibility",
-            );
+    fn plan_refusals_table() {
+        // (label, DDL, expected error text)
+        let cases = [
+            (
+                "v3_column_contradicting_a_requested_v2_is_refused",
+                "CREATE TABLE t (v VARIANT) WITH ('format-version' = '2')",
+                "needs format v3",
+            ),
+            (
+                "unknown_format_version_is_refused",
+                "CREATE TABLE t (id BIGINT) WITH ('format-version' = '4')",
+                "expected 1, 2 or 3",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            match plan(sql, FormatVersion::V2) {
+                Err(err) if err.to_string().contains(want) => {}
+                other => failures.push(format!("{label}: want an error with {want:?}: {other:?}")),
+            }
         }
-        let err = sql_type_to_arrow(&SqlType::Time(Some(9), TimezoneInfo::None));
-        assert!(
-            matches!(err, Err(sqe_core::SqeError::NotImplemented(ref msg)) if msg.contains("TIME(9)")),
-            "TIME(9) should be rejected since Iceberg has no time_ns: got {err:?}",
-        );
-    }
-
-    #[test]
-    fn test_sql_type_to_arrow_time_with_timezone_rejected() {
-        // TIME WITH TIME ZONE has no Arrow equivalent. Reject with a
-        // clear NotImplemented so users see the TIMESTAMP WITH TIME
-        // ZONE workaround in the error message.
-        let result = sql_type_to_arrow(&SqlType::Time(None, TimezoneInfo::WithTimeZone));
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, sqe_core::SqeError::NotImplemented(ref msg) if msg.contains("TIME WITH TIME ZONE")),
-            "expected TIME WITH TIME ZONE NotImplemented, got: {err:?}"
-        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---------------------------------------------------------------------
@@ -11548,44 +11543,52 @@ SET hs_qty = ( \
     }
 
     #[test]
-    fn decorrelator_skips_when_no_correlation() {
-        // Subquery with no reference to the UPDATE target — leave as-is.
-        let sql = "\
-UPDATE customer \
-SET c_balance = ( \
-    SELECT MAX(trade_price) FROM trade WHERE t_st_id = 'PNDG' \
-)";
-        let assignments = parse_update(sql);
-        let (rewritten, joins) = decorrelate_scalar_subqueries(&assignments, "customer");
-        assert!(joins.is_empty(), "should not emit joins: {:?}", joins);
-        // Expression should still contain the subquery unchanged.
-        assert!(
-            rewritten[0].expr_sql.contains("SELECT"),
-            "subquery should remain: {}",
-            rewritten[0].expr_sql
-        );
-    }
-
-    #[test]
-    fn decorrelator_skips_when_no_subquery() {
-        let sql = "UPDATE district SET d_ytd = d_ytd + 2500.00 WHERE d_id = 1";
-        let assignments = parse_update(sql);
-        let (rewritten, joins) = decorrelate_scalar_subqueries(&assignments, "district");
-        assert!(joins.is_empty());
-        assert_eq!(rewritten[0].expr_sql, "d_ytd + 2500.00");
-    }
-
-    #[test]
-    fn decorrelator_skips_non_equality_correlation() {
-        // Correlation via `>` — we only decorrelate equality shapes.
-        let sql = "\
-UPDATE t \
-SET c = ( \
-    SELECT x FROM s WHERE s.k > t.k \
-)";
-        let assignments = parse_update(sql);
-        let (_, joins) = decorrelate_scalar_subqueries(&assignments, "t");
-        assert!(joins.is_empty(), "non-eq correlation should be left alone");
+    fn decorrelator_skips_table() {
+        // (label, UPDATE, target table, expected rewritten expression)
+        // `None` = only the joins are checked; `Some((text, exact))` also
+        // checks the first assignment's expression.
+        let cases = [
+            (
+                // Subquery with no reference to the UPDATE target: left as-is.
+                "decorrelator_skips_when_no_correlation",
+                "UPDATE customer SET c_balance = ( SELECT MAX(trade_price) FROM trade WHERE t_st_id = 'PNDG' )",
+                "customer",
+                Some(("SELECT", false)),
+            ),
+            (
+                "decorrelator_skips_when_no_subquery",
+                "UPDATE district SET d_ytd = d_ytd + 2500.00 WHERE d_id = 1",
+                "district",
+                Some(("d_ytd + 2500.00", true)),
+            ),
+            (
+                // Correlation via `>`: only equality shapes are decorrelated.
+                "decorrelator_skips_non_equality_correlation",
+                "UPDATE t SET c = ( SELECT x FROM s WHERE s.k > t.k )",
+                "t",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, table, want_expr) in cases {
+            let assignments = parse_update(sql);
+            let (rewritten, joins) = decorrelate_scalar_subqueries(&assignments, table);
+            if !joins.is_empty() {
+                failures.push(format!("{label}: should not emit joins: {joins:?}"));
+            }
+            if let Some((text, exact)) = want_expr {
+                let expr = &rewritten[0].expr_sql;
+                let ok = if exact {
+                    expr == text
+                } else {
+                    expr.contains(text)
+                };
+                if !ok {
+                    failures.push(format!("{label}: expression {expr:?}, want {text:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -------------------------------------------------------------------------
@@ -11653,30 +11656,39 @@ SET c = ( \
     }
 
     #[test]
-    fn reorder_insert_rejects_unknown_column() {
+    fn reorder_insert_rejects_table() {
         let schema = make_target_schema();
-        let columns = vec![ident("does_not_exist")];
-        let err = reorder_insert_select("SELECT 1", &columns, &schema).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("does not exist"), "msg: {msg}");
-    }
-
-    #[test]
-    fn reorder_insert_rejects_duplicate_column() {
-        let schema = make_target_schema();
-        let columns = vec![ident("a"), ident("a")];
-        let err = reorder_insert_select("SELECT 1, 2", &columns, &schema).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("duplicate"), "msg: {msg}");
-    }
-
-    #[test]
-    fn reorder_insert_rejects_more_columns_than_target() {
-        let schema = make_target_schema();
-        let columns = vec![ident("a"), ident("b"), ident("c"), ident("d")];
-        let err = reorder_insert_select("SELECT 1, 2, 3, 4", &columns, &schema).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("has 4 entries"), "msg: {msg}");
+        // (label, column list, select, expected error text)
+        let cases = [
+            (
+                "reorder_insert_rejects_unknown_column",
+                vec!["does_not_exist"],
+                "SELECT 1",
+                "does not exist",
+            ),
+            (
+                "reorder_insert_rejects_duplicate_column",
+                vec!["a", "a"],
+                "SELECT 1, 2",
+                "duplicate",
+            ),
+            // #597
+            (
+                "reorder_insert_rejects_more_columns_than_target",
+                vec!["a", "b", "c", "d"],
+                "SELECT 1, 2, 3, 4",
+                "has 4 entries",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, names, select, want) in cases {
+            let columns: Vec<_> = names.into_iter().map(ident).collect();
+            match reorder_insert_select(select, &columns, &schema) {
+                Err(err) if format!("{err}").contains(want) => {}
+                other => failures.push(format!("{label}: want an error with {want:?}: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// #828: an omitted column renders its `write_default` as a cast that
@@ -11830,31 +11842,44 @@ SET c = ( \
     }
 
     #[test]
-    fn check_insert_arity_rejects_wider_select() {
+    fn check_insert_arity_rejects_table() {
+        // (label, source columns, message, message must match exactly)
         let schema = make_target_schema(); // a, b, c
-        let source = vec![
-            "a".to_string(),
-            "b".to_string(),
-            "c".to_string(),
-            "d".to_string(),
+        let cases = [
+            // #487
+            (
+                "check_insert_arity_rejects_wider_select",
+                vec!["a", "b", "c", "d"],
+                "INSERT has 4 columns but target has 3",
+                true,
+            ),
+            // #487
+            (
+                "check_insert_arity_rejects_narrower_select",
+                vec!["a", "b"],
+                "INSERT has 2 columns but target has 3",
+                false,
+            ),
         ];
-        let err = check_insert_arity(&source, &schema, &arity_table_ident()).unwrap_err();
-        assert_eq!(
-            format!("{err}"),
-            "INSERT has 4 columns but target has 3",
-            "the arity message must name both widths"
-        );
-    }
-
-    #[test]
-    fn check_insert_arity_rejects_narrower_select() {
-        let schema = make_target_schema();
-        let source = vec!["a".to_string(), "b".to_string()];
-        let err = check_insert_arity(&source, &schema, &arity_table_ident()).unwrap_err();
-        assert!(
-            format!("{err}").contains("INSERT has 2 columns but target has 3"),
-            "err: {err}"
-        );
+        let mut failures = Vec::new();
+        for (label, source, want, exact) in cases {
+            let source: Vec<String> = source.into_iter().map(String::from).collect();
+            match check_insert_arity(&source, &schema, &arity_table_ident()) {
+                Err(err) => {
+                    let msg = format!("{err}");
+                    let ok = if exact {
+                        msg == want
+                    } else {
+                        msg.contains(want)
+                    };
+                    if !ok {
+                        failures.push(format!("{label}: error {msg:?}, want {want:?}"));
+                    }
+                }
+                Ok(()) => failures.push(format!("{label}: expected an arity error")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -13273,20 +13298,52 @@ s3_path_style = true
     // -------------------------------------------------------------------------
 
     #[test]
-    fn is_conflict_message_matches_vendor_conflicts() {
-        assert!(is_conflict_message("Commit conflicted for table: db.t"));
-        assert!(is_conflict_message(
-            "CatalogCommitConflicts: stale snapshot 12345"
-        ));
-        assert!(is_conflict_message("RowDelta conflict on partition"));
-        assert!(is_conflict_message("Operation marked retryable=true"));
-    }
-
-    #[test]
-    fn is_conflict_message_ignores_unrelated_errors() {
-        assert!(!is_conflict_message("table not found"));
-        assert!(!is_conflict_message("malformed parquet footer"));
-        assert!(!is_conflict_message("connection refused"));
+    fn is_conflict_message_table() {
+        // (label, message, is a conflict)
+        let cases = [
+            (
+                "is_conflict_message_matches_vendor_conflicts/commit_conflicted",
+                "Commit conflicted for table: db.t",
+                true,
+            ),
+            (
+                "is_conflict_message_matches_vendor_conflicts/catalog_commit_conflicts",
+                "CatalogCommitConflicts: stale snapshot 12345",
+                true,
+            ),
+            (
+                "is_conflict_message_matches_vendor_conflicts/row_delta",
+                "RowDelta conflict on partition",
+                true,
+            ),
+            (
+                "is_conflict_message_matches_vendor_conflicts/retryable",
+                "Operation marked retryable=true",
+                true,
+            ),
+            (
+                "is_conflict_message_ignores_unrelated_errors/not_found",
+                "table not found",
+                false,
+            ),
+            (
+                "is_conflict_message_ignores_unrelated_errors/parquet_footer",
+                "malformed parquet footer",
+                false,
+            ),
+            (
+                "is_conflict_message_ignores_unrelated_errors/refused",
+                "connection refused",
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, msg, want) in cases {
+            if is_conflict_message(msg) != want {
+                failures.push(format!("{label}: {msg:?} should be conflict={want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -------------------------------------------------------------------------

@@ -116,23 +116,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arrow_type_to_iceberg_list() {
+    fn arrow_type_to_iceberg_list_table() {
         use arrow_schema::{DataType, Field};
-        let elem = Arc::new(Field::new("item", DataType::Int32, false));
-        let result = arrow_type_to_iceberg(&DataType::List(elem));
-        assert_eq!(result["type"], "list");
-        assert_eq!(result["element"], "int");
-        assert_eq!(result["element-required"], true);
-    }
-
-    #[test]
-    fn arrow_type_to_iceberg_large_list() {
-        use arrow_schema::{DataType, Field};
-        let elem = Arc::new(Field::new("item", DataType::Utf8, true));
-        let result = arrow_type_to_iceberg(&DataType::LargeList(elem));
-        assert_eq!(result["type"], "list");
-        assert_eq!(result["element"], "string");
-        assert_eq!(result["element-required"], false);
+        // (label, arrow type, element type, element required)
+        let cases = [
+            (
+                "arrow_type_to_iceberg_list",
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, false))),
+                "int",
+                true,
+            ),
+            (
+                "arrow_type_to_iceberg_large_list",
+                DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true))),
+                "string",
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, data_type, element, required) in cases {
+            let result = arrow_type_to_iceberg(&data_type);
+            if result["type"] != "list"
+                || result["element"] != element
+                || result["element-required"] != required
+            {
+                failures.push(format!("{label}: got {result}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

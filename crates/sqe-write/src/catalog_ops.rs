@@ -3474,24 +3474,34 @@ mod tests {
     }
 
     #[test]
-    fn keyed_lock_same_key_returns_same_arc() {
-        let locks = empty_locks();
-        let a = keyed_lock(&locks, "sales.orders".to_string());
-        let b = keyed_lock(&locks, "sales.orders".to_string());
-        // Same underlying Mutex => the two callers serialize on it.
-        assert!(StdArc::ptr_eq(&a, &b), "same key must share one lock");
-    }
-
-    #[test]
-    fn keyed_lock_different_keys_return_distinct_arcs() {
-        let locks = empty_locks();
-        let a = keyed_lock(&locks, "sales.orders".to_string());
-        let b = keyed_lock(&locks, "sales.customers".to_string());
-        // Different tables get independent locks => no false contention.
-        assert!(
-            !StdArc::ptr_eq(&a, &b),
-            "different keys must not share a lock"
-        );
+    fn keyed_lock_identity_table() {
+        // (label, first key, second key, same lock expected)
+        let cases = [
+            // Same underlying Mutex => the two callers serialize on it.
+            (
+                "keyed_lock_same_key_returns_same_arc",
+                "sales.orders",
+                "sales.orders",
+                true,
+            ),
+            // Different tables get independent locks => no false contention.
+            (
+                "keyed_lock_different_keys_return_distinct_arcs",
+                "sales.orders",
+                "sales.customers",
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, first, second, same) in cases {
+            let locks = empty_locks();
+            let a = keyed_lock(&locks, first.to_string());
+            let b = keyed_lock(&locks, second.to_string());
+            if StdArc::ptr_eq(&a, &b) != same {
+                failures.push(format!("{label}: ptr_eq should be {same}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Two tasks contending on the SAME keyed lock observe mutual exclusion:
@@ -3529,17 +3539,29 @@ mod tests {
 
     // ─── namespace_without_catalog: peel the catalog off catalog.schema ──
     #[test]
-    fn test_namespace_without_catalog_strips_catalog() {
-        let name = ObjectName::from(vec![Ident::new("ws_team_a"), Ident::new("dev_raw")]);
-        let ns = namespace_without_catalog(&name).unwrap();
-        assert_eq!(ns, NamespaceIdent::new("dev_raw".to_string()));
-    }
-
-    #[test]
-    fn test_namespace_without_catalog_one_part_unchanged() {
-        let name = ObjectName::from(vec![Ident::new("dev_raw")]);
-        let ns = namespace_without_catalog(&name).unwrap();
-        assert_eq!(ns, NamespaceIdent::new("dev_raw".to_string()));
+    fn namespace_without_catalog_table() {
+        // (label, name parts, expected namespace)
+        let cases: [(&str, &[&str], &str); 2] = [
+            (
+                "test_namespace_without_catalog_strips_catalog",
+                &["ws_team_a", "dev_raw"],
+                "dev_raw",
+            ),
+            (
+                "test_namespace_without_catalog_one_part_unchanged",
+                &["dev_raw"],
+                "dev_raw",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, parts, want) in cases {
+            let name = ObjectName::from(parts.iter().map(|p| Ident::new(*p)).collect::<Vec<_>>());
+            let ns = namespace_without_catalog(&name).unwrap();
+            if ns != NamespaceIdent::new(want.to_string()) {
+                failures.push(format!("{label}: got {ns:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ─── Error discriminator tests ────────────────────────────────
@@ -3561,27 +3583,43 @@ mod tests {
     }
 
     #[test]
-    fn namespace_not_found_recognises_polaris_create_table_phrasing() {
-        // Exact wording observed from Polaris in the 2026-05-06 incident.
-        let e = unexpected(
-            "Failed to create table: Unexpected => \
-             Tried to create a table under a namespace that does not exist",
-        );
-        assert!(is_namespace_not_found(&e));
-    }
-
-    #[test]
-    fn namespace_not_found_recognises_common_phrasings() {
-        for msg in [
-            "namespace does not exist",
-            "Namespace not found",
-            "no such namespace: foo",
-            "schema does not exist",
-            "schema not found",
-        ] {
-            let e = unexpected(msg);
-            assert!(is_namespace_not_found(&e), "should match: {msg}");
+    fn is_namespace_not_found_table() {
+        // (label, message)
+        let cases = [
+            // Exact wording observed from Polaris in the 2026-05-06 incident.
+            (
+                "namespace_not_found_recognises_polaris_create_table_phrasing",
+                "Failed to create table: Unexpected => \
+                 Tried to create a table under a namespace that does not exist",
+            ),
+            (
+                "namespace_not_found_recognises_common_phrasings/namespace_does_not_exist",
+                "namespace does not exist",
+            ),
+            (
+                "namespace_not_found_recognises_common_phrasings/namespace_not_found",
+                "Namespace not found",
+            ),
+            (
+                "namespace_not_found_recognises_common_phrasings/no_such_namespace",
+                "no such namespace: foo",
+            ),
+            (
+                "namespace_not_found_recognises_common_phrasings/schema_does_not_exist",
+                "schema does not exist",
+            ),
+            (
+                "namespace_not_found_recognises_common_phrasings/schema_not_found",
+                "schema not found",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, msg) in cases {
+            if !is_namespace_not_found(&unexpected(msg)) {
+                failures.push(format!("{label}: should match: {msg}"));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
