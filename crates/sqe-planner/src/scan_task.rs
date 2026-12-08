@@ -1121,73 +1121,105 @@ mod tests {
     // ---- finding 109: version is derived, not set ----
 
     #[test]
-    fn builder_whole_file_task_is_v1() {
-        let task = built(ScanTask::builder(
-            "f",
-            vec!["s3://b/f.parquet".to_string()],
-            storage(),
-        ));
-        assert_eq!(task.version, SCAN_TASK_VERSION_V1);
-        assert_eq!(task.required_version(), SCAN_TASK_VERSION_V1);
-        assert!(task.validate_payload().is_ok());
-        assert_eq!(task.s3_endpoint, "http://localhost:9000");
-        assert!(task.s3_path_style);
-    }
-
-    #[test]
-    fn builder_byte_range_reports_v2() {
-        let task = built(
-            ScanTask::builder("f", vec!["s3://b/f.parquet".to_string()], storage())
-                .with_byte_range(0, 4096),
-        );
-        assert_eq!(task.version, SCAN_TASK_VERSION_V2);
-        assert_eq!(task.start_byte, Some(0));
-        assert_eq!(task.end_byte, Some(4096));
-        assert!(task.validate_payload().is_ok());
-    }
-
-    #[test]
-    fn builder_row_groups_and_morsel_id_report_v2() {
-        let rg = built(
-            ScanTask::builder("f", vec!["s3://b/f.parquet".to_string()], storage())
-                .with_row_groups(2, None),
-        );
-        assert_eq!(rg.version, SCAN_TASK_VERSION_V2);
-        let id = built(
-            ScanTask::builder("f", vec!["s3://b/f.parquet".to_string()], storage())
-                .with_morsel_id("m-1"),
-        );
-        assert_eq!(id.version, SCAN_TASK_VERSION_V2);
-    }
-
-    #[test]
-    fn builder_hive_reports_v3_even_with_morsel_fields() {
-        let task = built(
-            ScanTask::builder("f", vec!["s3://b/f.csv".to_string()], storage())
-                .with_byte_range(0, 10)
-                .with_hive(hive_descriptor()),
-        );
-        assert_eq!(task.version, SCAN_TASK_VERSION_V3);
-        assert!(task.validate_payload().is_ok());
-    }
-
-    /// Optional fields that an old worker can ignore without returning wrong
-    /// rows must not raise the version, or every Iceberg ticket would stop
-    /// being accepted by v1 workers for no correctness gain.
-    #[test]
-    fn builder_predicate_limit_and_field_ids_stay_v1() {
-        let task = built(
-            ScanTask::builder("f", vec!["s3://b/f.parquet".to_string()], storage())
-                .with_projection(vec!["id".to_string()], vec![1])
-                .with_predicate_proto(Some(vec![1, 2, 3]))
-                .with_limit(Some(10))
-                .with_file_sizes(vec![1024])
-                .with_audience("http://w1:50052", 1_700_000_000),
-        );
-        assert_eq!(task.version, SCAN_TASK_VERSION_V1);
-        assert_eq!(task.projected_field_ids, vec![1]);
-        assert_eq!(task.limit, Some(10));
-        assert_eq!(task.audience, "http://w1:50052");
+    fn builder_derives_version_table() {
+        let parquet = || ScanTask::builder("f", vec!["s3://b/f.parquet".to_string()], storage());
+        // (label, built task, expected version, extra checks as (what, held))
+        let cases: Vec<(&str, ScanTask, u32, Vec<(&str, bool)>)> = vec![
+            {
+                let task = built(parquet());
+                let checks = vec![
+                    (
+                        "required_version",
+                        task.required_version() == SCAN_TASK_VERSION_V1,
+                    ),
+                    ("validate_payload", task.validate_payload().is_ok()),
+                    ("s3_endpoint", task.s3_endpoint == "http://localhost:9000"),
+                    ("s3_path_style", task.s3_path_style),
+                ];
+                (
+                    "builder_whole_file_task_is_v1",
+                    task,
+                    SCAN_TASK_VERSION_V1,
+                    checks,
+                )
+            },
+            {
+                let task = built(parquet().with_byte_range(0, 4096));
+                let checks = vec![
+                    ("start_byte", task.start_byte == Some(0)),
+                    ("end_byte", task.end_byte == Some(4096)),
+                    ("validate_payload", task.validate_payload().is_ok()),
+                ];
+                (
+                    "builder_byte_range_reports_v2",
+                    task,
+                    SCAN_TASK_VERSION_V2,
+                    checks,
+                )
+            },
+            (
+                "builder_row_groups_and_morsel_id_report_v2/row_groups",
+                built(parquet().with_row_groups(2, None)),
+                SCAN_TASK_VERSION_V2,
+                vec![],
+            ),
+            (
+                "builder_row_groups_and_morsel_id_report_v2/morsel_id",
+                built(parquet().with_morsel_id("m-1")),
+                SCAN_TASK_VERSION_V2,
+                vec![],
+            ),
+            {
+                let task = built(
+                    ScanTask::builder("f", vec!["s3://b/f.csv".to_string()], storage())
+                        .with_byte_range(0, 10)
+                        .with_hive(hive_descriptor()),
+                );
+                let checks = vec![("validate_payload", task.validate_payload().is_ok())];
+                (
+                    "builder_hive_reports_v3_even_with_morsel_fields",
+                    task,
+                    SCAN_TASK_VERSION_V3,
+                    checks,
+                )
+            },
+            // Optional fields that an old worker can ignore without returning
+            // wrong rows must not raise the version, or every Iceberg ticket
+            // would stop being accepted by v1 workers for no correctness gain.
+            {
+                let task = built(
+                    parquet()
+                        .with_projection(vec!["id".to_string()], vec![1])
+                        .with_predicate_proto(Some(vec![1, 2, 3]))
+                        .with_limit(Some(10))
+                        .with_file_sizes(vec![1024])
+                        .with_audience("http://w1:50052", 1_700_000_000),
+                );
+                let checks = vec![
+                    ("projected_field_ids", task.projected_field_ids == vec![1]),
+                    ("limit", task.limit == Some(10)),
+                    ("audience", task.audience == "http://w1:50052"),
+                ];
+                (
+                    "builder_predicate_limit_and_field_ids_stay_v1",
+                    task,
+                    SCAN_TASK_VERSION_V1,
+                    checks,
+                )
+            },
+        ];
+        let mut failures = Vec::new();
+        for (label, task, want, checks) in cases {
+            if task.version != want {
+                failures.push(format!("{label}: version {}, want {want}", task.version));
+            }
+            for (what, held) in checks {
+                if !held {
+                    failures.push(format!("{label}: {what} did not hold"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The acceptance criterion from the review: a hand-set `version: 1`
