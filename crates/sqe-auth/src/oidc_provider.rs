@@ -130,7 +130,8 @@ impl OidcPasswordProvider {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, body = %body, "OIDC provider rejected credentials");
+            warn!(status = %status, "OIDC provider rejected credentials");
+            debug!(body = %body, "OIDC provider rejection response body");
             return Err(AuthError::AuthFailed("Authentication failed".to_string()));
         }
 
@@ -168,7 +169,8 @@ impl OidcPasswordProvider {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, body = %body, "OIDC provider rejected token refresh");
+            warn!(status = %status, "OIDC provider rejected token refresh");
+            debug!(body = %body, "OIDC provider refresh rejection response body");
             return Err(AuthError::AuthFailed("Authentication failed".to_string()));
         }
 

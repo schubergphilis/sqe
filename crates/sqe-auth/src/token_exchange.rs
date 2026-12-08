@@ -181,7 +181,8 @@ impl TokenExchangeProvider {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, body = %body, "Token exchange endpoint rejected credentials");
+            warn!(status = %status, "Token exchange endpoint rejected credentials");
+            debug!(body = %body, "Token exchange rejection response body");
             return Err(AuthError::AuthFailed("Authentication failed".to_string()));
         }
 

@@ -190,10 +190,10 @@ impl OidcM2mProvider {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            warn!(
-                status = %status,
+            warn!(status = %status, "OIDC M2M token endpoint rejected credentials");
+            debug!(
                 body = %body.chars().take(200).collect::<String>(),
-                "OIDC M2M token endpoint rejected credentials"
+                "OIDC M2M token endpoint rejection response body"
             );
             return Err(AuthError::AuthFailed(format!(
                 "M2M token endpoint returned {status}"
