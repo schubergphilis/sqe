@@ -437,8 +437,8 @@ aikido-sbom:
 # A stale pin fails silently: cargo reuses a baked crate only when rustc, the
 # package id and the features all match, so an image built before a toolchain
 # bump is rebuilt from `proc-macro2` in every job and nothing turns red. The
-# digest below is `ci-deps:lock-27c01718b92f`, built from 6f571144 with rustc
-# 1.100.1 and vendor/ tree 180c71d9 (digest sha256:bf58cdf5). Rebuilding a
+# digest below is `ci-deps:lock-0c187695e764`, built from f8718c00 with rustc
+# 1.100.1 and vendor/ tree 180c71d9 (digest sha256:75b3bd3f). Rebuilding a
 # lock-* tag drops the manifest an older pin names (the 8909b622 pin stopped
 # pulling on 11-18), so repin from the build log. Refresh it after any merge that changes
 # rust-toolchain.toml, Cargo.lock or vendor/: the `ci-deps-image` job on main
@@ -457,7 +457,7 @@ aikido-test-rust:
       exists: ["**/Cargo.toml"]
       changes: *sqe_rust_changes
       allow_failure: false
-  image: "$CI_REGISTRY_IMAGE/ci-deps:main@sha256:bf58cdf5e81b51e849fe9020119f807df09d970d1a13e3fbbd335344ddf7f0be"
+  image: "$CI_REGISTRY_IMAGE/ci-deps:main@sha256:75b3bd3ff81c26ba0e054950ea0f33a89bcacfa77194cca9baf68dc8625eefd6"
   variables:
     AIKIDO_SHARED_SCRIPTS: "reuse-deps-image.sh"
     CARGO_TARGET_DIR: "/opt/sqe-deps/target"
@@ -473,7 +473,7 @@ aikido-rust-extra:
       exists: ["ci/aikido-rust-extra.sh"]
       changes: *sqe_rust_changes
       allow_failure: false
-  image: "$CI_REGISTRY_IMAGE/ci-deps:main@sha256:bf58cdf5e81b51e849fe9020119f807df09d970d1a13e3fbbd335344ddf7f0be"
+  image: "$CI_REGISTRY_IMAGE/ci-deps:main@sha256:75b3bd3ff81c26ba0e054950ea0f33a89bcacfa77194cca9baf68dc8625eefd6"
   variables:
     AIKIDO_SHARED_SCRIPTS: "reuse-deps-image.sh"
     CARGO_TARGET_DIR: "/opt/sqe-deps/target"
