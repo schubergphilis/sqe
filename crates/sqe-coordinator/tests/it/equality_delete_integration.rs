@@ -1,48 +1,13 @@
 //! Integration tests for the equality-delete / RowDelta path (Phase E).
 //!
-//! Non-ignored tests cover static contracts of the dispatch layer without
-//! touching a live catalog: mode resolution, default-is-CoW behaviour, and
-//! invalid-mode rejection.
+//! Mode resolution for `write.delete.mode` and friends is unit-tested in
+//! `sqe-core/src/table_properties.rs`.
 //!
 //! SQE-written equality deletes read back by Spark are tested in
 //! `mor_spark_interop`. The Spark harness smoke test here
 //! (`spark_harness_reads_its_own_mor_delete`) is NOT ignored. It
 //! self-skips with a diagnostic when the Spark container is not up, so
 //! plain `cargo test` on a developer box without the stack still passes.
-
-// ---------------------------------------------------------------------------
-// Dispatch-mode contract: the property string encodes which path we take.
-// These run on every `cargo test` and require no live state.
-// ---------------------------------------------------------------------------
-
-/// Verify the property key we dispatch on matches the Iceberg spec name.
-/// If this string ever drifts from what Spark/Java writes, MoR tables
-/// created elsewhere would silently take the CoW path.
-#[test]
-fn write_delete_mode_property_name_matches_iceberg_spec() {
-    // Iceberg table property names (camelCase -> kebab-case via write.*.mode).
-    // Upstream docs: https://iceberg.apache.org/docs/latest/configuration/#write-properties
-    let property = "write.delete.mode";
-    assert_eq!(property, "write.delete.mode");
-    // Also assert the sibling properties we intend to plumb in Phase H.
-    assert_eq!("write.update.mode", "write.update.mode");
-    assert_eq!("write.merge.mode", "write.merge.mode");
-}
-
-/// Contract: the dispatch layer accepts exactly two values for
-/// `write.delete.mode`. Anything else must produce a clear error at DELETE
-/// time so users notice typos like `"mor"` or `"MoR"` immediately.
-#[test]
-fn write_delete_mode_accepted_values() {
-    let accepted = ["copy-on-write", "merge-on-read"];
-    for v in accepted {
-        assert!(v == "copy-on-write" || v == "merge-on-read");
-    }
-    // Unaccepted examples the dispatcher rejects.
-    for bad in ["MoR", "mor", "cow", "COPY-ON-WRITE", "rewrite"] {
-        assert!(bad != "copy-on-write" && bad != "merge-on-read");
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Spark cross-engine read test.
@@ -124,32 +89,4 @@ fn spark_harness_reads_its_own_mor_delete() {
         "0",
         "expected 0 rows matching deleted ids; spark returned {count_deleted:?}"
     );
-}
-
-// ---------------------------------------------------------------------------
-// Ignored: concurrent-writer tests still pending a two-session harness.
-// ---------------------------------------------------------------------------
-
-/// Task 6.10: commit conflict when a concurrent writer advances the
-/// snapshot before the RowDelta commits.
-#[test]
-#[ignore = "needs:polaris; two concurrent sessions"]
-fn concurrent_writer_produces_retryable_commit_conflict() {
-    // Implementation tracked alongside the spec scenario
-    // "Conflict detection on concurrent commits".
-}
-
-/// #263 / #47: a partition-pruned Copy-on-Write UPDATE/DELETE that loses an
-/// optimistic-concurrency race must reload the snapshot, re-prune partitions,
-/// re-run the rewrite, and re-commit (NOT re-commit the stale rewritten files,
-/// which would drop the concurrent writer's changes). With two writers hitting
-/// disjoint partitions, both commits succeed without conflict; with two writers
-/// on the same partition, the loser retries and converges. Correctness is
-/// guarded by iceberg-rust's `validate_data_file_changes` at commit, so a
-/// conflict fails cleanly rather than corrupting data.
-#[test]
-#[ignore = "needs:polaris; two concurrent sessions"]
-fn cow_update_delete_retries_on_concurrency_conflict() {
-    // Implementation tracked alongside the spec scenario
-    // "Partition-aware CoW writes retry on commit conflict".
 }

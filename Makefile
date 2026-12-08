@@ -105,7 +105,7 @@ BENCH_STORAGE  ?= local
 
 .PHONY: help all all_trino docs-and-image check check-server dev dev-fast release rustbook ebook latest \
         ebook-pdf ebook-epub ebook-html bench bench-smoke \
-        benchmark-charts test test-access-control test-access-control-spark \
+        benchmark-charts test test-sqlite test-dbt test-access-control test-access-control-spark \
         test-integration test-distributed test-integration-down \
         audit audit-advisories deps-check lock-maintenance dbt-sqe-lock metrics-layering-check alerts-test \
         audit-deny audit-licenses \
@@ -127,6 +127,8 @@ help:
 	@echo "                      faster warm; needs rustup toolchain install nightly)"
 	@echo "    make release      Release build of sqe-cli + sqe-server (LTO, optimised)"
 	@echo "    make test         cargo test --workspace"
+	@echo "    make test-sqlite  The test-sqlite tests of sqe-coordinator and sqe-write (own feature set)"
+	@echo "    make test-dbt     The dbt-sqe adapter pytest suite (venv under target/)"
 	@echo "    make test-integration     Integration suite vs the Polaris + RustFS test stack"
 	@echo "                              (local gate: no CI equivalent, see issue #387)"
 	@echo "                              Knob: FILTER=test_ctas_roundtrip to run one test"
@@ -279,6 +281,30 @@ test:
 	@echo "==> Running unit tests"
 	RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) test --workspace --exclude sqe-cli
 	RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) test --package sqe-cli --no-default-features
+
+# The `test-sqlite` tests (maintenance lease/scheduler/log, runtime catalog,
+# the committing write_handler tests, rewrite conflict) drive a real in-process
+# SQLite catalog. They need the `test-sqlite` feature, which `make test` does
+# not set, so they are a separate run with its own feature set and dependency
+# graph. Only `-p` crates that declare the feature; the non-ignored tests run.
+test-sqlite:
+	@echo "==> Running test-sqlite tests (sqe-coordinator, sqe-write)"
+	RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) test -p sqe-coordinator -p sqe-write \
+		--features sqe-coordinator/test-sqlite,sqe-write/test-sqlite
+
+# The dbt-sqe adapter's pytest suite (no SQE server, no Docker). Installs the
+# hash-pinned lock into a venv under target/ so it stays out of the system
+# Python. DBT_PYTEST pins the one tool the lock does not carry.
+DBT_VENV   ?= target/dbt-sqe-venv
+DBT_PYTEST ?= pytest==8.3.4
+
+test-dbt:
+	@echo "==> Running dbt-sqe adapter tests"
+	python3 -m venv $(DBT_VENV)
+	$(DBT_VENV)/bin/pip install --quiet --require-hashes -r adapters/dbt-sqe/requirements-lock.txt
+	$(DBT_VENV)/bin/pip install --quiet --no-deps -e adapters/dbt-sqe
+	$(DBT_VENV)/bin/pip install --quiet $(DBT_PYTEST)
+	$(DBT_VENV)/bin/python -m pytest adapters/dbt-sqe/tests
 
 # ── Integration suites (LOCAL ONLY — see issue #387) ──────────────────────
 # The `integration-test` and `distributed-smoke` CI jobs are gone: they needed a

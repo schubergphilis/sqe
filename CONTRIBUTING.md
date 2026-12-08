@@ -152,7 +152,8 @@ up from an earlier session.
 | Integration tests | `crates/sqe-coordinator/tests/` | `make test-integration` (Docker) |
 | Access-control e2e | `crates/sqe-coordinator/tests/it/` | `make test-access-control` (Ranger stack) |
 | Quickstart scenarios | `quickstart/*/run.sh --check` | `scripts/test.sh scenario all` |
-| E2E tests | `scripts/e2e-test.sh` | Full stack |
+| SQLite-backed tests | `#[cfg(feature = "test-sqlite")]` in `sqe-coordinator` and `sqe-write` | `make test-sqlite` (bundled SQLite, no Docker) |
+| dbt adapter | `adapters/dbt-sqe/tests` | `make test-dbt` (Python venv, no Docker) |
 | DAST baseline | `scripts/dast-baseline.sh`, rules in `.zap/baseline.conf` | `make dast` (Docker); run before a release and after HTTP-surface changes |
 | Benchmarks | `sqe-bench` crate | Polaris + S3 stack |
 

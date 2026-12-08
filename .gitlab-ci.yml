@@ -546,6 +546,10 @@ catalog-live-tests:
         done'
       cargo test -p sqe-catalog --features hms,sql-postgres --test it -- \
         --ignored nessie:: hms:: sql_postgres::
+      # The non-ignored mount tests (option threading, AUTH_MODE / SECRET
+      # validation) are behind `#![cfg(feature = ...)]`; nothing else enables
+      # `hms` or `s3tables` for the test binary, so they only run here.
+      cargo test -p sqe-catalog --features hms,s3tables,sql-postgres --test it mount_
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
@@ -583,6 +587,50 @@ sqe-trino-compat-wire:
       changes:
         - ".gitlab-ci.yml"
       allow_failure: false
+
+# The `test-sqlite` tests of sqe-coordinator and sqe-write (maintenance lease,
+# scheduler and log, runtime catalog, the committing write_handler tests,
+# rewrite conflict handling) drive a real in-process SQLite catalog. They are
+# behind a feature the unit gate does not set, so no other job runs them. Same
+# command as `make test-sqlite`; the deps image may not ship make, so the cargo
+# line is repeated here. RUST_MIN_STACK as in the unit gate.
+test-sqlite:
+  extends: aikido-rust-extra
+  variables:
+    RUST_MIN_STACK: "33554432"
+  script:
+    - cargo test -p sqe-coordinator -p sqe-write --features sqe-coordinator/test-sqlite,sqe-write/test-sqlite
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - "crates/sqe-coordinator/**/*"
+        - "crates/sqe-write/**/*"
+        - "crates/sqe-catalog/**/*"
+        - "crates/sqe-core/**/*"
+        - "Cargo.lock"
+        - ".gitlab-ci.yml"
+        - "Makefile"
+
+# The dbt-sqe adapter's pytest suite (#771, #772, #820, #891, #908 guards). No
+# SQE server and no Docker; the hash-pinned lock installs into a venv, as
+# `make test-dbt` does. Debian, not alpine: adbc-driver-flightsql ships no
+# musllinux wheel and its sdist needs a prebuilt ADBC_FLIGHTSQL_LIBRARY.
+test-dbt:
+  stage: test
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends make >/dev/null
+    - make test-dbt
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - "adapters/dbt-sqe/**/*"
+        - ".gitlab-ci.yml"
+        - "Makefile"
 
 vendored-profile-drift:
   stage: test

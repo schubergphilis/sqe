@@ -288,60 +288,6 @@ async fn drop_missing_secret_errors() {
     );
 }
 
-#[tokio::test]
-async fn drop_secret_in_use_by_attached_catalog_errors() {
-    let secrets = SecretStore::new();
-    let catalogs = RuntimeCatalogRegistry::new();
-    secrets
-        .create(
-            "mytoken",
-            sqe_core::Secret::Bearer {
-                token: "tok".to_string(),
-            },
-        )
-        .unwrap();
-
-    // Simulate a catalog referencing the secret by building an AttachedCatalog entry
-    // via SQLite — we go through the registry directly (no network call).
-    use sqe_sql::{AttachStatement, CatalogKind, OptionValue};
-    use std::collections::BTreeMap;
-    use tempfile::tempdir;
-    let dir = tempdir().unwrap();
-    let mut opts = BTreeMap::new();
-    opts.insert(
-        "SECRET".to_string(),
-        OptionValue::SecretRef("mytoken".to_string()),
-    );
-    let stmt = AttachStatement {
-        name: "blocked".to_string(),
-        location: dir.path().to_str().unwrap().to_string(),
-        kind: CatalogKind::Sqlite,
-        options: opts,
-    };
-    catalogs
-        .attach(&stmt, &secrets, false)
-        .await
-        .expect("attach for in-use setup");
-
-    let handler = make_handler(secrets, catalogs);
-    let session = dummy_session();
-
-    let err = handler
-        .execute(&session, "DROP SECRET mytoken", None)
-        .await
-        .expect_err("drop of in-use secret should fail");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("mytoken"),
-        "error should name the secret: {msg}"
-    );
-    assert!(
-        msg.contains("blocked"),
-        "error should name the catalog: {msg}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Admin gate regression (issue #3)
 // ---------------------------------------------------------------------------

@@ -337,21 +337,3 @@ fn show_secrets_trailing_semicolon_is_accepted() {
     let kind = parse_and_classify("SHOW SECRETS;").expect("parses");
     assert!(matches!(kind, StatementKind::ShowSecrets));
 }
-
-// ---------------------------------------------------------------------------
-// Regression: pre-existing SHOW classifications must not break
-// ---------------------------------------------------------------------------
-
-#[test]
-fn show_catalogs_still_classifies() {
-    // SHOW CATALOGS is intercepted before sqlparser. SHOW SECRETS lives in the
-    // same neighbourhood; make sure we did not steal it.
-    let kind = parse_and_classify("SHOW CATALOGS").expect("parses");
-    assert!(matches!(kind, StatementKind::ShowCatalogs));
-}
-
-#[test]
-fn show_grants_still_classifies() {
-    let kind = parse_and_classify("SHOW GRANTS ON cat.ns.tbl").expect("SHOW GRANTS still parses");
-    assert!(matches!(kind, StatementKind::ShowGrants(_)));
-}

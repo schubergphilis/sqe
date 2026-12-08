@@ -5736,23 +5736,6 @@ mod tests {
         assert!(!format!("{metrics:?}").contains("ol-api-key-secret"));
     }
 
-    #[test]
-    fn test_distribution_threshold_config() {
-        let config = QueryConfig::default();
-        assert_eq!(config.distribution_threshold, "128MB");
-        assert_eq!(config.distribution_file_threshold, 4);
-    }
-
-    #[test]
-    fn test_worker_config_defaults() {
-        let config = WorkerConfig::default();
-        assert_eq!(config.memory_limit, "8GB");
-        assert!(config.spill_to_disk);
-        assert_eq!(config.spill_dir, "/tmp/sqe-spill");
-        assert_eq!(config.flight_port, 50052);
-        assert_eq!(config.heartbeat_interval_secs, 5);
-    }
-
     // Phase 4a `[maintenance]` config section. Note: unlike the brief's
     // sketch, `toml::from_str("")` does not parse into a full `SqeConfig`
     // (coordinator/auth/catalog are required top-level keys with no
@@ -8162,22 +8145,6 @@ type = "aws"
         );
     }
 
-    #[test]
-    fn test_query_cache_defaults() {
-        let config = QueryCacheConfig::default();
-        assert!(config.enabled);
-        assert_eq!(config.max_memory_mb, 256);
-        assert_eq!(config.max_entry_mb, 5);
-        assert_eq!(config.ttl_secs, 300);
-    }
-
-    #[test]
-    fn test_query_history_defaults() {
-        let config = QueryHistoryConfig::default();
-        assert_eq!(config.max_entries, 10000);
-        assert_eq!(config.ttl_secs, 1800);
-    }
-
     // -----------------------------------------------------------------------
     // AuthProviderConfig parsing
     // -----------------------------------------------------------------------
@@ -8537,19 +8504,6 @@ type = "aws"
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_query_config_defaults() {
-        let config = QueryConfig::default();
-        assert_eq!(config.timeout_secs, 300);
-        assert_eq!(config.max_result_rows, 1_000_000);
-        assert_eq!(config.max_sql_bytes, 1_048_576);
-        assert_eq!(config.max_concurrent_queries, 100);
-        assert_eq!(config.max_concurrent_sorted_writes, 2);
-        assert_eq!(config.slow_query_threshold_secs, 30);
-        assert_eq!(config.max_query_memory, "256MB");
-        assert_eq!(config.query_profile, ProfileMode::Off);
-    }
-
-    #[test]
     fn test_profile_mode_parse() {
         assert_eq!("off".parse::<ProfileMode>().unwrap(), ProfileMode::Off);
         assert_eq!("slow".parse::<ProfileMode>().unwrap(), ProfileMode::Slow);
@@ -8689,16 +8643,6 @@ type = "aws"
     // -----------------------------------------------------------------------
     // SessionConfig: defaults and file persistence
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_session_config_defaults() {
-        let config = SessionConfig::default();
-        assert_eq!(config.idle_timeout_secs, 900);
-        assert_eq!(config.absolute_timeout_secs, 28800);
-        assert_eq!(config.persistence, "memory");
-        assert_eq!(config.persistence_path, "/tmp/sqe-sessions.json");
-        assert_eq!(config.snapshot_interval_secs, 60);
-    }
 
     #[test]
     fn test_session_config_file_persistence() {

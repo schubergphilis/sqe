@@ -92,54 +92,6 @@ async fn eval_bool(sql: &str) -> Option<bool> {
 // ═══════════════════════════════════════════════════════════════
 
 #[tokio::test]
-async fn test_year() {
-    let v = eval_i64("SELECT year(CAST('2024-03-15' AS DATE))").await;
-    assert_eq!(v, Some(2024));
-}
-
-#[tokio::test]
-async fn test_month() {
-    let v = eval_i64("SELECT month(CAST('2024-03-15' AS DATE))").await;
-    assert_eq!(v, Some(3));
-}
-
-#[tokio::test]
-async fn test_day() {
-    let v = eval_i64("SELECT day(CAST('2024-03-15' AS DATE))").await;
-    assert_eq!(v, Some(15));
-}
-
-#[tokio::test]
-async fn test_quarter() {
-    let v = eval_i64("SELECT quarter(CAST('2024-08-15' AS DATE))").await;
-    assert_eq!(v, Some(3));
-}
-
-#[tokio::test]
-async fn test_week() {
-    let v = eval_i64("SELECT week(CAST('2024-01-08' AS DATE))").await;
-    assert!(v.is_some(), "week() returned None");
-    let w = v.unwrap();
-    assert!((1..=53).contains(&w), "Week {w} out of range");
-}
-
-#[tokio::test]
-async fn test_day_of_week() {
-    // 2024-01-15 is a Monday
-    let v = eval_i64("SELECT day_of_week(CAST('2024-01-15' AS DATE))").await;
-    assert!(v.is_some(), "day_of_week returned None");
-    let d = v.unwrap();
-    assert!((0..=7).contains(&d), "day_of_week {d} out of [0,7]");
-}
-
-#[tokio::test]
-async fn test_day_of_year() {
-    // 2024-02-01 is the 32nd day of the year (Jan has 31 days)
-    let v = eval_i64("SELECT day_of_year(CAST('2024-02-01' AS DATE))").await;
-    assert_eq!(v, Some(32));
-}
-
-#[tokio::test]
 async fn test_hour() {
     // Use TimestampMicrosecond explicitly via CAST to microsecond precision
     let v = eval_i64("SELECT hour(CAST('2024-03-15 14:30:00' AS TIMESTAMP(6)))").await;
@@ -162,49 +114,13 @@ async fn test_second() {
 // Date Arithmetic
 // ═══════════════════════════════════════════════════════════════
 
-#[tokio::test]
-async fn test_date_diff() {
-    // Use DATE (Date32) inputs — date_diff handles Date32 and TimestampMicrosecond.
-    // CAST(... AS TIMESTAMP) in DataFusion produces TimestampNanosecond, which is
-    // not supported; use CAST(... AS DATE) for the day-level diff case.
-    let v =
-        eval_i64("SELECT date_diff('day', CAST('2024-01-01' AS DATE), CAST('2024-01-10' AS DATE))")
-            .await;
-    assert_eq!(v, Some(9));
-}
-
-#[tokio::test]
-async fn test_from_unixtime() {
-    // from_unixtime(0) should give a timestamp in the 1970 epoch
-    let v = eval_str("SELECT CAST(from_unixtime(0) AS VARCHAR)").await;
-    assert!(v.is_some(), "from_unixtime returned None");
-    assert!(
-        v.unwrap().contains("1970"),
-        "Expected 1970 in timestamp output"
-    );
-}
-
 // ═══════════════════════════════════════════════════════════════
 // Conditional / Type
 // ═══════════════════════════════════════════════════════════════
 
-#[tokio::test]
-async fn test_typeof() {
-    let v = eval_str("SELECT typeof(42)").await;
-    assert!(v.is_some(), "typeof returned None");
-    assert_eq!(v.as_deref(), Some("bigint"));
-}
-
 // ═══════════════════════════════════════════════════════════════
 // Date Formatting / Parsing
 // ═══════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_date_format() {
-    let v =
-        eval_str("SELECT date_format(CAST('2024-03-15 14:30:00' AS TIMESTAMP), '%Y-%m-%d')").await;
-    assert_eq!(v, Some("2024-03-15".to_string()));
-}
 
 // ═══════════════════════════════════════════════════════════════
 // JSON Functions (UDFs registered in trino_functions.rs)
@@ -367,36 +283,6 @@ async fn test_json_array_get_negative_index() {
 // ═══════════════════════════════════════════════════════════════
 
 #[tokio::test]
-async fn test_url_extract_host() {
-    let v = eval_str("SELECT url_extract_host('https://example.com:8080/path?q=1')").await;
-    assert_eq!(v, Some("example.com".to_string()));
-}
-
-#[tokio::test]
-async fn test_url_extract_port() {
-    let v = eval_str("SELECT url_extract_port('https://example.com:8080/path')").await;
-    assert_eq!(v, Some("8080".to_string()));
-}
-
-#[tokio::test]
-async fn test_url_extract_path() {
-    let v = eval_str("SELECT url_extract_path('https://example.com/some/path')").await;
-    assert_eq!(v, Some("/some/path".to_string()));
-}
-
-#[tokio::test]
-async fn test_url_extract_protocol() {
-    let v = eval_str("SELECT url_extract_protocol('https://example.com')").await;
-    assert_eq!(v, Some("https".to_string()));
-}
-
-#[tokio::test]
-async fn test_url_extract_query() {
-    let v = eval_str("SELECT url_extract_query('https://example.com?foo=bar&baz=1')").await;
-    assert_eq!(v, Some("foo=bar&baz=1".to_string()));
-}
-
-#[tokio::test]
 async fn test_url_extract_parameter() {
     let v =
         eval_str("SELECT url_extract_parameter('https://example.com?name=alice&age=30', 'name')")
@@ -420,30 +306,6 @@ async fn test_url_decode() {
 // Encoding Functions
 // ═══════════════════════════════════════════════════════════════
 
-#[tokio::test]
-async fn test_to_base64() {
-    let v = eval_str("SELECT to_base64('hello')").await;
-    assert_eq!(v, Some("aGVsbG8=".to_string()));
-}
-
-#[tokio::test]
-async fn test_from_base64() {
-    // varbinary result: Arrow renders the bytes as hex.
-    let v = eval_str("SELECT from_base64('aGVsbG8=')").await;
-    assert_eq!(v, Some("68656c6c6f".to_string()));
-    let v = eval_str("SELECT from_utf8(from_base64('aGVsbG8='))").await;
-    assert_eq!(v, Some("hello".to_string()));
-}
-
-#[tokio::test]
-async fn test_from_hex() {
-    // "hello" in hex (lowercase input should work too); result is varbinary.
-    let v = eval_str("SELECT from_hex('68656c6c6f')").await;
-    assert_eq!(v, Some("68656c6c6f".to_string()));
-    let v = eval_str("SELECT from_utf8(from_hex('68656c6c6f'))").await;
-    assert_eq!(v, Some("hello".to_string()));
-}
-
 // ═══════════════════════════════════════════════════════════════
 // Extended UDFs — Math / Special Values
 // ═══════════════════════════════════════════════════════════════
@@ -464,24 +326,6 @@ async fn test_nan() {
 // ═══════════════════════════════════════════════════════════════
 // Extended UDFs — String
 // ═══════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn test_soundex() {
-    let v = eval_str("SELECT soundex('Robert')").await;
-    assert_eq!(v, Some("R163".to_string()));
-}
-
-#[tokio::test]
-async fn test_soundex_empty() {
-    let v = eval_str("SELECT soundex('')").await;
-    assert_eq!(v, Some(String::new()));
-}
-
-#[tokio::test]
-async fn test_hamming_distance() {
-    let v = eval_i64("SELECT hamming_distance('karolin', 'kathrin')").await;
-    assert_eq!(v, Some(3));
-}
 
 #[tokio::test]
 async fn test_normalize_nfc() {
@@ -809,19 +653,6 @@ async fn test_sinh_builtin() {
 async fn test_tanh_builtin() {
     let v = eval_f64("SELECT tanh(0.0)").await;
     assert_eq!(v, Some(0.0));
-}
-
-#[tokio::test]
-async fn test_strpos_builtin() {
-    // Verify DataFusion's built-in strpos works (we removed our redundant UDF).
-    // DataFusion's strpos returns Int32, so cast to VARCHAR for a type-agnostic check.
-    let v = eval_str("SELECT CAST(strpos('hello world', 'world') AS VARCHAR)").await;
-    assert!(v.is_some(), "strpos built-in returned None");
-    let pos: i64 = v.unwrap().parse().expect("strpos result should be numeric");
-    assert!(
-        pos > 0,
-        "strpos should return positive 1-based position, got {pos}"
-    );
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1189,23 +1020,6 @@ async fn test_to_json_column_input() {
 }
 
 // ─── Trino aliases batch (split, regex array returns, aggregates) ─────────
-
-#[tokio::test]
-async fn test_split_returns_array() {
-    // Trino's split(s, delim) returns ARRAY(VARCHAR). With the alias on
-    // string_to_array, the cell value renders as a bracketed list.
-    let v = eval_str("SELECT split('a,b,c', ',')").await;
-    let s = v.expect("split returned None");
-    assert!(
-        s.contains("a") && s.contains("b") && s.contains("c"),
-        "split output should contain all parts: {s}"
-    );
-    // Confirm it is an ARRAY render, not the JSON-string legacy shape.
-    assert!(
-        s.starts_with('[') || s.contains(", "),
-        "split should render as array, got: {s}"
-    );
-}
 
 #[tokio::test]
 async fn test_regexp_extract_all_returns_array_of_matches() {

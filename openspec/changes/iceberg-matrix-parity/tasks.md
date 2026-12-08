@@ -85,7 +85,7 @@
 - [x] 5.1 Write failing test: `TIMESTAMP_NS(9)` round-trip via INSERT/SELECT (`crates/sqe-coordinator/tests/it/v3_e2e.rs::insert_then_select_round_trips_v3_table`, `::create_v3_table_with_nanosec_timestamp_round_trips_through_polaris`)
 - [x] 5.2 Extend `crates/sqe-sql/src/types.rs` to accept `TIMESTAMP_NS(N)` and `TIMESTAMPTZ_NS(N)` in DDL -- done differently: `crates/sqe-sql/src/v3_types.rs::detect_ns_timestamp` (sqlparser yields `DataType::Custom`); tests in `crates/sqe-sql/tests/it/v3_types.rs`
 - [x] 5.3 Wire `PrimitiveType::TimestampNs` / `TimestamptzNs` through type_map -- done differently: no type_map module; `sql_type_to_arrow` maps to Arrow `Timestamp(Nanosecond)` and `arrow_schema_to_iceberg` to `TimestampNs`/`TimestamptzNs` in `crates/sqe-write/src/write_handler.rs` (`test_arrow_to_iceberg_preserves_nanosec`)
-- [x] 5.4 Verify nanosec roundtrip test passes (matrix state `sqe:nanosecond-timestamps:v3` full; parser-to-Iceberg tests in `crates/sqe-coordinator/tests/it/v3_types_integration.rs`)
+- [x] 5.4 Verify nanosec roundtrip test passes (matrix state `sqe:nanosecond-timestamps:v3` full; parser-to-Iceberg tests `test_sql_type_to_arrow_ns_via_parser` and `test_arrow_to_iceberg_preserves_nanosec` in `crates/sqe-write/src/write_handler.rs`)
 - [ ] 5.5 Write failing test: predicate pushdown on nanosec column prunes partitions (no such test; `crates/sqe-catalog/src/expr_to_predicate.rs` narrows nanos to micros)
 - [ ] 5.6 Verify predicate pushdown test passes (iceberg-rust #2069 already handles this)
 - [x] 5.7 Write failing test: `CREATE TABLE ... status STRING DEFAULT 'pending'` then insert without status (#828: `v3_e2e.rs::create_table_default_applies_on_insert_and_merge`; rig tests `insert_writes_the_default_of_an_omitted_column` and `merge_insert_writes_the_default_of_an_omitted_column` in `crates/sqe-write/src/write_handler.rs`. Before the fix the omitted column was written as NULL)
@@ -95,9 +95,9 @@
 - [x] 5.11 Write failing test: `ALTER TABLE ADD COLUMN ... DEFAULT 'unknown'` applies retroactively (#830: `v3_e2e.rs::alter_add_column_with_default_on_v3_table` read the pre-ALTER row as NULL. SQE's direct-read scan NULL-filled missing fields, and the vendored reader's row filter treated a missing column as NULL)
 - [x] 5.12 Wire to `NestedField::with_initial_default` (ADD COLUMN path in `crates/sqe-coordinator/src/catalog_ops.rs` sets both `initial_default` and `write_default`)
 - [x] 5.13 Verify initial-default test passes (#830: `conform_batch_to_projection` fills `initial_default`; vendored `PredicateConverter` reads it in pushed predicates. Passes on the direct-read and `to_arrow()` scan paths)
-- [x] 5.14 Reject unsupported default expressions (e.g., `current_timestamp()`) with clear error (`rejects_function_default` in `v3_types.rs`; `unsupported_default_surfaces_error_through_coordinator` in `v3_types_integration.rs`)
+- [x] 5.14 Reject unsupported default expressions (e.g., `current_timestamp()`) with clear error (`rejects_function_default` in `v3_types.rs`; `test_default_function_rejected_with_clear_error` in `crates/sqe-write/src/write_handler.rs`)
 - [x] 5.15 Bump table metadata format-version to 3 only when V3 features are used (`requires_v3_features` and `format_version_properties` in `crates/sqe-write/src/write_handler.rs`)
-- [x] 5.16 Add compat test: SQE writes V2 table when only V2 features used -- done differently: gating unit test `format_version_gates_to_v3_only_when_needed` in `v3_types_integration.rs`; no live V2 write check
+- [x] 5.16 Add compat test: SQE writes V2 table when only V2 features used -- done differently: gating unit tests `test_requires_v3_on_nanosec_timestamp`, `test_requires_v3_on_write_default` and `test_does_not_require_v3_when_v2_only` in `crates/sqe-write/src/write_handler.rs`; no live V2 write check
 - [x] 5.17 Update `docs/iceberg-matrix-state.json`: nanosec -> F, column-defaults -> F, V3 read/write/schema cells -> P or F (now at `docs/evidence/iceberg-matrix-state.json`; all listed cells full)
 - [ ] 5.18 Commit Phase D and tag v0.19.0-v3-types (no `v0.19.0-v3-types` tag; plain `v0.19.0` (2026-03-26) predates the phase)
 

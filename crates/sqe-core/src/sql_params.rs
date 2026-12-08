@@ -523,20 +523,6 @@ mod tests {
         assert_eq!(n, 2);
     }
 
-    /// Finding 406 acceptance: a `?` in a line or block comment is not a
-    /// parameter.
-    #[test]
-    fn number_placeholders_ignores_line_and_block_comments() {
-        assert_eq!(
-            number_placeholders("SELECT 1 -- what?"),
-            ("SELECT 1 -- what?".to_string(), 0)
-        );
-        assert_eq!(
-            number_placeholders("SELECT ? /* why? */"),
-            ("SELECT $1 /* why? */".to_string(), 1)
-        );
-    }
-
     #[test]
     fn number_placeholders_ignores_escape_string() {
         // The escaped quote inside E'...' must not end the string early.

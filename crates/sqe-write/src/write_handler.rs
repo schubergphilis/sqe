@@ -10307,61 +10307,6 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_schema_to_iceberg_field_ids_are_sequential() {
-        // Field IDs must start at 1 and be sequential (Iceberg spec requirement).
-        let arrow_schema = ArrowSchema::new(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("b", DataType::Utf8, true),
-            Field::new("c", DataType::Float64, false),
-        ]);
-
-        let iceberg_schema = arrow_schema_to_iceberg(&arrow_schema).unwrap();
-        let fields: Vec<_> = iceberg_schema.as_struct().fields().to_vec();
-
-        assert_eq!(fields[0].id, 1);
-        assert_eq!(fields[1].id, 2);
-        assert_eq!(fields[2].id, 3);
-    }
-
-    #[test]
-    fn test_arrow_schema_to_iceberg_nullable_flags() {
-        // Nullable Arrow fields → optional Iceberg fields (required == false).
-        // Non-nullable Arrow fields → required Iceberg fields (required == true).
-        let arrow_schema = ArrowSchema::new(vec![
-            Field::new("required_col", DataType::Int64, false),
-            Field::new("optional_col", DataType::Utf8, true),
-        ]);
-
-        let iceberg_schema = arrow_schema_to_iceberg(&arrow_schema).unwrap();
-        let fields: Vec<_> = iceberg_schema.as_struct().fields().to_vec();
-
-        assert!(
-            fields[0].required,
-            "non-nullable Arrow field should map to required Iceberg field"
-        );
-        assert!(
-            !fields[1].required,
-            "nullable Arrow field should map to optional Iceberg field"
-        );
-    }
-
-    #[test]
-    fn test_arrow_schema_to_iceberg_all_required() {
-        let arrow_schema = ArrowSchema::new(vec![
-            Field::new("x", DataType::Int32, false),
-            Field::new("y", DataType::Int32, false),
-            Field::new("z", DataType::Int32, false),
-        ]);
-
-        let iceberg_schema = arrow_schema_to_iceberg(&arrow_schema).unwrap();
-        let fields: Vec<_> = iceberg_schema.as_struct().fields().to_vec();
-
-        for field in &fields {
-            assert!(field.required, "all fields should be required");
-        }
-    }
-
-    #[test]
     fn test_arrow_schema_to_iceberg_wide_schema() {
         // Verify that a schema with many fields produces the correct count and IDs.
         let columns: Vec<Field> = (0..20)

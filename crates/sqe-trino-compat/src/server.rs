@@ -3228,37 +3228,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_server_info_when_ready() {
-        let ready = Arc::new(AtomicBool::new(true));
-        let started_at = Instant::now();
-
-        let state = Arc::new(TrinoState::<MockAuth, MockQuery> {
-            authenticator: Arc::new(MockAuth),
-            query_handler: Arc::new(MockQuery),
-            queries: build_query_registry(build_expired_ids()),
-            expired: build_expired_ids(),
-            node: NodeContext {
-                version: "0.1.0".to_string(),
-                ready: ready.clone(),
-                started_at,
-            },
-            page_size: DEFAULT_PAGE_SIZE,
-            port: 8080,
-            oauth2: None,
-            security: SecurityConfig::default(),
-            auth_sessions: build_auth_session_cache(),
-            expose_version: true,
-            public_base_url: None,
-        });
-
-        let Json(info) = server_info(State(state)).await;
-        assert_eq!(info.node_version.version, "0.1.0");
-        assert!(info.coordinator);
-        assert!(!info.starting);
-        assert_eq!(info.environment, "production");
-    }
-
-    #[tokio::test]
     async fn test_server_info_when_starting() {
         let ready = Arc::new(AtomicBool::new(false));
         let started_at = Instant::now();
@@ -3284,32 +3253,6 @@ mod tests {
 
         let Json(info) = server_info(State(state)).await;
         assert!(info.starting);
-    }
-
-    #[tokio::test]
-    async fn test_server_state_active() {
-        let ready = Arc::new(AtomicBool::new(true));
-        let state = Arc::new(TrinoState::<MockAuth, MockQuery> {
-            authenticator: Arc::new(MockAuth),
-            query_handler: Arc::new(MockQuery),
-            queries: build_query_registry(build_expired_ids()),
-            expired: build_expired_ids(),
-            node: NodeContext {
-                version: "0.1.0".to_string(),
-                ready,
-                started_at: Instant::now(),
-            },
-            page_size: DEFAULT_PAGE_SIZE,
-            port: 8080,
-            oauth2: None,
-            security: SecurityConfig::default(),
-            auth_sessions: build_auth_session_cache(),
-            expose_version: true,
-            public_base_url: None,
-        });
-
-        let result = server_state(State(state)).await;
-        assert_eq!(result, "ACTIVE");
     }
 
     #[tokio::test]

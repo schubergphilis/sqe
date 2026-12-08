@@ -15,8 +15,6 @@
 //! - `config_catalog_discovery_defaults_to_static` -- verify TOML parsing.
 //! - `polaris_auto_known_catalog_passes_pre_flight` -- a registered catalog is
 //!   not rejected even in polaris-auto mode.
-//! - `static_mode_unqualified_query_passes_pre_flight` -- 1-part name never
-//!   trips the pre-flight check.
 //!
 //! ### Live stack -- require `#[ignore]`
 //!
@@ -236,24 +234,6 @@ async fn get_schema_runs_pre_flight_unknown_catalog() {
         msg.contains("ws_undeclared"),
         "pre-flight error must name the unknown catalog: {msg}"
     );
-}
-
-/// Bare 1-part names never hit the pre-flight check. Mirrors
-/// `unqualified_name_skips_pre_flight` in `multi_catalog_routing_test.rs`.
-#[tokio::test(flavor = "multi_thread")]
-async fn static_mode_unqualified_query_passes_pre_flight() {
-    let config = parse_config(&offline_config_toml("static"));
-    let h = make_handler(config);
-    let session = fake_session();
-
-    let result = h.execute(&session, "SELECT * FROM foo", None).await;
-    if let Err(err) = result {
-        let msg = err.to_string();
-        assert!(
-            !msg.contains("unknown catalog"),
-            "unqualified name must not trip the pre-flight check: {msg}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------

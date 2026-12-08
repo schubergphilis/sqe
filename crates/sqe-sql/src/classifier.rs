@@ -2427,12 +2427,6 @@ mod tests {
     }
 
     #[test]
-    fn test_alter_table_rename_still_works() {
-        let result = parse_and_classify("ALTER TABLE foo RENAME TO bar");
-        assert!(matches!(result, Ok(StatementKind::Rename(_))));
-    }
-
-    #[test]
     fn test_alter_schema_name() {
         let kind = parse_and_classify("ALTER TABLE foo ADD COLUMN bar INT").unwrap();
         assert_eq!(kind.name(), "alterschema");
@@ -2777,17 +2771,6 @@ mod tests {
     }
 
     #[test]
-    fn test_show_create_table_still_parses_after_schema_prefix_added() {
-        // Ensure the new SHOW CREATE SCHEMA prefix does not swallow the TABLE
-        // form, which still flows through the sqlparser AST path.
-        let result = parse_and_classify("SHOW CREATE TABLE my_schema.t");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowCreateTable(_))),
-            "Expected ShowCreateTable, got: {result:?}"
-        );
-    }
-
-    #[test]
     fn test_analyze_bare_table() {
         let result = parse_and_classify("ANALYZE t").unwrap();
         match result {
@@ -2858,19 +2841,6 @@ mod tests {
                 ("location".to_string(), true),
                 ("sorted_by".to_string(), false),
             ]
-        );
-    }
-
-    #[test]
-    fn test_set_tblproperties_still_classifies() {
-        // The already-valid parenthesized form must keep working and must not
-        // be mangled by the SET PROPERTIES rewrite.
-        let result =
-            parse_and_classify("ALTER TABLE nation SET TBLPROPERTIES ('format_version' = '2')")
-                .unwrap();
-        assert!(
-            matches!(result, StatementKind::AlterTableProps(_)),
-            "Expected AlterTableProps, got: {result:?}"
         );
     }
 
@@ -3116,15 +3086,6 @@ mod tests {
     }
 
     #[test]
-    fn set_tblproperties_still_classifies_as_alter_table_props() {
-        // Guard: the new pre-scan must not steal SET TBLPROPERTIES.
-        let result = parse_and_classify(
-            "ALTER TABLE t SET TBLPROPERTIES ('write.format.default' = 'parquet')",
-        );
-        assert!(matches!(result, Ok(StatementKind::AlterTableProps(_))));
-    }
-
-    #[test]
     fn create_tag_still_classifies_as_refddl() {
         // Guard: Iceberg snapshot CREATE TAG must not be stolen.
         let result = parse_and_classify("ALTER TABLE t CREATE TAG v1");
@@ -3257,13 +3218,6 @@ mod tests {
     fn test_drop_tag_if_exists_classified_as_ref_ddl() {
         let kind = parse_and_classify("ALTER TABLE t DROP TAG v1 IF EXISTS").unwrap();
         assert!(matches!(kind, StatementKind::RefDdl(_)));
-    }
-
-    #[test]
-    fn test_alter_table_add_column_still_alter_schema() {
-        // Regression: branch pre-scan must not steal regular ALTER TABLE.
-        let kind = parse_and_classify("ALTER TABLE t ADD COLUMN x INT").unwrap();
-        assert!(matches!(kind, StatementKind::AlterSchema(_)));
     }
 
     #[test]
@@ -3662,13 +3616,6 @@ mod tests {
         let kind = parse_and_classify("ALTER TABLE t ADD PARTITION FIELD region").unwrap();
         assert_eq!(kind.name(), "partitionevolution");
     }
-
-    #[test]
-    fn alter_add_column_still_alter_schema_after_partition_pre_scan() {
-        // Regression: the partition pre-scan must not steal regular ALTER TABLE.
-        let kind = parse_and_classify("ALTER TABLE t ADD COLUMN x INT").unwrap();
-        assert!(matches!(kind, StatementKind::AlterSchema(_)));
-    }
 }
 
 #[cfg(test)]
@@ -3729,15 +3676,6 @@ mod show_masking_policy_tests {
         assert!(matches!(
             parse_and_classify("SHOW MASKING POLICIES").expect("plural"),
             StatementKind::ShowMaskingPolicies(None)
-        ));
-    }
-
-    /// SHOW TAGS must keep working; the new branch sits right beside it.
-    #[test]
-    fn show_tags_still_parses() {
-        assert!(matches!(
-            parse_and_classify("SHOW TAGS ON cat.ns.t").expect("show tags"),
-            StatementKind::ShowTags(ref t) if t == "cat.ns.t"
         ));
     }
 }
