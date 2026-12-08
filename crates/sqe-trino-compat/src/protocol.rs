@@ -417,62 +417,79 @@ mod tests {
     }
 
     #[test]
-    fn test_type_signature_timestamp_precision_in_arguments() {
-        // #345: timestamp(p) must serialize rawType "timestamp" + precision in
-        // arguments, not rawType "timestamp(6)". The Trino JDBC driver's
-        // ClientTypeSignature parser rejects a parameterized base in rawType.
-        let sig = type_signature_for("timestamp(6)");
-        let json = serde_json::to_value(&sig).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "rawType": "timestamp",
-                "arguments": [{ "kind": "LONG", "value": 6 }]
-            }),
-            "timestamp(6) signature, got: {json}"
-        );
-    }
-
-    #[test]
-    fn test_type_signature_timestamp_with_tz_precision_in_arguments() {
-        let sig = type_signature_for("timestamp(6) with time zone");
-        let json = serde_json::to_value(&sig).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "rawType": "timestamp with time zone",
-                "arguments": [{ "kind": "LONG", "value": 6 }]
-            }),
-            "timestamp(6) with time zone signature, got: {json}"
-        );
-    }
-
-    #[test]
-    fn test_type_signature_time_precision_in_arguments() {
-        // The helper also covers time(p), even though arrow_to_trino_type
-        // currently emits a bare "time".
-        let sig = type_signature_for("time(3)");
-        let json = serde_json::to_value(&sig).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "rawType": "time",
-                "arguments": [{ "kind": "LONG", "value": 3 }]
-            }),
-            "time(3) signature, got: {json}"
-        );
-    }
-
-    #[test]
-    fn test_type_signature_bare_temporal_fall_through() {
-        // Non-parameterized forms still hit the exact-match arms with a
-        // default precision of 6.
-        assert_eq!(type_signature_for("timestamp").raw_type, "timestamp");
-        assert_eq!(type_signature_for("timestamp").arguments.len(), 1);
-        assert_eq!(
-            type_signature_for("timestamp with time zone").raw_type,
-            "timestamp with time zone"
-        );
+    fn type_signature_table() {
+        // (label, trino type, raw type, precision argument (Some = the whole
+        // signature must be exactly rawType + [LONG precision]; None = only the
+        // raw type is asserted, plus `bare_args` arguments when set), bare_args)
+        let cases: [(&str, &str, &str, Option<i64>, Option<usize>); 5] = [
+            // #345: timestamp(p) must serialize rawType "timestamp" + precision in
+            // arguments, not rawType "timestamp(6)". The Trino JDBC driver's
+            // ClientTypeSignature parser rejects a parameterized base in rawType.
+            (
+                "test_type_signature_timestamp_precision_in_arguments",
+                "timestamp(6)",
+                "timestamp",
+                Some(6),
+                None,
+            ),
+            // #345
+            (
+                "test_type_signature_timestamp_with_tz_precision_in_arguments",
+                "timestamp(6) with time zone",
+                "timestamp with time zone",
+                Some(6),
+                None,
+            ),
+            // #345: the helper also covers time(p), even though
+            // arrow_to_trino_type currently emits a bare "time".
+            (
+                "test_type_signature_time_precision_in_arguments",
+                "time(3)",
+                "time",
+                Some(3),
+                None,
+            ),
+            // #345: non-parameterized forms still hit the exact-match arms with a
+            // default precision of 6.
+            (
+                "test_type_signature_bare_temporal_fall_through/timestamp",
+                "timestamp",
+                "timestamp",
+                None,
+                Some(1),
+            ),
+            (
+                "test_type_signature_bare_temporal_fall_through/timestamp_tz",
+                "timestamp with time zone",
+                "timestamp with time zone",
+                None,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, raw_type, precision, bare_args) in cases {
+            let sig = type_signature_for(input);
+            if let Some(p) = precision {
+                let json = serde_json::to_value(&sig).unwrap();
+                let want = serde_json::json!({
+                    "rawType": raw_type,
+                    "arguments": [{ "kind": "LONG", "value": p }]
+                });
+                if json != want {
+                    failures.push(format!("{label}: {input} signature, got: {json}"));
+                }
+            } else {
+                if sig.raw_type != raw_type {
+                    failures.push(format!("{label}: raw type {:?}", sig.raw_type));
+                }
+                if let Some(n) = bare_args {
+                    if sig.arguments.len() != n {
+                        failures.push(format!("{label}: {} arguments", sig.arguments.len()));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
