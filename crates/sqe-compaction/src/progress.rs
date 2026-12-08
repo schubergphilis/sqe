@@ -67,61 +67,58 @@ mod tests {
     }
 
     #[test]
-    fn fires_every_interval_batches_and_no_more() {
-        let (mut reporter, seen) = recording_reporter(4);
-        // 10 batches, one row per batch => floor(10 / 4) = 2 callback firings.
-        for rows in 1..=10u64 {
-            reporter.on_batch(rows);
+    fn reporter_firing_table() {
+        // (label, interval, cumulative rows per batch, expected firings)
+        let cases: Vec<(&str, usize, Vec<u64>, Vec<u64>)> = vec![
+            // 10 batches, one row per batch => floor(10 / 4) = 2 callback
+            // firings, at batch 4 and batch 8, not before/after.
+            (
+                "fires_every_interval_batches_and_no_more",
+                4,
+                (1..=10u64).collect(),
+                vec![4, 8],
+            ),
+            // Values must be strictly increasing across firings.
+            (
+                "rows_read_is_monotonically_increasing_across_firings",
+                3,
+                vec![10, 25, 40, 61, 90, 100, 130],
+                vec![40, 100],
+            ),
+            (
+                "interval_of_zero_behaves_like_one",
+                0,
+                vec![5, 9],
+                vec![5, 9],
+            ),
+            // Must not fire before the interval is reached.
+            (
+                "interval_larger_than_batch_count_never_fires",
+                100,
+                (1..=10u64).collect(),
+                vec![],
+            ),
+            (
+                "fires_exactly_once_when_batch_count_equals_interval",
+                5,
+                (1..=5u64).collect(),
+                vec![5],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, interval, rows, want) in cases {
+            let (mut reporter, seen) = recording_reporter(interval);
+            for r in rows {
+                reporter.on_batch(r);
+            }
+            let got = seen.lock().unwrap().clone();
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if !got.windows(2).all(|w| w[1] > w[0]) {
+                failures.push(format!("{label}: not strictly increasing: {got:?}"));
+            }
         }
-        let seen = seen.lock().unwrap();
-        assert_eq!(
-            *seen,
-            vec![4, 8],
-            "must fire at batch 4 and batch 8, not before/after"
-        );
-    }
-
-    #[test]
-    fn rows_read_is_monotonically_increasing_across_firings() {
-        let (mut reporter, seen) = recording_reporter(3);
-        let cumulative_rows = [10u64, 25, 40, 61, 90, 100, 130];
-        for rows in cumulative_rows {
-            reporter.on_batch(rows);
-        }
-        let seen = seen.lock().unwrap();
-        assert!(
-            seen.windows(2).all(|w| w[1] > w[0]),
-            "progress values must be strictly increasing: {seen:?}"
-        );
-        assert_eq!(*seen, vec![40, 100]);
-    }
-
-    #[test]
-    fn interval_of_zero_behaves_like_one() {
-        let (mut reporter, seen) = recording_reporter(0);
-        reporter.on_batch(5);
-        reporter.on_batch(9);
-        assert_eq!(*seen.lock().unwrap(), vec![5, 9]);
-    }
-
-    #[test]
-    fn interval_larger_than_batch_count_never_fires() {
-        let (mut reporter, seen) = recording_reporter(100);
-        for rows in 1..=10u64 {
-            reporter.on_batch(rows);
-        }
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "must not fire before the interval is reached"
-        );
-    }
-
-    #[test]
-    fn fires_exactly_once_when_batch_count_equals_interval() {
-        let (mut reporter, seen) = recording_reporter(5);
-        for rows in 1..=5u64 {
-            reporter.on_batch(rows);
-        }
-        assert_eq!(*seen.lock().unwrap(), vec![5]);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
