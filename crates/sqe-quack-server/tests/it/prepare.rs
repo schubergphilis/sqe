@@ -102,75 +102,91 @@ async fn prepare_request_with_unknown_connection_id_is_rejected() {
 }
 
 #[tokio::test]
-async fn executor_parse_error_maps_to_sqe_parse() {
-    let executor = Arc::new(ErroringExecutor {
-        error: || QueryError::Parse("unexpected token at line 1".to_string()),
-    });
-    let base = spawn_server_with_executor(accept_provider(), executor).await;
-    let connection_id = connect(&base).await;
-    let response_bytes = send_prepare(&base, &connection_id, "SELEKT 1").await;
-    let (_, resp_body) = decode_message(&response_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert!(e.message.starts_with("SQE-PARSE"), "{}", e.message);
-            assert!(e.message.contains("unexpected token"));
+async fn executor_error_mapping_table() {
+    // (label, executor error, sql, message prefix (None = exact match only),
+    // exact message (None = not asserted), must contain, must not contain)
+    type Case = (
+        &'static str,
+        fn() -> QueryError,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let cases: [Case; 4] = [
+        (
+            "executor_parse_error_maps_to_sqe_parse",
+            || QueryError::Parse("unexpected token at line 1".to_string()),
+            "SELEKT 1",
+            Some("SQE-PARSE"),
+            None,
+            &["unexpected token"],
+            &[],
+        ),
+        (
+            "executor_execution_error_maps_to_sqe_exec",
+            || QueryError::Execution("table 'orders' not found".to_string()),
+            "SELECT * FROM orders",
+            Some("SQE-EXEC"),
+            None,
+            &["table 'orders' not found"],
+            &[],
+        ),
+        // Don't leak the policy reason. That's the row-filter / mask payload.
+        (
+            "executor_policy_error_does_not_leak_reason_to_client",
+            || QueryError::Policy("user lacks read on hr.salaries".to_string()),
+            "SELECT * FROM hr.salaries",
+            None,
+            Some("SQE-POLICY: access denied"),
+            &[],
+            &["salaries", "user lacks"],
+        ),
+        (
+            "executor_internal_error_does_not_leak_details",
+            || QueryError::Internal("panic in plan optimisation".to_string()),
+            "SELECT 1",
+            None,
+            Some("SQE-EXEC: internal execution error"),
+            &[],
+            &["panic"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, error, sql, prefix, exact, contains, absent) in cases {
+        let executor = Arc::new(ErroringExecutor { error });
+        let base = spawn_server_with_executor(accept_provider(), executor).await;
+        let connection_id = connect(&base).await;
+        let response_bytes = send_prepare(&base, &connection_id, sql).await;
+        let (_, resp_body) = decode_message(&response_bytes).unwrap();
+        let QuackMessage::ErrorResponse(e) = resp_body else {
+            failures.push(format!(
+                "{label}: expected ErrorResponse, got {resp_body:?}"
+            ));
+            continue;
+        };
+        let msg = &e.message;
+        if let Some(p) = prefix {
+            if !msg.starts_with(p) {
+                failures.push(format!("{label}: {msg:?} does not start with {p:?}"));
+            }
         }
-        other => panic!("expected ErrorResponse, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn executor_execution_error_maps_to_sqe_exec() {
-    let executor = Arc::new(ErroringExecutor {
-        error: || QueryError::Execution("table 'orders' not found".to_string()),
-    });
-    let base = spawn_server_with_executor(accept_provider(), executor).await;
-    let connection_id = connect(&base).await;
-    let response_bytes = send_prepare(&base, &connection_id, "SELECT * FROM orders").await;
-    let (_, resp_body) = decode_message(&response_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert!(e.message.starts_with("SQE-EXEC"), "{}", e.message);
-            assert!(e.message.contains("table 'orders' not found"));
+        if let Some(want) = exact {
+            if msg != want {
+                failures.push(format!("{label}: got {msg:?}, want {want:?}"));
+            }
         }
-        other => panic!("expected ErrorResponse, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn executor_policy_error_does_not_leak_reason_to_client() {
-    let executor = Arc::new(ErroringExecutor {
-        error: || QueryError::Policy("user lacks read on hr.salaries".to_string()),
-    });
-    let base = spawn_server_with_executor(accept_provider(), executor).await;
-    let connection_id = connect(&base).await;
-    let response_bytes = send_prepare(&base, &connection_id, "SELECT * FROM hr.salaries").await;
-    let (_, resp_body) = decode_message(&response_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert_eq!(e.message, "SQE-POLICY: access denied");
-            // Don't leak the policy reason. That's the row-filter / mask payload.
-            assert!(!e.message.contains("salaries"));
-            assert!(!e.message.contains("user lacks"));
+        for s in contains {
+            if !msg.contains(s) {
+                failures.push(format!("{label}: {msg:?} lacks {s:?}"));
+            }
         }
-        other => panic!("expected ErrorResponse, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn executor_internal_error_does_not_leak_details() {
-    let executor = Arc::new(ErroringExecutor {
-        error: || QueryError::Internal("panic in plan optimisation".to_string()),
-    });
-    let base = spawn_server_with_executor(accept_provider(), executor).await;
-    let connection_id = connect(&base).await;
-    let response_bytes = send_prepare(&base, &connection_id, "SELECT 1").await;
-    let (_, resp_body) = decode_message(&response_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert_eq!(e.message, "SQE-EXEC: internal execution error");
-            assert!(!e.message.contains("panic"));
+        for s in absent {
+            if msg.contains(s) {
+                failures.push(format!("{label}: {msg:?} leaked {s:?}"));
+            }
         }
-        other => panic!("expected ErrorResponse, got {other:?}"),
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
