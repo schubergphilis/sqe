@@ -1044,85 +1044,89 @@ mod tests {
     }
 
     #[test]
-    fn tvf_object_store_inline_credentials_bypass() {
-        // Complete inline credentials = the engine's storage key is not
-        // used; the object store enforces access itself.
-        let policy = TvfPolicy::default();
-        assert!(policy
-            .check_path("s3://their-own-bucket/x.csv", &caller("alice"), true)
-            .is_ok());
-    }
-
-    #[test]
-    fn tvf_inline_credentials_bypass_disabled_denies_unlisted_path() {
-        // SEC-04: with allow_inline_credentials = false, inline creds no longer
-        // bypass the prefix allowlist. A path outside the allowlist is denied
-        // even when the call carries its own credentials.
-        let policy = TvfPolicy {
+    fn tvf_inline_credentials_gate_table() {
+        let no_bypass = |prefixes: &[&str]| TvfPolicy {
             allow_inline_credentials: false,
+            allowed_object_store_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             ..TvfPolicy::default()
         };
-        let err = policy
-            .check_path("s3://their-own-bucket/x.csv", &caller("alice"), true)
-            .unwrap_err();
-        assert!(err.contains("denied"));
-        assert!(err.contains("allow_inline_credentials = false"));
-    }
-
-    #[test]
-    fn tvf_inline_credentials_bypass_disabled_still_allows_listed_path() {
-        // With the bypass off, an inline-credentialed read to an allowlisted
-        // prefix still succeeds (the path passes the normal gate).
-        let policy = TvfPolicy {
-            allow_inline_credentials: false,
-            allowed_object_store_prefixes: vec!["s3://scratch/{user}/".to_string()],
-            ..TvfPolicy::default()
-        };
-        assert!(policy
-            .check_path("s3://scratch/alice/data.csv", &caller("alice"), true)
-            .is_ok());
-    }
-
-    #[test]
-    fn tvf_object_store_trusted_local_bypass() {
-        let policy = TvfPolicy::default();
-        assert!(policy
-            .check_path("s3://bucket/x.csv", &TvfCaller::trusted_local(), false)
-            .is_ok());
+        // (label, policy, path, want); every row is `alice` with inline credentials.
+        let cases: Vec<(&str, TvfPolicy, &str, Verdict)> = vec![
+            (
+                // Complete inline credentials = the engine's storage key is not
+                // used; the object store enforces access itself.
+                "tvf_object_store_inline_credentials_bypass",
+                TvfPolicy::default(),
+                "s3://their-own-bucket/x.csv",
+                Verdict::Ok,
+            ),
+            (
+                // SEC-04: with allow_inline_credentials = false, inline creds no
+                // longer bypass the prefix allowlist. A path outside the allowlist
+                // is denied even when the call carries its own credentials.
+                "tvf_inline_credentials_bypass_disabled_denies_unlisted_path",
+                no_bypass(&[]),
+                "s3://their-own-bucket/x.csv",
+                Verdict::ErrAll(&["denied", "allow_inline_credentials = false"]),
+            ),
+            (
+                // SEC-04: with the bypass off, an inline-credentialed read to an
+                // allowlisted prefix still succeeds (the normal gate passes it).
+                "tvf_inline_credentials_bypass_disabled_still_allows_listed_path",
+                no_bypass(&["s3://scratch/{user}/"]),
+                "s3://scratch/alice/data.csv",
+                Verdict::Ok,
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(label, policy, path, want)| {
+                verdict_failure(label, policy.check_path(path, &caller("alice"), true), want)
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// `trusted_startup_config` must bypass the object-store gate the same
     /// way `trusted_local` does -- coordinator startup has no session to
     /// build a `for_user` caller from, so a fail-closed default TvfPolicy
     /// must not reject every operator-declared `[[hive.roots]]` `s3://` URL.
-    #[test]
-    fn tvf_object_store_trusted_startup_config_bypass() {
-        let policy = TvfPolicy::default();
-        assert!(policy
-            .check_path(
-                "s3://bucket/warehouse/",
-                &TvfCaller::trusted_startup_config(),
-                false
-            )
-            .is_ok());
-    }
-
     /// Unlike the object-store branch, `trusted` has no effect on the
-    /// local-path gate (`check_path`'s `allow_local_paths` branch never
-    /// reads `caller.trusted`), so a startup-config caller reading a local
-    /// path still needs the operator to opt in explicitly. Pins that
+    /// local-path gate, so a startup-config caller reading a local path still
+    /// needs the operator to opt in explicitly. The last row pins that
     /// asymmetry so a future `check_path` refactor cannot silently start
     /// trusting local paths too.
     #[test]
-    fn tvf_local_path_ignores_trusted_startup_config() {
-        let policy = TvfPolicy::default();
-        assert!(policy
-            .check_path(
+    fn tvf_trusted_caller_table() {
+        // (label, path, caller, want)
+        let cases: Vec<(&str, &str, TvfCaller, Verdict)> = vec![
+            (
+                "tvf_object_store_trusted_local_bypass",
+                "s3://bucket/x.csv",
+                TvfCaller::trusted_local(),
+                Verdict::Ok,
+            ),
+            (
+                "tvf_object_store_trusted_startup_config_bypass",
+                "s3://bucket/warehouse/",
+                TvfCaller::trusted_startup_config(),
+                Verdict::Ok,
+            ),
+            (
+                "tvf_local_path_ignores_trusted_startup_config",
                 "/warehouse/lake",
-                &TvfCaller::trusted_startup_config(),
-                false
-            )
-            .is_err());
+                TvfCaller::trusted_startup_config(),
+                Verdict::Err,
+            ),
+        ];
+        let policy = TvfPolicy::default();
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(label, path, who, want)| {
+                verdict_failure(label, policy.check_path(path, who, false), want)
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1145,41 +1149,81 @@ mod tests {
     }
 
     #[test]
-    fn tvf_default_rejects_arbitrary_http_hosts() {
-        let policy = TvfPolicy::default();
-        // The IMDS scenario from the issue.
-        let err = check_remote(
-            &policy,
-            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
-        )
-        .unwrap_err();
-        assert!(err.contains("not in `[storage.tvf] allowed_http_hosts`"));
-        assert!(err.contains("169.254.169.254"));
-    }
-
-    #[test]
-    fn tvf_allowed_http_host_is_accepted_exact_match() {
-        let policy = TvfPolicy {
-            allowed_http_hosts: vec!["data.example.com".to_string(), "huggingface.co".to_string()],
+    fn tvf_check_remote_http_table() {
+        let allowlist = |hosts: &[&str]| TvfPolicy {
+            allowed_http_hosts: hosts.iter().map(|h| h.to_string()).collect(),
             ..Default::default()
         };
-        assert!(check_remote(&policy, "https://data.example.com/file.parquet").is_ok());
-        // Case-insensitive host comparison.
-        assert!(check_remote(&policy, "https://DATA.EXAMPLE.COM/file.parquet").is_ok());
-        // Different port is still allowed (host match only).
-        assert!(check_remote(&policy, "https://data.example.com:8080/file.parquet").is_ok());
-        // Subdomain that isn't allowlisted is rejected (no wildcards).
-        assert!(check_remote(&policy, "https://api.data.example.com/file.parquet").is_err());
-    }
-
-    #[test]
-    fn tvf_allow_http_true_bypasses_allowlist() {
-        let policy = TvfPolicy {
+        let allow_http = || TvfPolicy {
             allow_http: true,
             ..Default::default()
         };
-        assert!(check_remote(&policy, "http://169.254.169.254/").is_ok());
-        assert!(check_remote(&policy, "https://anything.example/x").is_ok());
+        const IMDS: &str = "http://169.254.169.254/latest/meta-data/iam/security-credentials/";
+        // (label, policy, url, want)
+        let cases: Vec<(&str, TvfPolicy, &str, Verdict)> = vec![
+            (
+                // The IMDS scenario from the issue.
+                "tvf_default_rejects_arbitrary_http_hosts",
+                TvfPolicy::default(),
+                IMDS,
+                Verdict::ErrAll(&[
+                    "not in `[storage.tvf] allowed_http_hosts`",
+                    "169.254.169.254",
+                ]),
+            ),
+            (
+                "tvf_allowed_http_host_is_accepted_exact_match (exact)",
+                allowlist(&["data.example.com", "huggingface.co"]),
+                "https://data.example.com/file.parquet",
+                Verdict::Ok,
+            ),
+            (
+                // Case-insensitive host comparison.
+                "tvf_allowed_http_host_is_accepted_exact_match (uppercase)",
+                allowlist(&["data.example.com", "huggingface.co"]),
+                "https://DATA.EXAMPLE.COM/file.parquet",
+                Verdict::Ok,
+            ),
+            (
+                // Different port is still allowed (host match only).
+                "tvf_allowed_http_host_is_accepted_exact_match (port)",
+                allowlist(&["data.example.com", "huggingface.co"]),
+                "https://data.example.com:8080/file.parquet",
+                Verdict::Ok,
+            ),
+            (
+                // Subdomain that isn't allowlisted is rejected (no wildcards).
+                "tvf_allowed_http_host_is_accepted_exact_match (subdomain)",
+                allowlist(&["data.example.com", "huggingface.co"]),
+                "https://api.data.example.com/file.parquet",
+                Verdict::Err,
+            ),
+            (
+                "tvf_allow_http_true_bypasses_allowlist (imds)",
+                allow_http(),
+                "http://169.254.169.254/",
+                Verdict::Ok,
+            ),
+            (
+                "tvf_allow_http_true_bypasses_allowlist (any host)",
+                allow_http(),
+                "https://anything.example/x",
+                Verdict::Ok,
+            ),
+            (
+                "tvf_malformed_http_url_returns_error",
+                allowlist(&["example.com"]),
+                "http:///just-a-path",
+                Verdict::ErrAny(&["malformed URL", "missing host"]),
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(label, policy, url, want)| {
+                verdict_failure(label, check_remote(policy, url), want)
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1192,66 +1236,101 @@ mod tests {
         assert!(check_remote(&policy, "file:///var/data/foo.parquet").is_ok());
     }
 
-    #[test]
-    fn tvf_malformed_http_url_returns_error() {
-        let policy = TvfPolicy {
-            allowed_http_hosts: vec!["example.com".to_string()],
-            ..Default::default()
-        };
-        let err = check_remote(&policy, "http:///just-a-path").unwrap_err();
-        assert!(err.contains("malformed URL") || err.contains("missing host"));
+    /// What a table row expects of a policy check.
+    enum Verdict {
+        Ok,
+        /// Err whose text contains every needle.
+        ErrAll(&'static [&'static str]),
+        /// Err whose text contains at least one needle.
+        ErrAny(&'static [&'static str]),
+        /// Err with any text.
+        Err,
+    }
+
+    fn verdict_failure(label: &str, got: Result<(), String>, want: &Verdict) -> Option<String> {
+        match (want, got) {
+            (Verdict::Ok, Ok(())) | (Verdict::Err, Err(_)) => None,
+            (Verdict::Ok, Err(e)) => Some(format!("{label}: want Ok, got Err({e})")),
+            (_, Ok(())) => Some(format!("{label}: want Err, got Ok")),
+            (Verdict::ErrAll(needles), Err(e)) => needles
+                .iter()
+                .find(|n| !e.contains(*n))
+                .map(|n| format!("{label}: error lacks {n:?}: {e}")),
+            (Verdict::ErrAny(needles), Err(e)) => (!needles.iter().any(|n| e.contains(n)))
+                .then(|| format!("{label}: error has none of {needles:?}: {e}")),
+        }
     }
 
     // --- TvfPolicy::check_endpoint (issue #46 regression tests) ---
 
     #[test]
-    fn tvf_endpoint_empty_is_allowed() {
-        let policy = TvfPolicy::default();
-        assert!(policy.check_endpoint("").is_ok());
-    }
-
-    #[test]
-    fn tvf_endpoint_imds_url_is_rejected_by_default() {
-        let policy = TvfPolicy::default();
-        let err = policy
-            .check_endpoint("http://169.254.169.254/latest/meta-data/")
-            .unwrap_err();
-        assert!(err.contains("not in `[storage.tvf] allowed_http_hosts`"));
-        assert!(err.contains("169.254.169.254"));
-    }
-
-    #[test]
-    fn tvf_endpoint_bare_host_is_allowed() {
-        // MinIO / Ceph deployments use bare host:port endpoints. Allowed
-        // because they cannot be the IMDS http://169.254.169.254 URL.
-        let policy = TvfPolicy::default();
-        assert!(policy.check_endpoint("minio.local:9000").is_ok());
-        assert!(policy.check_endpoint("s3.example:9000").is_ok());
-    }
-
-    #[test]
-    fn tvf_endpoint_allowed_http_host_passes() {
-        let policy = TvfPolicy {
-            allowed_http_hosts: vec!["s3.us-east-1.amazonaws.com".to_string()],
+    fn tvf_check_endpoint_table() {
+        const NOT_ALLOWED: &[&str; 1] = &["not in `[storage.tvf] allowed_http_hosts`"];
+        let allowlist = |host: &str| TvfPolicy {
+            allowed_http_hosts: vec![host.to_string()],
             ..Default::default()
         };
-        assert!(policy
-            .check_endpoint("https://s3.us-east-1.amazonaws.com")
-            .is_ok());
-        let err = policy
-            .check_endpoint("https://other-region.amazonaws.com")
-            .unwrap_err();
-        assert!(err.contains("not in `[storage.tvf] allowed_http_hosts`"));
-    }
-
-    #[test]
-    fn tvf_endpoint_allow_http_true_bypasses_allowlist() {
-        let policy = TvfPolicy {
-            allow_http: true,
-            ..Default::default()
-        };
-        // Defense-in-depth surrenders when allow_http = true.
-        assert!(policy.check_endpoint("http://169.254.169.254").is_ok());
+        // (label, policy, endpoint, want)
+        let cases: Vec<(&str, TvfPolicy, &str, Verdict)> = vec![
+            (
+                "tvf_endpoint_empty_is_allowed",
+                TvfPolicy::default(),
+                "",
+                Verdict::Ok,
+            ),
+            (
+                "tvf_endpoint_imds_url_is_rejected_by_default",
+                TvfPolicy::default(),
+                "http://169.254.169.254/latest/meta-data/",
+                Verdict::ErrAll(&[
+                    "not in `[storage.tvf] allowed_http_hosts`",
+                    "169.254.169.254",
+                ]),
+            ),
+            (
+                // MinIO / Ceph deployments use bare host:port endpoints. Allowed
+                // because they cannot be the IMDS http://169.254.169.254 URL.
+                "tvf_endpoint_bare_host_is_allowed (minio)",
+                TvfPolicy::default(),
+                "minio.local:9000",
+                Verdict::Ok,
+            ),
+            (
+                "tvf_endpoint_bare_host_is_allowed (s3.example)",
+                TvfPolicy::default(),
+                "s3.example:9000",
+                Verdict::Ok,
+            ),
+            (
+                "tvf_endpoint_allowed_http_host_passes (listed)",
+                allowlist("s3.us-east-1.amazonaws.com"),
+                "https://s3.us-east-1.amazonaws.com",
+                Verdict::Ok,
+            ),
+            (
+                "tvf_endpoint_allowed_http_host_passes (other region)",
+                allowlist("s3.us-east-1.amazonaws.com"),
+                "https://other-region.amazonaws.com",
+                Verdict::ErrAll(NOT_ALLOWED),
+            ),
+            (
+                // Defense-in-depth surrenders when allow_http = true.
+                "tvf_endpoint_allow_http_true_bypasses_allowlist",
+                TvfPolicy {
+                    allow_http: true,
+                    ..Default::default()
+                },
+                "http://169.254.169.254",
+                Verdict::Ok,
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(label, policy, endpoint, want)| {
+                verdict_failure(label, policy.check_endpoint(endpoint), want)
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

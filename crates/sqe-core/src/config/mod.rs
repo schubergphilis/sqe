@@ -5574,10 +5574,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_memory_limit_bytes() {
-        assert_eq!(parse_memory_limit("1024").unwrap(), 1024);
-        assert_eq!(parse_memory_limit("1024B").unwrap(), 1024);
-        assert_eq!(parse_memory_limit("1024b").unwrap(), 1024);
+    fn parse_memory_limit_table() {
+        const KB: usize = 1024;
+        const MB: usize = 1024 * KB;
+        const GB: usize = 1024 * MB;
+        // (label, input, want Some(bytes) or None for an error)
+        let cases: Vec<(&str, &str, Option<usize>)> = vec![
+            ("bytes", "1024", Some(1024)),
+            ("bytes B", "1024B", Some(1024)),
+            ("bytes b", "1024b", Some(1024)),
+            ("kilobytes K", "1K", Some(KB)),
+            ("kilobytes KB", "1KB", Some(KB)),
+            ("kilobytes kb", "2kb", Some(2 * KB)),
+            ("megabytes M", "1M", Some(MB)),
+            ("megabytes MB", "1MB", Some(MB)),
+            ("megabytes 512MB", "512MB", Some(512 * MB)),
+            ("gigabytes G", "1G", Some(GB)),
+            ("gigabytes GB", "1GB", Some(GB)),
+            ("gigabytes 8GB", "8GB", Some(8 * GB)),
+            ("terabytes", "1TB", Some(GB * 1024)),
+            ("whitespace", "  1GB  ", Some(GB)),
+            ("empty", "", None),
+            ("blank", "   ", None),
+            ("invalid abc", "abc", None),
+            ("invalid GB", "GB", None),
+            ("unknown suffix", "100XB", None),
+            // CORE-02 fix must not regress fractional sizes.
+            (
+                "fractional still supported",
+                "1.5GB",
+                Some((1.5 * 1024.0 * 1024.0 * 1024.0) as usize),
+            ),
+            // CORE-02: an oversized value must error, not saturate to usize::MAX.
+            ("overflow errors, not saturates", "99999999TB", None),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = parse_memory_limit(input);
+            match (want, &got) {
+                (Some(n), Ok(g)) if *g == n => {}
+                (None, Err(_)) => {}
+                _ => failures.push(format!("{label}: {input:?} -> {got:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        // Confirm the previous saturating behaviour is gone.
+        assert_ne!(parse_memory_limit("99999999TB").unwrap_or(0), usize::MAX);
     }
 
     #[test]
@@ -5598,79 +5640,10 @@ mod tests {
         assert_eq!(CatalogDiscovery::default(), CatalogDiscovery::Static);
     }
 
-    #[test]
-    fn test_parse_memory_limit_kilobytes() {
-        assert_eq!(parse_memory_limit("1K").unwrap(), 1024);
-        assert_eq!(parse_memory_limit("1KB").unwrap(), 1024);
-        assert_eq!(parse_memory_limit("2kb").unwrap(), 2048);
-    }
-
-    #[test]
-    fn test_parse_memory_limit_megabytes() {
-        assert_eq!(parse_memory_limit("1M").unwrap(), 1024 * 1024);
-        assert_eq!(parse_memory_limit("1MB").unwrap(), 1024 * 1024);
-        assert_eq!(parse_memory_limit("512MB").unwrap(), 512 * 1024 * 1024);
-    }
-
-    #[test]
-    fn test_parse_memory_limit_gigabytes() {
-        assert_eq!(parse_memory_limit("1G").unwrap(), 1024 * 1024 * 1024);
-        assert_eq!(parse_memory_limit("1GB").unwrap(), 1024 * 1024 * 1024);
-        assert_eq!(parse_memory_limit("8GB").unwrap(), 8 * 1024 * 1024 * 1024);
-    }
-
-    #[test]
-    fn test_parse_memory_limit_terabytes() {
-        assert_eq!(
-            parse_memory_limit("1TB").unwrap(),
-            1024 * 1024 * 1024 * 1024
-        );
-    }
-
-    #[test]
-    fn test_parse_memory_limit_whitespace() {
-        assert_eq!(parse_memory_limit("  1GB  ").unwrap(), 1024 * 1024 * 1024);
-    }
-
-    #[test]
-    fn test_parse_memory_limit_empty() {
-        assert!(parse_memory_limit("").is_err());
-        assert!(parse_memory_limit("   ").is_err());
-    }
-
-    #[test]
-    fn test_parse_memory_limit_invalid() {
-        assert!(parse_memory_limit("abc").is_err());
-        assert!(parse_memory_limit("GB").is_err());
-    }
-
-    #[test]
-    fn test_parse_memory_limit_unknown_suffix() {
-        assert!(parse_memory_limit("100XB").is_err());
-    }
-
-    #[test]
-    fn test_parse_memory_limit_fractional_still_supported() {
-        // CORE-02 fix must not regress fractional sizes.
-        assert_eq!(
-            parse_memory_limit("1.5GB").unwrap(),
-            (1.5 * 1024.0 * 1024.0 * 1024.0) as usize
-        );
-    }
-
-    #[test]
-    fn test_parse_memory_limit_overflow_errors_not_saturates() {
-        // CORE-02: an oversized value must error, not saturate to usize::MAX.
-        let result = parse_memory_limit("99999999TB");
-        assert!(result.is_err(), "oversized memory limit must be rejected");
-        // Confirm the previous saturating behaviour is gone.
-        assert_ne!(result.unwrap_or(0), usize::MAX);
-    }
-
     // CORE-01: credential fields must never appear in Debug output.
     #[test]
-    fn auth_provider_config_debug_redacts_client_secret() {
-        let cfg = AuthProviderConfig::OidcPassword {
+    fn config_debug_never_leaks_secrets_table() {
+        let oidc = AuthProviderConfig::OidcPassword {
             token_url: "https://idp/token".to_string(),
             client_id: "sqe".to_string(),
             client_secret: "super-secret-value".to_string(),
@@ -5680,21 +5653,12 @@ mod tests {
             groups_claim: String::new(),
             fallthrough_on_reject: false,
         };
-        let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains("super-secret-value"), "leaked secret: {dbg}");
-        assert!(
-            dbg.contains("[REDACTED]"),
-            "expected redaction marker: {dbg}"
-        );
-
         let cc = AuthProviderConfig::ClientCredentials {
             token_endpoint: "https://idp/token".to_string(),
             client_id: "sqe".to_string(),
             // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.generic-api-key -- placeholder secret, asserting Debug redacts it
             client_secret: "cc-secret-xyz".to_string(),
         };
-        assert!(!format!("{cc:?}").contains("cc-secret-xyz"));
-
         let te = AuthProviderConfig::TokenExchange {
             token_url: "https://idp/token".to_string(),
             client_id: "sqe".to_string(),
@@ -5703,37 +5667,86 @@ mod tests {
             user_claim: "sub".to_string(),
             roles_claim: "realm_access.roles".to_string(),
         };
-        assert!(!format!("{te:?}").contains("te-secret-abc"));
-    }
-
-    #[test]
-    fn worker_config_debug_redacts_worker_secret() {
-        let cfg = WorkerConfig {
+        let worker = WorkerConfig {
             worker_secret: "worker-secret-12345".to_string(),
             ..Default::default()
         };
-        let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains("worker-secret-12345"), "leaked secret: {dbg}");
-        assert!(
-            dbg.contains("[REDACTED]"),
-            "expected redaction marker: {dbg}"
-        );
-    }
-
-    #[test]
-    fn openlineage_config_debug_redacts_api_key() {
-        let cfg = OpenLineageConfig {
+        let lineage = OpenLineageConfig {
             api_key: "ol-api-key-secret".to_string(),
             ..Default::default()
         };
-        let dbg = format!("{cfg:?}");
-        assert!(!dbg.contains("ol-api-key-secret"), "leaked secret: {dbg}");
         // Reachable via MetricsConfig's derived Debug too.
         let metrics = MetricsConfig {
-            openlineage: cfg,
+            openlineage: lineage.clone(),
             ..Default::default()
         };
-        assert!(!format!("{metrics:?}").contains("ol-api-key-secret"));
+        // (label, Debug text, must not appear, must appear)
+        let cases: Vec<(&str, String, &str, &[&str])> = vec![
+            // #156
+            (
+                "auth_provider_config_debug_redacts_client_secret (oidc)",
+                format!("{oidc:?}"),
+                "super-secret-value",
+                &["[REDACTED]"],
+            ),
+            (
+                "auth_provider_config_debug_redacts_client_secret (client credentials)",
+                format!("{cc:?}"),
+                "cc-secret-xyz",
+                &[],
+            ),
+            (
+                "auth_provider_config_debug_redacts_client_secret (token exchange)",
+                format!("{te:?}"),
+                "te-secret-abc",
+                &[],
+            ),
+            (
+                "worker_config_debug_redacts_worker_secret",
+                format!("{worker:?}"),
+                "worker-secret-12345",
+                &["[REDACTED]"],
+            ),
+            // #795
+            (
+                "openlineage_config_debug_redacts_api_key",
+                format!("{lineage:?}"),
+                "ol-api-key-secret",
+                &[],
+            ),
+            (
+                "openlineage_config_debug_redacts_api_key (via MetricsConfig)",
+                format!("{metrics:?}"),
+                "ol-api-key-secret",
+                &[],
+            ),
+            // #88
+            (
+                "coordinator_debug_does_not_leak_worker_secret",
+                format!("{:?}", coord_with_secret("super-secret-cluster-root-AAA")),
+                "super-secret-cluster-root-AAA",
+                &["<set>", "CoordinatorConfig"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, dbg, hidden, visible) in cases {
+            if dbg.contains(hidden) {
+                failures.push(format!("{label}: leaked {hidden:?}: {dbg}"));
+            }
+            for v in visible {
+                if !dbg.contains(v) {
+                    failures.push(format!("{label}: missing {v:?}: {dbg}"));
+                }
+            }
+        }
+        // An unset secret shows the unset sentinel.
+        let dbg = format!("{:?}", coord_with_secret(""));
+        if !dbg.contains("worker_secret: <unset>") {
+            failures.push(format!(
+                "coordinator_debug_distinguishes_unset_worker_secret: {dbg}"
+            ));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // Phase 4a `[maintenance]` config section. Note: unlike the brief's
@@ -5804,7 +5817,9 @@ catalog_url = ""
     }
 
     #[test]
-    fn maintenance_defaults_to_off_when_absent() {
+    fn maintenance_defaults_table() {
+        let mut failures = Vec::new();
+        // No `[maintenance]` section: mode Off, no principal.
         let toml = r#"
 [coordinator]
 [auth]
@@ -5813,8 +5828,194 @@ catalog_url = ""
 "#;
         let cfg: SqeConfig =
             toml::from_str(toml).expect("minimal config with no [maintenance] section parses");
-        assert_eq!(cfg.maintenance.mode, MaintenanceMode::Off);
-        assert!(cfg.maintenance.principal.is_none());
+        if cfg.maintenance.mode != MaintenanceMode::Off || cfg.maintenance.principal.is_some() {
+            failures
+                .push("maintenance_defaults_to_off_when_absent: not off / has principal".into());
+        }
+
+        let d = MaintenanceSchedulerConfig::default();
+        let got = (
+            d.enabled,
+            d.tick_secs,
+            d.schedule.as_str(),
+            d.jitter_secs,
+            d.max_concurrent_jobs,
+            d.discovery_cache_ticks,
+            d.lease,
+            d.lease_ttl_secs,
+            d.state_table.as_str(),
+            d.single_scheduler_acknowledged,
+        );
+        let want = (
+            false,
+            60,
+            "0 2 * * *",
+            900,
+            1,
+            5,
+            LeaseMode::Catalog,
+            300,
+            "sqe_system.maintenance_log",
+            false,
+        );
+        if got != want {
+            failures.push(format!(
+                "maintenance_scheduler_defaults_match_design: got {got:?}, want {want:?}"
+            ));
+        }
+
+        let c = MaintenanceCompactionConfig::default();
+        let got = (
+            c.target_file_size_bytes,
+            c.min_input_files,
+            c.delete_file_threshold,
+            c.delete_ratio_threshold,
+            c.strategy.as_str(),
+        );
+        let want = (512 * 1024 * 1024, 5, 2, 0.0, "binpack");
+        if got != want {
+            failures.push(format!(
+                "maintenance_compaction_and_distribution_defaults_match_design (compaction): got {got:?}, want {want:?}"
+            ));
+        }
+        let d = MaintenanceDistributionConfig::default();
+        let got = (
+            d.mode,
+            d.min_workers,
+            d.max_inflight_groups_per_worker,
+            d.group_attempts,
+            d.group_timeout_secs,
+            d.group_heartbeat_timeout_secs,
+            d.partial_progress,
+            d.partial_progress_batch,
+        );
+        let want = (DistributionMode::Auto, 2, 1, 2, 3600, 120, false, 10);
+        if got != want {
+            failures.push(format!(
+                "maintenance_compaction_and_distribution_defaults_match_design (distribution): got {got:?}, want {want:?}"
+            ));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn maintenance_validation_table() {
+        type Mutate = fn(&mut SqeConfig);
+        // (label, mutation, needles). No needles: validation must accept.
+        // Several rows share one starting config on purpose, so each
+        // sequential step of the old tests is its own row.
+        let cases: Vec<(&str, Mutate, &[&str])> = vec![
+            (
+                "maintenance_partial_progress_batch_zero_rejected_when_enabled",
+                |c| {
+                    c.maintenance.distribution.partial_progress = true;
+                    c.maintenance.distribution.partial_progress_batch = 0;
+                },
+                &["partial_progress_batch is 0"],
+            ),
+            (
+                // partial_progress_batch is inert when partial_progress is false
+                // (the default): a 0 value there is never read, so it must not be
+                // rejected.
+                "maintenance_partial_progress_batch_zero_accepted_when_disabled",
+                |c| {
+                    c.maintenance.distribution.partial_progress = false;
+                    c.maintenance.distribution.partial_progress_batch = 0;
+                },
+                &[],
+            ),
+            (
+                "maintenance_active_without_principal_is_rejected",
+                |c| c.maintenance.mode = MaintenanceMode::Advisory,
+                &["maintenance.principal"],
+            ),
+            (
+                "maintenance_zero_tick_rejected",
+                |c| c.maintenance.scheduler.tick_secs = 0,
+                &["tick_secs"],
+            ),
+            (
+                "maintenance_zero_lease_ttl_rejected",
+                |c| c.maintenance.scheduler.lease_ttl_secs = 0,
+                &["lease_ttl_secs"],
+            ),
+            (
+                "maintenance_scheduler_enabled_without_lease_requires_ack",
+                |c| {
+                    c.maintenance.scheduler.enabled = true;
+                    c.maintenance.scheduler.lease = LeaseMode::None;
+                },
+                &["single_scheduler_acknowledged"],
+            ),
+            (
+                "maintenance_scheduler_enabled_without_lease_requires_ack (acknowledged)",
+                |c| {
+                    c.maintenance.scheduler.enabled = true;
+                    c.maintenance.scheduler.lease = LeaseMode::None;
+                    c.maintenance.scheduler.single_scheduler_acknowledged = true;
+                },
+                &[],
+            ),
+            (
+                // Phase 4d Task 3: `lease = "kubernetes"` is out of scope (only the
+                // catalog-native lease is wired into the scheduler); an enabled
+                // scheduler must not silently start with a backend that does not
+                // exist.
+                "maintenance_scheduler_enabled_with_kubernetes_lease_is_rejected",
+                |c| {
+                    c.maintenance.scheduler.enabled = true;
+                    c.maintenance.scheduler.lease = LeaseMode::Kubernetes;
+                },
+                &["kubernetes", "not implemented"],
+            ),
+            (
+                // Disabled scheduler: the lease backend never matters (no tick loop
+                // ever runs), so `kubernetes` is not rejected in that case.
+                "maintenance_scheduler_enabled_with_kubernetes_lease_is_rejected (disabled)",
+                |c| {
+                    c.maintenance.scheduler.enabled = false;
+                    c.maintenance.scheduler.lease = LeaseMode::Kubernetes;
+                },
+                &[],
+            ),
+            (
+                // The default lease (Catalog) must validate with the scheduler enabled.
+                "maintenance_scheduler_enabled_with_kubernetes_lease_is_rejected (catalog)",
+                |c| {
+                    c.maintenance.scheduler.enabled = true;
+                    c.maintenance.scheduler.lease = LeaseMode::Catalog;
+                },
+                &[],
+            ),
+            (
+                // Default mode ("off") never requires a principal block.
+                "maintenance_off_mode_passes_validation_without_principal",
+                |c| {
+                    assert_eq!(c.maintenance.mode, MaintenanceMode::Off);
+                    assert!(c.maintenance.principal.is_none());
+                },
+                &[],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, mutate, needles) in cases {
+            let mut config = valid_config();
+            mutate(&mut config);
+            match (config.validate(), needles.is_empty()) {
+                (Ok(()), true) => {}
+                (Ok(()), false) => failures.push(format!("{label}: accepted, want error")),
+                (Err(e), true) => failures.push(format!("{label}: rejected: {e}")),
+                (Err(e), false) => {
+                    let err = e.to_string();
+                    for n in needles {
+                        if !err.contains(n) {
+                            failures.push(format!("{label}: error lacks {n:?}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -5902,41 +6103,6 @@ partial_progress_batch = 5
         assert_eq!(dist.partial_progress_batch, 5);
     }
 
-    #[test]
-    fn maintenance_scheduler_defaults_match_design() {
-        let d = MaintenanceSchedulerConfig::default();
-        assert!(!d.enabled);
-        assert_eq!(d.tick_secs, 60);
-        assert_eq!(d.schedule, "0 2 * * *");
-        assert_eq!(d.jitter_secs, 900);
-        assert_eq!(d.max_concurrent_jobs, 1);
-        assert_eq!(d.discovery_cache_ticks, 5);
-        assert_eq!(d.lease, LeaseMode::Catalog);
-        assert_eq!(d.lease_ttl_secs, 300);
-        assert_eq!(d.state_table, "sqe_system.maintenance_log");
-        assert!(!d.single_scheduler_acknowledged);
-    }
-
-    #[test]
-    fn maintenance_compaction_and_distribution_defaults_match_design() {
-        let c = MaintenanceCompactionConfig::default();
-        assert_eq!(c.target_file_size_bytes, 512 * 1024 * 1024);
-        assert_eq!(c.min_input_files, 5);
-        assert_eq!(c.delete_file_threshold, 2);
-        assert_eq!(c.delete_ratio_threshold, 0.0);
-        assert_eq!(c.strategy, "binpack");
-
-        let d = MaintenanceDistributionConfig::default();
-        assert_eq!(d.mode, DistributionMode::Auto);
-        assert_eq!(d.min_workers, 2);
-        assert_eq!(d.max_inflight_groups_per_worker, 1);
-        assert_eq!(d.group_attempts, 2);
-        assert_eq!(d.group_timeout_secs, 3600);
-        assert_eq!(d.group_heartbeat_timeout_secs, 120);
-        assert!(!d.partial_progress);
-        assert_eq!(d.partial_progress_batch, 10);
-    }
-
     /// #637 item 4: the `[query]` byte sizes fail at load, naming the field,
     /// instead of at the first query (`max_query_memory`) or silently as
     /// zero (`distribution_threshold`, `target_task_size`).
@@ -5980,106 +6146,6 @@ partial_progress_batch = 5
         let mut config = valid_config();
         config.metrics.openlineage.enabled = false;
         config.metrics.openlineage.auth_mode = "bearer".to_string();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn maintenance_partial_progress_batch_zero_rejected_when_enabled() {
-        let mut config = valid_config();
-        config.maintenance.distribution.partial_progress = true;
-        config.maintenance.distribution.partial_progress_batch = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("partial_progress_batch is 0"),
-            "expected partial_progress_batch=0 rejection, got: {err}"
-        );
-    }
-
-    #[test]
-    fn maintenance_partial_progress_batch_zero_accepted_when_disabled() {
-        // partial_progress_batch is inert when partial_progress is false
-        // (the default): a 0 value there is never read, so it must not be
-        // rejected.
-        let mut config = valid_config();
-        config.maintenance.distribution.partial_progress = false;
-        config.maintenance.distribution.partial_progress_batch = 0;
-        config
-            .validate()
-            .expect("batch=0 is inert when partial_progress is disabled");
-    }
-
-    #[test]
-    fn maintenance_active_without_principal_is_rejected() {
-        let mut config = valid_config();
-        config.maintenance.mode = MaintenanceMode::Advisory;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("maintenance.principal"),
-            "advisory/active mode needs a principal block, got: {err}"
-        );
-    }
-
-    #[test]
-    fn maintenance_zero_tick_rejected() {
-        let mut config = valid_config();
-        config.maintenance.scheduler.tick_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("tick_secs"), "got: {err}");
-    }
-
-    #[test]
-    fn maintenance_zero_lease_ttl_rejected() {
-        let mut config = valid_config();
-        config.maintenance.scheduler.lease_ttl_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("lease_ttl_secs"), "got: {err}");
-    }
-
-    #[test]
-    fn maintenance_scheduler_enabled_without_lease_requires_ack() {
-        let mut config = valid_config();
-        config.maintenance.scheduler.enabled = true;
-        config.maintenance.scheduler.lease = LeaseMode::None;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("single_scheduler_acknowledged"), "got: {err}");
-
-        config.maintenance.scheduler.single_scheduler_acknowledged = true;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn maintenance_scheduler_enabled_with_kubernetes_lease_is_rejected() {
-        // Phase 4d Task 3: `lease = "kubernetes"` is out of scope (only the
-        // catalog-native lease is wired into the scheduler); an enabled
-        // scheduler must not silently start with a backend that does not
-        // exist.
-        let mut config = valid_config();
-        config.maintenance.scheduler.enabled = true;
-        config.maintenance.scheduler.lease = LeaseMode::Kubernetes;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("kubernetes") && err.contains("not implemented"),
-            "got: {err}"
-        );
-
-        // Disabled scheduler: the lease backend never matters (no tick loop
-        // ever runs), so `kubernetes` is not rejected in that case.
-        config.maintenance.scheduler.enabled = false;
-        assert!(config.validate().is_ok());
-
-        // The default lease (Catalog) and an explicit opt-in None must both
-        // still validate fine with the scheduler enabled.
-        config.maintenance.scheduler.enabled = true;
-        config.maintenance.scheduler.lease = LeaseMode::Catalog;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn maintenance_off_mode_passes_validation_without_principal() {
-        // Default mode ("off") never requires a principal block.
-        let config = valid_config();
-        assert_eq!(config.maintenance.mode, MaintenanceMode::Off);
-        assert!(config.maintenance.principal.is_none());
         assert!(config.validate().is_ok());
     }
 
@@ -6223,23 +6289,6 @@ partial_progress_batch = 5
     }
 
     #[test]
-    fn test_validate_valid_config() {
-        let config = valid_config();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_validate_missing_client_id() {
-        let mut config = valid_config();
-        config.auth.client_id = String::new();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("auth.client_id is required"),
-            "Expected client_id error, got: {err}"
-        );
-    }
-
-    #[test]
     fn test_validate_accepts_missing_legacy_catalog_url() {
         let mut config = valid_config();
         config.catalog.catalog_url = String::new();
@@ -6334,88 +6383,87 @@ partial_progress_batch = 5
         assert!(config.legacy_auth_ignored_warning().is_none());
     }
 
-    #[test]
-    fn test_validate_rejects_malformed_catalog_url() {
-        let mut config = valid_config();
-        config.catalog.catalog_url = "not a url".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("catalog.catalog_url") && err.contains("not a valid URL"),
-            "Expected URL parse error, got: {err}"
-        );
-    }
+    // ── Insecure-transport fail-closed (issue #211) ─────────────
 
-    #[test]
-    fn test_validate_rejects_malformed_memory_limit() {
-        let mut config = valid_config();
-        config.coordinator.memory_limit = "12XYZ".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("coordinator.memory_limit"),
-            "Expected memory_limit parse error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_malformed_worker_url() {
-        let mut config = valid_config();
-        config.coordinator.worker_urls =
-            vec!["http://good.example".to_string(), "://broken".to_string()];
-        config.coordinator.worker_secret = SecretString::new("s".to_string());
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("coordinator.worker_urls[1]") && err.contains("not a valid URL"),
-            "Expected URL parse error, got: {err}"
-        );
+    /// Run `(label, mutation, needles)` rows against `valid_config()`.
+    /// No needles: validation must accept; otherwise the error must contain
+    /// every needle.
+    fn validate_row_failures(
+        cases: Vec<(&'static str, fn(&mut SqeConfig), &'static [&'static str])>,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (label, mutate, needles) in cases {
+            let mut config = valid_config();
+            mutate(&mut config);
+            match (config.validate(), needles.is_empty()) {
+                (Ok(()), true) => {}
+                (Ok(()), false) => failures.push(format!("{label}: accepted, want error")),
+                (Err(e), true) => failures.push(format!("{label}: rejected: {e}")),
+                (Err(e), false) => {
+                    let err = e.to_string();
+                    for n in needles {
+                        if !err.contains(n) {
+                            failures.push(format!("{label}: error lacks {n:?}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        failures
     }
 
     // ── Insecure-transport fail-closed (issue #211) ─────────────
-
     #[test]
-    fn test_validate_rejects_distributed_non_loopback_without_tls() {
-        // Coordinator side: a non-loopback worker URL with no TLS and no
-        // opt-in must be rejected.
-        let mut config = valid_config();
-        config.coordinator.worker_urls =
-            vec!["http://worker-1.svc.cluster.local:50052".to_string()];
-        config.coordinator.worker_secret = SecretString::new("shared".to_string());
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("non-loopback peer") && err.contains("allow_insecure_transport"),
-            "Expected insecure-transport error, got: {err}"
-        );
-    }
+    fn validate_distributed_transport_table() {
+        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+            (
+                // Coordinator side: a non-loopback worker URL with no TLS and no
+                // opt-in must be rejected.
+                "test_validate_rejects_distributed_non_loopback_without_tls",
+                |c| {
+                    c.coordinator.worker_urls =
+                        vec!["http://worker-1.svc.cluster.local:50052".to_string()];
+                    c.coordinator.worker_secret = SecretString::new("shared".to_string());
+                },
+                &["non-loopback peer", "allow_insecure_transport"],
+            ),
+            (
+                // Worker side: a non-loopback coordinator URL with no TLS and no
+                // opt-in must be rejected.
+                "test_validate_rejects_distributed_worker_non_loopback_without_tls",
+                |c| {
+                    c.worker.coordinator_url =
+                        "http://coordinator.svc.cluster.local:50051".to_string();
+                    c.worker.worker_secret = "shared".to_string();
+                },
+                &["non-loopback peer"],
+            ),
+            (
+                "test_validate_allows_distributed_non_loopback_with_opt_in",
+                |c| {
+                    c.coordinator.worker_urls =
+                        vec!["http://worker-1.svc.cluster.local:50052".to_string()];
+                    c.coordinator.worker_secret = SecretString::new("shared".to_string());
+                    c.security.allow_insecure_transport = true;
+                },
+                &[],
+            ),
+            (
+                // All-loopback dev setup stays usable without TLS.
+                "test_validate_allows_loopback_distributed_without_tls",
+                |c| {
+                    c.coordinator.worker_urls = vec!["http://127.0.0.1:50052".to_string()];
+                    c.worker.coordinator_url = "http://localhost:50051".to_string();
+                    c.coordinator.worker_secret = SecretString::new("shared".to_string());
+                    c.worker.worker_secret = "shared".to_string();
+                },
+                &[],
+            ),
+        ];
+        let mut failures = validate_row_failures(cases);
 
-    #[test]
-    fn test_validate_rejects_distributed_worker_non_loopback_without_tls() {
-        // Worker side: a non-loopback coordinator URL with no TLS and no
-        // opt-in must be rejected.
-        let mut config = valid_config();
-        config.worker.coordinator_url = "http://coordinator.svc.cluster.local:50051".to_string();
-        config.worker.worker_secret = "shared".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("non-loopback peer"),
-            "Expected insecure-transport error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_allows_distributed_non_loopback_with_opt_in() {
-        let mut config = valid_config();
-        config.coordinator.worker_urls =
-            vec!["http://worker-1.svc.cluster.local:50052".to_string()];
-        config.coordinator.worker_secret = SecretString::new("shared".to_string());
-        config.security.allow_insecure_transport = true;
-        assert!(
-            config.validate().is_ok(),
-            "opt-in should permit plaintext distributed: {:?}",
-            config.validate().err()
-        );
-    }
-
-    #[test]
-    fn test_validate_allows_distributed_non_loopback_with_tls() {
+        // TLS-enabled distributed must not raise the transport error. The paths
+        // are validated elsewhere, so this row only checks the error text.
         let mut config = valid_config();
         config.coordinator.worker_urls =
             vec!["http://worker-1.svc.cluster.local:50052".to_string()];
@@ -6429,25 +6477,106 @@ partial_progress_batch = 5
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(
-            !err.contains("non-loopback peer"),
-            "TLS-enabled distributed should not raise the transport error, got: {err}"
-        );
+        if err.contains("non-loopback peer") {
+            failures.push(format!(
+                "test_validate_allows_distributed_non_loopback_with_tls: raised the transport error: {err}"
+            ));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn test_validate_allows_loopback_distributed_without_tls() {
-        // All-loopback dev setup stays usable without TLS.
-        let mut config = valid_config();
-        config.coordinator.worker_urls = vec!["http://127.0.0.1:50052".to_string()];
-        config.worker.coordinator_url = "http://localhost:50051".to_string();
-        config.coordinator.worker_secret = SecretString::new("shared".to_string());
-        config.worker.worker_secret = "shared".to_string();
-        assert!(
-            config.validate().is_ok(),
-            "loopback distributed should be ok without TLS: {:?}",
-            config.validate().err()
-        );
+    fn validate_worker_secret_guard_table() {
+        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+            (
+                // #6: distributed mode with no worker_secret used to log a SECURITY
+                // error and continue booting, leaving the heartbeat handler open to
+                // any reachable client. validate() must now refuse.
+                "validate_rejects_distributed_without_worker_secret",
+                |c| {
+                    c.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
+                    c.coordinator.worker_secret = SecretString::default();
+                    c.coordinator.allow_unauthenticated_workers = false;
+                },
+                &["worker_urls", "worker_secret"],
+            ),
+            (
+                // Non-loopback peer without TLS: waive the transport rule so this
+                // row stays focused on the worker_secret guard. The explicit
+                // opt-in is allowed, visible in config diffs.
+                "validate_accepts_distributed_when_explicitly_unauthenticated",
+                |c| {
+                    c.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
+                    c.coordinator.worker_secret = SecretString::default();
+                    c.coordinator.allow_unauthenticated_workers = true;
+                    c.security.allow_insecure_transport = true;
+                },
+                &[],
+            ),
+            (
+                "validate_accepts_distributed_with_worker_secret",
+                |c| {
+                    c.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
+                    c.coordinator.worker_secret =
+                        SecretString::new("shared-secret-value".to_string());
+                    c.security.allow_insecure_transport = true;
+                },
+                &[],
+            ),
+            (
+                // No workers configured -> secret irrelevant, no error.
+                "validate_accepts_single_node_without_worker_secret",
+                |c| {
+                    c.coordinator.worker_urls.clear();
+                    c.coordinator.worker_secret = SecretString::default();
+                },
+                &[],
+            ),
+            (
+                // #22 + #35: a worker that registers with a coordinator but has an
+                // empty `worker_secret` would accept unauthenticated scan tickets
+                // and credential refresh actions from anyone with network reach.
+                // validate() must refuse unless the operator explicitly waives.
+                "validate_rejects_worker_without_secret",
+                |c| {
+                    c.worker.coordinator_url = "http://coordinator:50051".to_string();
+                    c.worker.worker_secret = String::new();
+                    c.worker.allow_unauthenticated = false;
+                },
+                &["worker.coordinator_url", "worker.worker_secret"],
+            ),
+            (
+                "validate_accepts_worker_when_explicitly_unauthenticated",
+                |c| {
+                    c.worker.coordinator_url = "http://coordinator:50051".to_string();
+                    c.worker.worker_secret = String::new();
+                    c.worker.allow_unauthenticated = true;
+                    c.security.allow_insecure_transport = true;
+                },
+                &[],
+            ),
+            (
+                "validate_accepts_worker_with_secret",
+                |c| {
+                    c.worker.coordinator_url = "http://coordinator:50051".to_string();
+                    c.worker.worker_secret = "shared-secret-value".to_string();
+                    c.security.allow_insecure_transport = true;
+                },
+                &[],
+            ),
+            (
+                // A worker not pointed at any coordinator is not exposed to the
+                // distributed-mode threat model; no error.
+                "validate_accepts_standalone_worker_without_secret",
+                |c| {
+                    c.worker.coordinator_url = String::new();
+                    c.worker.worker_secret = String::new();
+                },
+                &[],
+            ),
+        ];
+        let failures = validate_row_failures(cases);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -6464,61 +6593,41 @@ partial_progress_batch = 5
     }
 
     #[test]
-    fn test_validate_rejects_zero_snapshot_interval() {
-        let mut config = valid_config();
-        config.session.snapshot_interval_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("session.snapshot_interval_secs must be > 0"),
-            "Expected zero snapshot interval error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_zero_heartbeat_interval() {
-        let mut config = valid_config();
-        config.worker.heartbeat_interval_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("worker.heartbeat_interval_secs must be > 0"),
-            "Expected zero heartbeat interval error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_zero_replay_interval() {
-        let mut config = valid_config();
-        config.metrics.openlineage.replay_interval_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("metrics.openlineage.replay_interval_secs must be > 0"),
-            "Expected zero replay interval error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_trace_sample_rate_outside_unit_interval() {
-        for rate in [-0.01, 1.01] {
+    fn validate_rejects_zero_interval_table() {
+        type Mutate = fn(&mut SqeConfig);
+        let cases: Vec<(&str, Mutate, &str)> = vec![
+            // #80
+            (
+                "test_validate_rejects_zero_snapshot_interval",
+                |c| c.session.snapshot_interval_secs = 0,
+                "session.snapshot_interval_secs must be > 0",
+            ),
+            // #80
+            (
+                "test_validate_rejects_zero_heartbeat_interval",
+                |c| c.worker.heartbeat_interval_secs = 0,
+                "worker.heartbeat_interval_secs must be > 0",
+            ),
+            // #80
+            (
+                "test_validate_rejects_zero_replay_interval",
+                |c| c.metrics.openlineage.replay_interval_secs = 0,
+                "metrics.openlineage.replay_interval_secs must be > 0",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, mutate, needle) in cases {
             let mut config = valid_config();
-            config.metrics.trace_sample_rate = rate;
-            let err = config.validate().unwrap_err().to_string();
-            assert!(
-                err.contains("metrics.trace_sample_rate must be between 0.0 and 1.0"),
-                "Expected trace sample rate error, got: {err}"
-            );
+            mutate(&mut config);
+            match config.validate() {
+                Ok(()) => failures.push(format!("{label}: accepted")),
+                Err(e) if !e.to_string().contains(needle) => {
+                    failures.push(format!("{label}: error lacks {needle:?}: {e}"))
+                }
+                Err(_) => {}
+            }
         }
-    }
-
-    #[test]
-    fn test_validate_flight_trino_port_conflict() {
-        let mut config = valid_config();
-        config.coordinator.flight_sql_port = 8080;
-        config.coordinator.trino_http_port = 8080;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("flight_sql_port") && err.contains("trino_http_port"),
-            "Expected port conflict error, got: {err}"
-        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -6581,15 +6690,191 @@ partial_progress_batch = 5
     }
 
     #[test]
-    fn test_validate_flight_metrics_port_conflict() {
-        let mut config = valid_config();
-        config.coordinator.flight_sql_port = 9090;
-        config.metrics.prometheus_port = 9090;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("flight_sql_port") && err.contains("prometheus_port"),
-            "Expected port conflict error, got: {err}"
-        );
+    fn validate_rejects_bad_values_table() {
+        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+            ("test_validate_valid_config", |_| {}, &[]),
+            (
+                "test_validate_missing_client_id",
+                |c| c.auth.client_id = String::new(),
+                &["auth.client_id is required"],
+            ),
+            (
+                "test_validate_rejects_malformed_catalog_url",
+                |c| c.catalog.catalog_url = "not a url".to_string(),
+                &["catalog.catalog_url", "not a valid URL"],
+            ),
+            (
+                "test_validate_rejects_malformed_memory_limit",
+                |c| c.coordinator.memory_limit = "12XYZ".to_string(),
+                &["coordinator.memory_limit"],
+            ),
+            (
+                "test_validate_rejects_malformed_worker_url",
+                |c| {
+                    c.coordinator.worker_urls =
+                        vec!["http://good.example".to_string(), "://broken".to_string()];
+                    c.coordinator.worker_secret = SecretString::new("s".to_string());
+                },
+                &["coordinator.worker_urls[1]", "not a valid URL"],
+            ),
+            (
+                "test_validate_rejects_trace_sample_rate_outside_unit_interval (below)",
+                |c| c.metrics.trace_sample_rate = -0.01,
+                &["metrics.trace_sample_rate must be between 0.0 and 1.0"],
+            ),
+            (
+                "test_validate_rejects_trace_sample_rate_outside_unit_interval (above)",
+                |c| c.metrics.trace_sample_rate = 1.01,
+                &["metrics.trace_sample_rate must be between 0.0 and 1.0"],
+            ),
+            (
+                "test_validate_flight_trino_port_conflict",
+                |c| {
+                    c.coordinator.flight_sql_port = 8080;
+                    c.coordinator.trino_http_port = 8080;
+                },
+                &["flight_sql_port", "trino_http_port"],
+            ),
+            (
+                "test_validate_flight_metrics_port_conflict",
+                |c| {
+                    c.coordinator.flight_sql_port = 9090;
+                    c.metrics.prometheus_port = 9090;
+                },
+                &["flight_sql_port", "prometheus_port"],
+            ),
+            (
+                "test_validate_multiple_errors",
+                |c| {
+                    c.auth.client_id = String::new();
+                    c.catalog.catalog_url = "  ".to_string();
+                },
+                &["auth.client_id", "catalog.catalog_url"],
+            ),
+            (
+                // #131: when `per_user_memory_budget` is smaller than
+                // `max_query_memory`, every query is rejected on admission.
+                // Validate at config-load instead.
+                "validate_rejects_per_user_budget_below_max_query_memory",
+                |c| {
+                    c.query.max_query_memory = "32GB".to_string();
+                    c.query.per_user_memory_budget = "1GB".to_string();
+                },
+                &["per_user_memory_budget", "max_query_memory"],
+            ),
+            (
+                // #131
+                "validate_accepts_per_user_budget_equal_to_max_query_memory",
+                |c| {
+                    c.query.max_query_memory = "32GB".to_string();
+                    c.query.per_user_memory_budget = "32GB".to_string();
+                },
+                &[],
+            ),
+            (
+                // #131: "0" disables the gate, so the size relationship is irrelevant.
+                "validate_accepts_per_user_budget_disabled",
+                |c| {
+                    c.query.max_query_memory = "32GB".to_string();
+                    c.query.per_user_memory_budget = "0".to_string();
+                },
+                &[],
+            ),
+            (
+                "validate_rejects_ranger_zero_timeout",
+                |c| {
+                    c.policy.engine = PolicyEngine::Ranger;
+                    c.policy.ranger.url = "http://ranger:6080".to_string();
+                    c.policy.ranger.service_name = "hive".to_string();
+                    c.policy.ranger.timeout_secs = 0;
+                },
+                &["policy.ranger.timeout_secs"],
+            ),
+            (
+                "validate_rejects_ranger_zero_breaker_threshold",
+                |c| {
+                    c.policy.engine = PolicyEngine::Ranger;
+                    c.policy.ranger.url = "http://ranger:6080".to_string();
+                    c.policy.ranger.service_name = "hive".to_string();
+                    c.policy.ranger.breaker_failure_threshold = 0;
+                },
+                &["policy.ranger.breaker_failure_threshold"],
+            ),
+            (
+                // The Ranger numeric guards must not affect non-Ranger
+                // deployments: the engine stays at its default (not Ranger), so
+                // these zeros are ignored.
+                "validate_ranger_guards_do_not_fire_for_other_engines",
+                |c| {
+                    c.policy.ranger.timeout_secs = 0;
+                    c.policy.ranger.breaker_failure_threshold = 0;
+                },
+                &[],
+            ),
+            (
+                // A disabled table metadata cache (ttl=0) makes every tag lookup
+                // miss, and the rewriter now fails closed on an unknown tag state,
+                // denying every query. Reject the misconfig at load time under a
+                // policy engine.
+                "validate_rejects_zero_metadata_cache_ttl_under_policy_engine",
+                |c| {
+                    c.policy.engine = PolicyEngine::Ranger;
+                    c.policy.ranger.url = "http://ranger:6080".to_string();
+                    c.policy.ranger.service_name = "hive".to_string();
+                    c.catalog.metadata_cache_ttl_secs = 0;
+                },
+                &["catalog.metadata_cache_ttl_secs"],
+            ),
+            (
+                // The guard fires for any non-passthrough engine, not just Ranger.
+                "validate_rejects_zero_metadata_cache_ttl_under_inmemory_engine",
+                |c| {
+                    c.policy.engine = PolicyEngine::InMemory;
+                    c.catalog.metadata_cache_ttl_secs = 0;
+                },
+                &["catalog.metadata_cache_ttl_secs"],
+            ),
+            (
+                // Passthrough applies no policy, so a disabled metadata cache is a
+                // legitimate tuning choice (no tag lookups happen).
+                "validate_zero_metadata_cache_ttl_allowed_under_passthrough",
+                |c| {
+                    c.policy.engine = PolicyEngine::Passthrough;
+                    c.catalog.metadata_cache_ttl_secs = 0;
+                },
+                &[],
+            ),
+            (
+                "test_validate_tls_cert_without_key",
+                |c| c.coordinator.tls.cert_file = "/tmp/cert.pem".to_string(),
+                &["tls.key_file is missing"],
+            ),
+            (
+                "test_validate_tls_key_without_cert",
+                |c| c.coordinator.tls.key_file = "/tmp/key.pem".to_string(),
+                &["tls.cert_file is missing"],
+            ),
+            (
+                "test_validate_tls_missing_files",
+                |c| {
+                    c.coordinator.tls.cert_file = "/nonexistent/cert.pem".to_string();
+                    c.coordinator.tls.key_file = "/nonexistent/key.pem".to_string();
+                },
+                &["tls.cert_file", "not found"],
+            ),
+            (
+                "test_validate_worker_tls_cert_without_key",
+                |c| {
+                    c.worker.tls = Some(TlsConfig {
+                        cert_file: "/tmp/worker.crt".to_string(),
+                        ..TlsConfig::default()
+                    });
+                },
+                &["worker.tls.key_file is missing"],
+            ),
+        ];
+        let failures = validate_row_failures(cases);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -6657,63 +6942,249 @@ partial_progress_batch = 5
         }
     }
 
-    #[test]
-    fn mcp_bind_address_that_does_not_parse_fails_validation() {
-        let mut config = mcp_enabled_config();
-        config.mcp.bind_address = "sqe.internal".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("mcp.bind_address"), "{err}");
+    /// Run `(label, mutation, needles)` rows against `mcp_enabled_config()`.
+    /// No needles: validation must accept; otherwise the error must contain
+    /// every needle.
+    fn mcp_validate_failures(
+        cases: Vec<(&'static str, fn(&mut SqeConfig), &'static [&'static str])>,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (label, mutate, needles) in cases {
+            let mut config = mcp_enabled_config();
+            mutate(&mut config);
+            match (config.validate(), needles.is_empty()) {
+                (Ok(()), true) => {}
+                (Ok(()), false) => failures.push(format!("{label}: accepted, want error")),
+                (Err(e), true) => failures.push(format!("{label}: rejected: {e}")),
+                (Err(e), false) => {
+                    let err = e.to_string();
+                    for n in needles {
+                        if !err.contains(n) {
+                            failures.push(format!("{label}: error lacks {n:?}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        failures
     }
 
     #[test]
-    fn mcp_anonymous_mode_is_refused_when_an_idp_is_configured() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Anonymous;
-        config.auth.providers = vec![provider_from_toml(
-            r#"
+    fn mcp_validate_table() {
+        const IDP_URL: &str = "https://idp.example.com/realm";
+        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+            (
+                "mcp_bind_address_that_does_not_parse_fails_validation",
+                |c| c.mcp.bind_address = "sqe.internal".to_string(),
+                &["mcp.bind_address"],
+            ),
+            (
+                "mcp_anonymous_mode_is_refused_when_an_idp_is_configured",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Anonymous;
+                    c.auth.providers = vec![provider_from_toml(
+                        r#"
             type = "bearer_token"
             jwks_url = "https://idp.example.com/certs"
             issuer = "https://idp.example.com"
             audience = "https://sqe.example.com/mcp"
         "#,
-        )];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("mcp.auth.mode = \"anonymous\"") && err.contains("bearer_token"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn mcp_anonymous_mode_is_allowed_alongside_non_idp_providers() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Anonymous;
-        config.auth.providers = vec![provider_from_toml(
-            r#"type = "api_key"
+                    )];
+                },
+                &["mcp.auth.mode = \"anonymous\"", "bearer_token"],
+            ),
+            (
+                "mcp_anonymous_mode_is_allowed_alongside_non_idp_providers",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Anonymous;
+                    c.auth.providers = vec![provider_from_toml(
+                        r#"type = "api_key"
 keys_file = "/tmp/unused-keys.toml""#,
-        )];
-        config.validate().expect("api_key is not an IdP");
+                    )];
+                },
+                &[],
+            ),
+            (
+                "mcp_anonymous_mode_needs_no_authorization_servers",
+                |c| c.mcp.auth.mode = McpAuthMode::Anonymous,
+                &[],
+            ),
+            (
+                "mcp_anonymous_mode_refuses_writes",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Anonymous;
+                    c.mcp.allow_writes = true;
+                },
+                &["anonymous", "allow_writes"],
+            ),
+            (
+                "mcp_anonymous_mode_is_refused_in_production",
+                |c| {
+                    c.coordinator.production_mode = true;
+                    c.mcp.resource_uri = "https://sqe.example.com/mcp".to_string();
+                    c.mcp.auth.mode = McpAuthMode::Anonymous;
+                },
+                &["anonymous", "production_mode"],
+            ),
+            (
+                // `oauth` mode reads scopes out of the bearer's payload and leaves
+                // signature checking to the auth chain. An `anonymous` provider
+                // checks nothing, so an unsigned JWT carrying
+                // `{"scope":"sqe:mcp:read"}` would pass both gates and reach data
+                // the engine's own credentials can read.
+                "mcp_oauth_mode_is_refused_with_an_anonymous_provider",
+                |c| {
+                    c.mcp.authorization_servers = vec![IDP_URL.to_string()];
+                    c.auth.providers = vec![provider_from_toml(
+                        r#"
+            type = "anonymous"
+            user = "anonymous"
+        "#,
+                    )];
+                },
+                &["anonymous", "mcp.auth.mode"],
+            ),
+            (
+                "mcp_static_mode_is_allowed_with_an_anonymous_provider",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Static;
+                    c.mcp.auth.principals = vec![static_principal(
+                        "mcp-reader",
+                        &["reader"],
+                        "a-sufficiently-long-token",
+                    )];
+                    c.auth.providers = vec![provider_from_toml(
+                        r#"
+            type = "anonymous"
+            user = "anonymous"
+        "#,
+                    )];
+                },
+                &[],
+            ),
+            (
+                "mcp_static_mode_requires_at_least_one_principal",
+                |c| c.mcp.auth.mode = McpAuthMode::Static,
+                &["mcp.auth.principals"],
+            ),
+            (
+                "mcp_static_mode_needs_no_authorization_servers",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Static;
+                    c.mcp.auth.principals = vec![static_principal(
+                        "mcp-reader",
+                        &["reader"],
+                        "a-sufficiently-long-token",
+                    )];
+                },
+                &[],
+            ),
+            (
+                "mcp_write_catalogs_without_writes_is_a_misconfiguration",
+                |c| {
+                    c.mcp.authorization_servers = vec![IDP_URL.to_string()];
+                    c.mcp.write_catalogs = vec!["iceberg".to_string()];
+                },
+                &["write_catalogs", "allow_writes"],
+            ),
+            (
+                "mcp_write_catalogs_refuses_an_empty_name",
+                |c| {
+                    c.mcp.authorization_servers = vec![IDP_URL.to_string()];
+                    c.mcp.allow_writes = true;
+                    c.mcp.write_catalogs = vec!["iceberg".to_string(), "  ".to_string()];
+                },
+                &["empty catalog name"],
+            ),
+            (
+                "mcp_static_mode_refuses_writes_without_a_writer_principal",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Static;
+                    c.mcp.allow_writes = true;
+                    c.mcp.auth.principals = vec![static_principal(
+                        "mcp-reader",
+                        &["reader"],
+                        "a-sufficiently-long-token",
+                    )];
+                },
+                &["write_roles"],
+            ),
+            (
+                "mcp_static_mode_accepts_a_reader_and_a_writer",
+                |c| {
+                    c.mcp.auth.mode = McpAuthMode::Static;
+                    c.mcp.allow_writes = true;
+                    c.mcp.auth.principals = vec![
+                        static_principal("mcp-reader", &["reader"], "read-token-long-enough"),
+                        static_principal("mcp-writer", &["data_writer"], "write-token-long-enough"),
+                    ];
+                },
+                &[],
+            ),
+        ];
+        let failures = mcp_validate_failures(cases);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn mcp_anonymous_mode_needs_no_authorization_servers() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Anonymous;
-        config
-            .validate()
-            .expect("anonymous MCP has no authorization server");
-    }
-
-    #[test]
-    fn mcp_anonymous_mode_refuses_writes() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Anonymous;
-        config.mcp.allow_writes = true;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("anonymous") && err.contains("allow_writes"),
-            "got: {err}"
-        );
+    fn mcp_static_mode_refuses_bad_principals_table() {
+        let raw = |token_env: &str, token_b64: &str| McpPrincipalConfig {
+            user: "mcp-reader".to_string(),
+            roles: vec!["reader".to_string()],
+            token_env: token_env.to_string(),
+            token_b64: token_b64.to_string(),
+            default_catalog: None,
+            default_schema: None,
+        };
+        // (label, principals, needles)
+        let cases: Vec<(&str, Vec<McpPrincipalConfig>, &[&str])> = vec![
+            (
+                "mcp_static_mode_refuses_two_principals_sharing_a_token",
+                vec![
+                    static_principal("mcp-reader", &["reader"], "a-sufficiently-long-token"),
+                    static_principal("mcp-writer", &["data_writer"], "a-sufficiently-long-token"),
+                ],
+                &["same token"],
+            ),
+            (
+                "mcp_static_mode_refuses_a_short_token",
+                vec![static_principal("mcp-reader", &["reader"], "short")],
+                &["16"],
+            ),
+            (
+                "mcp_static_mode_refuses_invalid_base64",
+                vec![raw("", "not valid base64!!")],
+                &["token_b64"],
+            ),
+            (
+                "mcp_static_mode_refuses_a_principal_with_no_credential",
+                vec![raw("", "")],
+                &["token_env", "token_b64"],
+            ),
+            (
+                "mcp_static_mode_refuses_an_unset_token_env",
+                vec![raw("SQE_MCP_TOKEN_THAT_IS_NOT_SET", "")],
+                &["SQE_MCP_TOKEN_THAT_IS_NOT_SET"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, principals, needles) in cases {
+            let mut config = mcp_enabled_config();
+            config.mcp.auth.mode = McpAuthMode::Static;
+            config.mcp.auth.principals = principals;
+            match config.validate() {
+                Ok(()) => failures.push(format!("{label}: accepted")),
+                Err(e) => {
+                    let err = e.to_string();
+                    for n in needles {
+                        if !err.contains(n) {
+                            failures.push(format!("{label}: error lacks {n:?}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// #704: `--allow-all-buckets` plus `--mcp-anonymous` only on loopback.
@@ -6735,154 +7206,6 @@ keys_file = "/tmp/unused-keys.toml""#,
     }
 
     #[test]
-    fn mcp_anonymous_mode_is_refused_in_production() {
-        let mut config = mcp_enabled_config();
-        config.coordinator.production_mode = true;
-        config.mcp.resource_uri = "https://sqe.example.com/mcp".to_string();
-        config.mcp.auth.mode = McpAuthMode::Anonymous;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("anonymous") && err.contains("production_mode"),
-            "got: {err}"
-        );
-    }
-
-    /// `oauth` mode reads scopes out of the bearer's payload and leaves
-    /// signature checking to the auth chain. An `anonymous` provider checks
-    /// nothing, so an unsigned JWT carrying `{"scope":"sqe:mcp:read"}` would
-    /// pass both gates and reach data the engine's own credentials can read.
-    #[test]
-    fn mcp_oauth_mode_is_refused_with_an_anonymous_provider() {
-        let mut config = mcp_enabled_config();
-        config.mcp.authorization_servers = vec!["https://idp.example.com/realm".to_string()];
-        config.auth.providers = vec![provider_from_toml(
-            r#"
-            type = "anonymous"
-            user = "anonymous"
-        "#,
-        )];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("anonymous") && err.contains("mcp.auth.mode"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn mcp_static_mode_is_allowed_with_an_anonymous_provider() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![static_principal(
-            "mcp-reader",
-            &["reader"],
-            "a-sufficiently-long-token",
-        )];
-        config.auth.providers = vec![provider_from_toml(
-            r#"
-            type = "anonymous"
-            user = "anonymous"
-        "#,
-        )];
-        config
-            .validate()
-            .expect("an anonymous SQL path with token-gated MCP is the mode-2 shape");
-    }
-
-    #[test]
-    fn mcp_static_mode_requires_at_least_one_principal() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("mcp.auth.principals"), "got: {err}");
-    }
-
-    #[test]
-    fn mcp_static_mode_needs_no_authorization_servers() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![static_principal(
-            "mcp-reader",
-            &["reader"],
-            "a-sufficiently-long-token",
-        )];
-        config
-            .validate()
-            .expect("static MCP has no authorization server");
-    }
-
-    #[test]
-    fn mcp_static_mode_refuses_two_principals_sharing_a_token() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![
-            static_principal("mcp-reader", &["reader"], "a-sufficiently-long-token"),
-            static_principal("mcp-writer", &["data_writer"], "a-sufficiently-long-token"),
-        ];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("same token"), "got: {err}");
-    }
-
-    #[test]
-    fn mcp_static_mode_refuses_a_short_token() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![static_principal("mcp-reader", &["reader"], "short")];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("16"), "got: {err}");
-    }
-
-    #[test]
-    fn mcp_static_mode_refuses_invalid_base64() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![McpPrincipalConfig {
-            user: "mcp-reader".to_string(),
-            roles: vec!["reader".to_string()],
-            token_env: String::new(),
-            token_b64: "not valid base64!!".to_string(),
-            default_catalog: None,
-            default_schema: None,
-        }];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("token_b64"), "got: {err}");
-    }
-
-    #[test]
-    fn mcp_static_mode_refuses_a_principal_with_no_credential() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![McpPrincipalConfig {
-            user: "mcp-reader".to_string(),
-            roles: vec!["reader".to_string()],
-            token_env: String::new(),
-            token_b64: String::new(),
-            default_catalog: None,
-            default_schema: None,
-        }];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("token_env") && err.contains("token_b64"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn mcp_static_mode_refuses_an_unset_token_env() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.auth.principals = vec![McpPrincipalConfig {
-            user: "mcp-reader".to_string(),
-            roles: vec!["reader".to_string()],
-            token_env: "SQE_MCP_TOKEN_THAT_IS_NOT_SET".to_string(),
-            token_b64: String::new(),
-            default_catalog: None,
-            default_schema: None,
-        }];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("SQE_MCP_TOKEN_THAT_IS_NOT_SET"), "got: {err}");
-    }
-
-    #[test]
     fn mcp_static_token_env_wins_over_base64() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("SQE_MCP_TEST_READ_TOKEN", "env-token-is-long-enough");
@@ -6897,28 +7220,6 @@ keys_file = "/tmp/unused-keys.toml""#,
         let token = principal.resolve_token().expect("resolves");
         std::env::remove_var("SQE_MCP_TEST_READ_TOKEN");
         assert_eq!(token.expose(), "env-token-is-long-enough");
-    }
-
-    #[test]
-    fn mcp_write_catalogs_without_writes_is_a_misconfiguration() {
-        let mut config = mcp_enabled_config();
-        config.mcp.authorization_servers = vec!["https://idp.example.com/realm".to_string()];
-        config.mcp.write_catalogs = vec!["iceberg".to_string()];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("write_catalogs") && err.contains("allow_writes"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn mcp_write_catalogs_refuses_an_empty_name() {
-        let mut config = mcp_enabled_config();
-        config.mcp.authorization_servers = vec!["https://idp.example.com/realm".to_string()];
-        config.mcp.allow_writes = true;
-        config.mcp.write_catalogs = vec!["iceberg".to_string(), "  ".to_string()];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("empty catalog name"), "got: {err}");
     }
 
     #[test]
@@ -6947,47 +7248,6 @@ keys_file = "/tmp/unused-keys.toml""#,
             err.contains("mcp.auth.principals[mcp-reader] default_schema"),
             "got: {err}"
         );
-    }
-
-    #[test]
-    fn mcp_static_mode_refuses_writes_without_a_writer_principal() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.allow_writes = true;
-        config.mcp.auth.principals = vec![static_principal(
-            "mcp-reader",
-            &["reader"],
-            "a-sufficiently-long-token",
-        )];
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("write_roles"), "got: {err}");
-    }
-
-    #[test]
-    fn mcp_static_mode_accepts_a_reader_and_a_writer() {
-        let mut config = mcp_enabled_config();
-        config.mcp.auth.mode = McpAuthMode::Static;
-        config.mcp.allow_writes = true;
-        config.mcp.auth.principals = vec![
-            static_principal("mcp-reader", &["reader"], "read-token-long-enough"),
-            static_principal("mcp-writer", &["data_writer"], "write-token-long-enough"),
-        ];
-        config.validate().expect("a reader and a writer");
-    }
-
-    #[test]
-    fn test_mcp_environment_overrides() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var("SQE_MCP__ALLOW_WRITES", "true");
-        std::env::set_var("SQE_MCP__RESOURCE_URI", "http://localhost:19091/mcp");
-
-        let config = load_with_env();
-
-        assert!(config.mcp.allow_writes);
-        assert_eq!(config.mcp.resource_uri, "http://localhost:19091/mcp");
-
-        std::env::remove_var("SQE_MCP__ALLOW_WRITES");
-        std::env::remove_var("SQE_MCP__RESOURCE_URI");
     }
 
     /// Clear every variable these tests read, so one leaking from the
@@ -7128,18 +7388,6 @@ s3_secret_key = "configured-secret"
     }
 
     #[test]
-    fn test_validate_multiple_errors() {
-        let mut config = valid_config();
-        config.auth.client_id = String::new();
-        config.catalog.catalog_url = "  ".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("auth.client_id") && err.contains("catalog.catalog_url"),
-            "Expected multiple errors, got: {err}"
-        );
-    }
-
-    #[test]
     fn validate_rejects_a_delete_ratio_threshold_outside_zero_to_one() {
         for bad in [-0.1, 1.5, f64::NAN] {
             let mut config = valid_config();
@@ -7155,53 +7403,6 @@ s3_secret_key = "configured-secret"
             config.maintenance.compaction.delete_ratio_threshold = good;
             assert!(config.validate().is_ok(), "{good} must be accepted");
         }
-    }
-
-    /// Regression for issue #6: distributed mode with no worker_secret used
-    /// to log a SECURITY error and continue booting, leaving the heartbeat
-    /// handler open to any reachable client. validate() must now refuse.
-    #[test]
-    fn validate_rejects_distributed_without_worker_secret() {
-        let mut config = valid_config();
-        config.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
-        config.coordinator.worker_secret = SecretString::default();
-        config.coordinator.allow_unauthenticated_workers = false;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("worker_urls") && err.contains("worker_secret"),
-            "Expected worker_secret guard error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_accepts_distributed_when_explicitly_unauthenticated() {
-        let mut config = valid_config();
-        config.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
-        config.coordinator.worker_secret = SecretString::default();
-        config.coordinator.allow_unauthenticated_workers = true;
-        // Non-loopback peer without TLS: waive the transport rule so this
-        // test stays focused on the worker_secret guard.
-        config.security.allow_insecure_transport = true;
-        // The explicit opt-in is allowed, visible in config diffs.
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_distributed_with_worker_secret() {
-        let mut config = valid_config();
-        config.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
-        config.coordinator.worker_secret = SecretString::new("shared-secret-value".to_string());
-        config.security.allow_insecure_transport = true;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_single_node_without_worker_secret() {
-        // No workers configured -> secret irrelevant, no error.
-        let mut config = valid_config();
-        config.coordinator.worker_urls.clear();
-        config.coordinator.worker_secret = SecretString::default();
-        assert!(config.validate().is_ok());
     }
 
     fn valid_production_config() -> SqeConfig {
@@ -7256,74 +7457,6 @@ s3_secret_key = "configured-secret"
         assert!(config.validate_production().is_ok());
     }
 
-    /// Finding 751: the three switches production mode used to let through.
-    #[test]
-    fn validate_production_rejects_hmac_tickets_unverified_advertise_and_inline_tvf_creds() {
-        let mut config = valid_production_config();
-        config.worker.accept_hmac_tickets = true;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("worker.accept_hmac_tickets"), "{err}");
-
-        let mut config = valid_production_config();
-        config.coordinator.allow_unverified_advertise = true;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("coordinator.allow_unverified_advertise"), "{err}");
-
-        let mut config = valid_production_config();
-        config.storage.tvf.allow_inline_credentials = true;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("storage.tvf.allow_inline_credentials"), "{err}");
-    }
-
-    #[test]
-    fn validate_production_rejects_passthrough_policy_engine() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::Passthrough;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("policy.engine is passthrough") && err.contains("allow_no_policy_engine"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_rejects_in_memory_policy_engine() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::InMemory;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("policy.engine is in_memory") && err.contains("allow_no_policy_engine"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_accepts_passthrough_policy_engine_when_opted_in() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::Passthrough;
-        config.security.allow_no_policy_engine = true;
-        assert!(config.validate_production().is_ok());
-    }
-
-    #[test]
-    fn validate_production_rejects_missing_grant_backend() {
-        let mut config = valid_production_config();
-        config.access_control.backend = AccessControlBackend::None;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("access_control.backend is none") && err.contains("allow_no_grant_backend"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_accepts_missing_grant_backend_when_opted_in() {
-        let mut config = valid_production_config();
-        config.access_control.backend = AccessControlBackend::None;
-        config.security.allow_no_grant_backend = true;
-        assert!(config.validate_production().is_ok());
-    }
-
     #[test]
     fn validate_production_skipped_when_production_mode_false() {
         let mut config = valid_config();
@@ -7334,13 +7467,6 @@ s3_secret_key = "configured-secret"
             roles: vec![],
         }];
         assert!(config.validate_production().is_err());
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_production_accepts_hardened_config() {
-        let config = valid_production_config();
-        assert!(config.validate_production().is_ok());
         assert!(config.validate().is_ok());
     }
 
@@ -7358,99 +7484,6 @@ s3_secret_key = "configured-secret"
         );
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("anonymous"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_production_rejects_bearer_passthrough_provider() {
-        let mut config = valid_production_config();
-        config.auth.providers = vec![AuthProviderConfig::BearerPassthrough {
-            user: "bearer-passthrough".to_string(),
-            roles: vec![],
-        }];
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("bearer_passthrough"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_production_rejects_disabled_rate_limit() {
-        let mut config = valid_production_config();
-        config.rate_limit.enabled = false;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("rate_limit.enabled"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_production_rejects_allow_insecure_transport() {
-        let mut config = valid_production_config();
-        config.security.allow_insecure_transport = true;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("security.allow_insecure_transport"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_rejects_shared_client_credentials_by_default() {
-        // SEC-03: config-held client_credentials = one shared identity for all.
-        let mut config = valid_production_config();
-        config.auth.providers = vec![AuthProviderConfig::ClientCredentials {
-            token_endpoint: "https://idp/token".to_string(),
-            client_id: "svc".to_string(),
-            client_secret: "secret".to_string(),
-        }];
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("allow_shared_service_identity") && err.contains("client_credentials"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_accepts_shared_client_credentials_when_opted_in() {
-        // Deliberate single-service deployment: allowed with explicit opt-in.
-        let mut config = valid_production_config();
-        config.auth.providers = vec![AuthProviderConfig::ClientCredentials {
-            token_endpoint: "https://idp/token".to_string(),
-            client_id: "svc".to_string(),
-            client_secret: "secret".into(),
-        }];
-        config.security.allow_shared_service_identity = true;
-        assert!(config.validate_production().is_ok());
-    }
-
-    #[test]
-    fn validate_production_rejects_shared_catalog_client_credentials_by_default() {
-        // SEC-03 sibling path: a catalog whose auth is client_credentials reuses
-        // one service token, so the catalog sees one identity for all users.
-        let mut config = valid_production_config();
-        config.catalog.auth = Some(CatalogAuthConfig::ClientCredentials {
-            token_endpoint: "https://idp/token".to_string(),
-            client_id: "svc".to_string(),
-            client_secret: "secret".into(),
-            scope: None,
-            client_secret_file: None,
-        });
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("allow_shared_service_identity"), "got: {err}");
-        // And accepted with the explicit opt-in.
-        config.security.allow_shared_service_identity = true;
-        assert!(config.validate_production().is_ok());
-    }
-
-    #[test]
-    fn validate_production_allows_client_credentials_passthrough() {
-        // Non-breakage: per-connection passthrough carries its OWN identity and
-        // must NOT be flagged by the SEC-03 guard.
-        let mut config = valid_production_config();
-        config.auth.providers = vec![AuthProviderConfig::ClientCredentialsPassthrough {
-            token_url: "https://idp/token".to_string(),
-            roles_claim: "realm_access.roles".to_string(),
-            subject_claim: "sub".to_string(),
-            scope: None,
-            fallthrough_on_reject: false,
-        }];
-        assert!(config.validate_production().is_ok());
     }
 
     #[test]
@@ -7474,14 +7507,6 @@ s3_secret_key = "configured-secret"
         );
     }
 
-    #[test]
-    fn validate_production_rejects_worker_unauthenticated_waiver() {
-        let mut config = valid_production_config();
-        config.worker.allow_unauthenticated = true;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("worker.allow_unauthenticated"), "got: {err}");
-    }
-
     /// A static-topology worker (no `coordinator_url`) with an empty secret
     /// must not boot open: the role guard ignores the topology.
     #[test]
@@ -7497,62 +7522,218 @@ s3_secret_key = "configured-secret"
     }
 
     #[test]
-    fn validate_production_accepts_distributed_with_worker_secret() {
-        let mut config = valid_production_config();
-        config.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
-        config.coordinator.worker_secret = SecretString::new("shared-secret-value".to_string());
-        // 401: `auto` is refused in production; an explicit mode passes.
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("distributed_credentials"), "{err}");
-        config.coordinator.distributed_credentials = DistributedCredentialMode::Vended;
-        assert!(config.validate_production().is_ok());
-    }
+    fn validate_production_config_table() {
+        type Mutate = fn(&mut SqeConfig);
+        // (label, mutation, needles, opt-in that makes the same config pass)
+        let refused: Vec<(&str, Mutate, &[&str], Option<Mutate>)> = vec![
+            (
+                // Finding 751: the three switches production mode used to let through.
+                // #751
+                "validate_production_rejects_hmac_tickets_unverified_advertise_and_inline_tvf_creds (hmac)",
+                |c| c.worker.accept_hmac_tickets = true,
+                &["worker.accept_hmac_tickets"],
+                None,
+            ),
+            (
+                "validate_production_rejects_hmac_tickets_unverified_advertise_and_inline_tvf_creds (advertise)",
+                |c| c.coordinator.allow_unverified_advertise = true,
+                &["coordinator.allow_unverified_advertise"],
+                None,
+            ),
+            (
+                "validate_production_rejects_hmac_tickets_unverified_advertise_and_inline_tvf_creds (inline tvf)",
+                |c| c.storage.tvf.allow_inline_credentials = true,
+                &["storage.tvf.allow_inline_credentials"],
+                None,
+            ),
+            (
+                "validate_production_rejects_passthrough_policy_engine",
+                |c| c.policy.engine = PolicyEngine::Passthrough,
+                &["policy.engine is passthrough", "allow_no_policy_engine"],
+                Some(|c| c.security.allow_no_policy_engine = true),
+            ),
+            (
+                "validate_production_rejects_in_memory_policy_engine",
+                |c| c.policy.engine = PolicyEngine::InMemory,
+                &["policy.engine is in_memory", "allow_no_policy_engine"],
+                None,
+            ),
+            (
+                "validate_production_rejects_missing_grant_backend",
+                |c| c.access_control.backend = AccessControlBackend::None,
+                &["access_control.backend is none", "allow_no_grant_backend"],
+                Some(|c| c.security.allow_no_grant_backend = true),
+            ),
+            (
+                "validate_production_rejects_bearer_passthrough_provider",
+                |c| {
+                    c.auth.providers = vec![AuthProviderConfig::BearerPassthrough {
+                        user: "bearer-passthrough".to_string(),
+                        roles: vec![],
+                    }];
+                },
+                &["bearer_passthrough"],
+                None,
+            ),
+            (
+                "validate_production_rejects_disabled_rate_limit",
+                |c| c.rate_limit.enabled = false,
+                &["rate_limit.enabled"],
+                None,
+            ),
+            (
+                "validate_production_rejects_allow_insecure_transport",
+                |c| c.security.allow_insecure_transport = true,
+                &["security.allow_insecure_transport"],
+                None,
+            ),
+            (
+                // SEC-03: config-held client_credentials = one shared identity for all.
+                "validate_production_rejects_shared_client_credentials_by_default",
+                |c| {
+                    c.auth.providers = vec![AuthProviderConfig::ClientCredentials {
+                        token_endpoint: "https://idp/token".to_string(),
+                        client_id: "svc".to_string(),
+                        client_secret: "secret".to_string(),
+                    }];
+                },
+                &["allow_shared_service_identity", "client_credentials"],
+                // Deliberate single-service deployment: allowed with explicit opt-in.
+                Some(|c| c.security.allow_shared_service_identity = true),
+            ),
+            (
+                // SEC-03 sibling path: a catalog whose auth is client_credentials
+                // reuses one service token, so the catalog sees one identity for
+                // all users.
+                "validate_production_rejects_shared_catalog_client_credentials_by_default",
+                |c| {
+                    c.catalog.auth = Some(CatalogAuthConfig::ClientCredentials {
+                        token_endpoint: "https://idp/token".to_string(),
+                        client_id: "svc".to_string(),
+                        client_secret: "secret".into(),
+                        scope: None,
+                        client_secret_file: None,
+                    });
+                },
+                &["allow_shared_service_identity"],
+                Some(|c| c.security.allow_shared_service_identity = true),
+            ),
+            (
+                "validate_production_rejects_worker_unauthenticated_waiver",
+                |c| c.worker.allow_unauthenticated = true,
+                &["worker.allow_unauthenticated"],
+                None,
+            ),
+            (
+                // 401: `auto` is refused in production; an explicit mode passes.
+                "validate_production_accepts_distributed_with_worker_secret",
+                |c| {
+                    c.coordinator.worker_urls = vec!["http://worker-1:50051".to_string()];
+                    c.coordinator.worker_secret =
+                        SecretString::new("shared-secret-value".to_string());
+                },
+                &["distributed_credentials"],
+                Some(|c| c.coordinator.distributed_credentials = DistributedCredentialMode::Vended),
+            ),
+            (
+                "validate_production_rejects_ranger_without_mask_key",
+                |c| {
+                    c.policy.engine = PolicyEngine::Ranger;
+                    c.policy.mask_key.clear();
+                    // Keep project-tags on so this arm stays about mask_key only.
+                    c.policy.ranger.project_tags = true;
+                },
+                &["allow_unkeyed_hash_masks", "mask_key"],
+                Some(|c| c.security.allow_unkeyed_hash_masks = true),
+            ),
+            (
+                "validate_production_rejects_ranger_without_project_tags",
+                |c| {
+                    c.policy.engine = PolicyEngine::Ranger;
+                    c.policy.mask_key = "test-mask-key".to_string();
+                    c.policy.ranger.project_tags = false;
+                },
+                &["allow_unprojected_tags", "project-tags"],
+                Some(|c| c.security.allow_unprojected_tags = true),
+            ),
+            (
+                "validate_production_rejects_unlimited_max_sql_bytes",
+                |c| c.query.max_sql_bytes = 0,
+                &["query.max_sql_bytes"],
+                None,
+            ),
+            (
+                "validate_production_rejects_shared_storage_fallback",
+                |c| c.catalog.require_vended_credentials = false,
+                &["require_vended_credentials"],
+                None,
+            ),
+            (
+                "validate_production_rejects_named_catalog_without_vended_flag",
+                |c| {
+                    let mut extra = c.catalog.clone();
+                    extra.require_vended_credentials = false;
+                    c.catalogs.insert("partner".to_string(), extra);
+                },
+                &["require_vended_credentials"],
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, mutate, needles, opt_in) in refused {
+            let mut c = valid_production_config();
+            mutate(&mut c);
+            match c.validate_production() {
+                Ok(()) => failures.push(format!("{label}: accepted, want error")),
+                Err(e) => {
+                    let err = e.to_string();
+                    for n in needles {
+                        if !err.contains(n) {
+                            failures.push(format!("{label}: error lacks {n:?}: {err}"));
+                        }
+                    }
+                }
+            }
+            if let Some(ok) = opt_in {
+                ok(&mut c);
+                if let Err(e) = c.validate_production() {
+                    failures.push(format!("{label}: opt-in still rejected: {e}"));
+                }
+            }
+        }
 
-    #[test]
-    fn validate_production_rejects_ranger_without_mask_key() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.mask_key.clear();
-        // Keep project-tags on so this arm stays about mask_key only.
-        config.policy.ranger.project_tags = true;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("allow_unkeyed_hash_masks") && err.contains("mask_key"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_accepts_ranger_unkeyed_hash_when_opted_in() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.mask_key.clear();
-        config.policy.ranger.project_tags = true;
-        config.security.allow_unkeyed_hash_masks = true;
-        assert!(config.validate_production().is_ok());
-    }
-
-    #[test]
-    fn validate_production_rejects_ranger_without_project_tags() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.mask_key = "test-mask-key".to_string();
-        config.policy.ranger.project_tags = false;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(
-            err.contains("allow_unprojected_tags") && err.contains("project-tags"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_production_accepts_ranger_unprojected_tags_when_opted_in() {
-        let mut config = valid_production_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.mask_key = "test-mask-key".to_string();
-        config.policy.ranger.project_tags = false;
-        config.security.allow_unprojected_tags = true;
-        assert!(config.validate_production().is_ok());
+        // The opted-in configurations the old `*_when_opted_in` tests built, as
+        // mutations of the hardened config.
+        let accepted: Vec<(&str, Mutate)> = vec![
+            ("validate_production_accepts_hardened_config", |_| {}),
+            (
+                // Non-breakage: per-connection passthrough carries its OWN identity
+                // and must NOT be flagged by the SEC-03 guard.
+                "validate_production_allows_client_credentials_passthrough",
+                |c| {
+                    c.auth.providers = vec![AuthProviderConfig::ClientCredentialsPassthrough {
+                        token_url: "https://idp/token".to_string(),
+                        roles_claim: "realm_access.roles".to_string(),
+                        subject_claim: "sub".to_string(),
+                        scope: None,
+                        fallthrough_on_reject: false,
+                    }];
+                },
+            ),
+        ];
+        for (label, mutate) in accepted {
+            let mut c = valid_production_config();
+            mutate(&mut c);
+            if let Err(e) = c.validate_production() {
+                failures.push(format!("{label}: rejected: {e}"));
+            }
+            if label.ends_with("hardened_config") {
+                if let Err(e) = c.validate() {
+                    failures.push(format!("{label}: validate() rejected: {e}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // #899: a Ranger deploy whose tokens carry no groups grants nobody.
@@ -7598,69 +7779,6 @@ s3_secret_key = "configured-secret"
             !err.as_deref().unwrap_or("").contains("read no groups"),
             "got: {err:?}"
         );
-    }
-
-    #[test]
-    fn env_overrides_apply_to_production_mode() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-
-        std::env::set_var("SQE_PRODUCTION_MODE", "true");
-        let cfg = load_with_env();
-        assert!(cfg.coordinator.production_mode);
-
-        std::env::set_var("SQE_COORDINATOR__PRODUCTION_MODE", "false");
-        let cfg = load_with_env();
-        assert!(!cfg.coordinator.production_mode);
-
-        std::env::remove_var("SQE_PRODUCTION_MODE");
-        std::env::remove_var("SQE_COORDINATOR__PRODUCTION_MODE");
-    }
-
-    /// Regression for issues #22 + #35: a worker that registers with a
-    /// coordinator but has an empty `worker_secret` would accept
-    /// unauthenticated scan tickets and credential refresh actions from
-    /// anyone with network reach. validate() must refuse unless the
-    /// operator explicitly waives.
-    #[test]
-    fn validate_rejects_worker_without_secret() {
-        let mut config = valid_config();
-        config.worker.coordinator_url = "http://coordinator:50051".to_string();
-        config.worker.worker_secret = String::new();
-        config.worker.allow_unauthenticated = false;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("worker.coordinator_url") && err.contains("worker.worker_secret"),
-            "Expected worker-side secret guard error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_accepts_worker_when_explicitly_unauthenticated() {
-        let mut config = valid_config();
-        config.worker.coordinator_url = "http://coordinator:50051".to_string();
-        config.worker.worker_secret = String::new();
-        config.worker.allow_unauthenticated = true;
-        config.security.allow_insecure_transport = true;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_worker_with_secret() {
-        let mut config = valid_config();
-        config.worker.coordinator_url = "http://coordinator:50051".to_string();
-        config.worker.worker_secret = "shared-secret-value".to_string();
-        config.security.allow_insecure_transport = true;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_standalone_worker_without_secret() {
-        // A worker not pointed at any coordinator is not exposed to the
-        // distributed-mode threat model; no error.
-        let mut config = valid_config();
-        config.worker.coordinator_url = String::new();
-        config.worker.worker_secret = String::new();
-        assert!(config.validate().is_ok());
     }
 
     /// Old configs that used `polaris_url` continue to deserialize via the
@@ -8053,42 +8171,6 @@ type = "aws"
     }
 
     #[test]
-    fn test_validate_tls_cert_without_key() {
-        let mut config = valid_config();
-        config.coordinator.tls.cert_file = "/tmp/cert.pem".to_string();
-        // key_file is empty
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("tls.key_file is missing"),
-            "Expected cert-without-key error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_tls_key_without_cert() {
-        let mut config = valid_config();
-        config.coordinator.tls.key_file = "/tmp/key.pem".to_string();
-        // cert_file is empty
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("tls.cert_file is missing"),
-            "Expected key-without-cert error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_tls_missing_files() {
-        let mut config = valid_config();
-        config.coordinator.tls.cert_file = "/nonexistent/cert.pem".to_string();
-        config.coordinator.tls.key_file = "/nonexistent/key.pem".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("tls.cert_file") && err.contains("not found"),
-            "Expected missing file error, got: {err}"
-        );
-    }
-
-    #[test]
     fn test_worker_tls_inherits_coordinator_block_when_absent() {
         let mut config = valid_config();
         config.coordinator.tls.cert_file = "/etc/sqe/coord.crt".to_string();
@@ -8129,20 +8211,6 @@ type = "aws"
         config.worker.tls = None;
         config.coordinator.tls.allow_ip_advertise = true;
         assert!(config.worker.allow_ip_advertise(&config.coordinator.tls));
-    }
-
-    #[test]
-    fn test_validate_worker_tls_cert_without_key() {
-        let mut config = valid_config();
-        config.worker.tls = Some(TlsConfig {
-            cert_file: "/tmp/worker.crt".to_string(),
-            ..TlsConfig::default()
-        });
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("worker.tls.key_file is missing"),
-            "Expected worker cert-without-key error, got: {err}"
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -8385,37 +8453,36 @@ type = "aws"
     }
 
     #[test]
-    fn test_parse_anonymous_provider() {
-        let toml_str = r#"
-            type = "anonymous"
-            user = "dev-user"
-            roles = ["admin", "reader"]
-        "#;
-
-        let config: AuthProviderConfig = toml::from_str(toml_str).unwrap();
-        match config {
-            AuthProviderConfig::Anonymous { user, roles } => {
-                assert_eq!(user, "dev-user");
-                assert_eq!(roles, vec!["admin", "reader"]);
+    fn parse_anonymous_provider_table() {
+        // (label, toml, want user, want roles)
+        let cases: Vec<(&str, &str, &str, Vec<&str>)> = vec![
+            (
+                "test_parse_anonymous_provider",
+                "type = \"anonymous\"\nuser = \"dev-user\"\nroles = [\"admin\", \"reader\"]\n",
+                "dev-user",
+                vec!["admin", "reader"],
+            ),
+            (
+                "test_parse_anonymous_provider_defaults",
+                "type = \"anonymous\"\n",
+                "anonymous",
+                vec![],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, toml_src, want_user, want_roles) in cases {
+            match toml::from_str::<AuthProviderConfig>(toml_src).unwrap() {
+                AuthProviderConfig::Anonymous { user, roles } => {
+                    if user != want_user || roles != want_roles {
+                        failures.push(format!(
+                            "{label}: got ({user:?}, {roles:?}), want ({want_user:?}, {want_roles:?})"
+                        ));
+                    }
+                }
+                other => failures.push(format!("{label}: expected Anonymous, got {other:?}")),
             }
-            other => panic!("Expected Anonymous, got: {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_parse_anonymous_provider_defaults() {
-        let toml_str = r#"
-            type = "anonymous"
-        "#;
-
-        let config: AuthProviderConfig = toml::from_str(toml_str).unwrap();
-        match config {
-            AuthProviderConfig::Anonymous { user, roles } => {
-                assert_eq!(user, "anonymous");
-                assert!(roles.is_empty());
-            }
-            other => panic!("Expected Anonymous, got: {other:?}"),
-        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -8474,29 +8541,64 @@ type = "aws"
     }
 
     #[test]
-    fn test_parse_external_auth_config() {
-        let toml_str = r#"
-            issuer = "https://idp.example.com/realms/sqe"
-            client_id = "sqe"
-            client_secret = "secret"
-            scopes = ["openid", "profile"]
-        "#;
-        let config: ExternalAuthConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.issuer, "https://idp.example.com/realms/sqe");
-        assert_eq!(config.client_id, "sqe");
-        assert_eq!(config.client_secret, Some("secret".to_string()));
-        assert_eq!(config.challenge_timeout_secs, 900);
-    }
-
-    #[test]
-    fn test_parse_external_auth_config_minimal() {
-        let toml_str = r#"
-            issuer = "https://idp.example.com"
-            client_id = "sqe"
-        "#;
-        let config: ExternalAuthConfig = toml::from_str(toml_str).unwrap();
-        assert!(config.client_secret.is_none());
-        assert_eq!(config.scopes, vec!["openid", "profile"]);
+    fn parse_external_auth_config_table() {
+        // (label, toml, want issuer, want client_secret, want scopes (None = not checked), want challenge_timeout_secs (None = not checked))
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            Option<Vec<&'static str>>,
+            Option<u64>,
+        );
+        let cases: Vec<Row> = vec![
+            (
+                "test_parse_external_auth_config",
+                "issuer = \"https://idp.example.com/realms/sqe\"\nclient_id = \"sqe\"\nclient_secret = \"secret\"\nscopes = [\"openid\", \"profile\"]\n",
+                "https://idp.example.com/realms/sqe",
+                Some("secret"),
+                None,
+                Some(900),
+            ),
+            (
+                "test_parse_external_auth_config_minimal",
+                "issuer = \"https://idp.example.com\"\nclient_id = \"sqe\"\n",
+                "https://idp.example.com",
+                None,
+                Some(vec!["openid", "profile"]),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, toml_src, issuer, secret, scopes, timeout) in cases {
+            let config: ExternalAuthConfig = toml::from_str(toml_src).unwrap();
+            if config.issuer != issuer || config.client_id != "sqe" {
+                failures.push(format!(
+                    "{label}: issuer/client_id got ({}, {})",
+                    config.issuer, config.client_id
+                ));
+            }
+            if config.client_secret.as_deref() != secret {
+                failures.push(format!(
+                    "{label}: client_secret got {:?}",
+                    config.client_secret
+                ));
+            }
+            if let Some(want) = scopes {
+                if config.scopes != want {
+                    failures.push(format!("{label}: scopes got {:?}", config.scopes));
+                }
+            }
+            if let Some(want) = timeout {
+                if config.challenge_timeout_secs != want {
+                    failures.push(format!(
+                        "{label}: challenge_timeout_secs got {}",
+                        config.challenge_timeout_secs
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -8614,32 +8716,6 @@ type = "aws"
         assert!(config.check_sql_bytes(&"x".repeat(2_000_000)).is_ok());
     }
 
-    #[test]
-    fn validate_production_rejects_unlimited_max_sql_bytes() {
-        let mut config = valid_production_config();
-        config.query.max_sql_bytes = 0;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("query.max_sql_bytes"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_production_rejects_shared_storage_fallback() {
-        let mut config = valid_production_config();
-        config.catalog.require_vended_credentials = false;
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("require_vended_credentials"), "got: {err}");
-    }
-
-    #[test]
-    fn validate_production_rejects_named_catalog_without_vended_flag() {
-        let mut config = valid_production_config();
-        let mut extra = config.catalog.clone();
-        extra.require_vended_credentials = false;
-        config.catalogs.insert("partner".to_string(), extra);
-        let err = config.validate_production().unwrap_err().to_string();
-        assert!(err.contains("require_vended_credentials"), "got: {err}");
-    }
-
     // -----------------------------------------------------------------------
     // SessionConfig: defaults and file persistence
     // -----------------------------------------------------------------------
@@ -8715,120 +8791,219 @@ otlp_endpoint = ""
     }
 
     #[test]
-    fn env_overrides_apply_to_openlineage() {
+    fn env_overrides_apply_table() {
         // std::env::set_var is process-wide; serialise against every other
         // env-touching test in this module so cargo's parallel thread-pool
         // cannot interleave set_var / remove_var calls.
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-
-        std::env::set_var("SQE_METRICS__OPENLINEAGE__ENABLED", "true");
-        std::env::set_var("SQE_METRICS__OPENLINEAGE__SPOOL_MAX_BYTES", "999");
-        std::env::set_var("SQE_METRICS__OPENLINEAGE__CHANNEL_CAPACITY", "42");
-
-        let cfg = load_with_env();
-
-        assert!(cfg.metrics.openlineage.enabled);
-        assert_eq!(cfg.metrics.openlineage.spool_max_bytes, 999);
-        assert_eq!(cfg.metrics.openlineage.channel_capacity, 42);
-
-        // Cleanup so other tests in this process aren't affected.
-        std::env::remove_var("SQE_METRICS__OPENLINEAGE__ENABLED");
-        std::env::remove_var("SQE_METRICS__OPENLINEAGE__SPOOL_MAX_BYTES");
-        std::env::remove_var("SQE_METRICS__OPENLINEAGE__CHANNEL_CAPACITY");
+        type Check = fn(&SqeConfig) -> bool;
+        // (label, env vars, check on the loaded config)
+        let cases: Vec<(&str, Vec<(&str, &str)>, Check)> = vec![
+            (
+                "env_overrides_apply_to_openlineage",
+                vec![
+                    ("SQE_METRICS__OPENLINEAGE__ENABLED", "true"),
+                    ("SQE_METRICS__OPENLINEAGE__SPOOL_MAX_BYTES", "999"),
+                    ("SQE_METRICS__OPENLINEAGE__CHANNEL_CAPACITY", "42"),
+                ],
+                |c| {
+                    c.metrics.openlineage.enabled
+                        && c.metrics.openlineage.spool_max_bytes == 999
+                        && c.metrics.openlineage.channel_capacity == 42
+                },
+            ),
+            (
+                "env_overrides_apply_to_trace_export",
+                vec![
+                    (
+                        "SQE_METRICS__TRACES_OTLP_ENDPOINT",
+                        "http://otel-collector:4317",
+                    ),
+                    ("SQE_METRICS__TRACE_SAMPLE_RATE", "1.0"),
+                ],
+                |c| {
+                    c.metrics.traces_otlp_endpoint == "http://otel-collector:4317"
+                        && c.metrics.trace_sample_rate == 1.0
+                },
+            ),
+            (
+                "env_overrides_apply_to_coordinator_memory",
+                vec![("SQE_MEMORY_LIMIT", "12GB"), ("SQE_MEMORY_POOL", "fair")],
+                |c| {
+                    c.coordinator.memory_limit == "12GB"
+                        && c.coordinator.memory_pool == MemoryPoolKind::Fair
+                },
+            ),
+            (
+                "session_context_cache_ttl_env_override_applies",
+                vec![("SQE_COORDINATOR__SESSION_CONTEXT_CACHE_TTL_SECS", "5")],
+                |c| c.coordinator.session_context_cache_ttl_secs == 5,
+            ),
+            (
+                "test_mcp_environment_overrides",
+                vec![
+                    ("SQE_MCP__ALLOW_WRITES", "true"),
+                    ("SQE_MCP__RESOURCE_URI", "http://localhost:19091/mcp"),
+                ],
+                |c| c.mcp.allow_writes && c.mcp.resource_uri == "http://localhost:19091/mcp",
+            ),
+            (
+                "env_overrides_apply_to_production_mode",
+                vec![("SQE_PRODUCTION_MODE", "true")],
+                |c| c.coordinator.production_mode,
+            ),
+            (
+                "env_overrides_apply_to_production_mode (coordinator-scoped wins)",
+                vec![
+                    ("SQE_PRODUCTION_MODE", "true"),
+                    ("SQE_COORDINATOR__PRODUCTION_MODE", "false"),
+                ],
+                |c| !c.coordinator.production_mode,
+            ),
+            (
+                "trimmed_bool_override_is_accepted",
+                vec![("SQE_PRODUCTION_MODE", " true ")],
+                |c| c.coordinator.production_mode,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, vars, check) in cases {
+            for (k, v) in &vars {
+                std::env::set_var(k, v);
+            }
+            let cfg = load_with_env();
+            // Cleanup so other tests in this process aren't affected.
+            for (k, _) in &vars {
+                std::env::remove_var(k);
+            }
+            if !check(&cfg) {
+                failures.push(format!(
+                    "{label}: loaded config does not carry the override"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn env_overrides_apply_to_trace_export() {
+    fn malformed_env_override_fails_closed_table() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var(
-            "SQE_METRICS__TRACES_OTLP_ENDPOINT",
-            "http://otel-collector:4317",
-        );
-        std::env::set_var("SQE_METRICS__TRACE_SAMPLE_RATE", "1.0");
-
-        let cfg = load_with_env();
-
-        assert_eq!(
-            cfg.metrics.traces_otlp_endpoint,
-            "http://otel-collector:4317"
-        );
-        assert_eq!(cfg.metrics.trace_sample_rate, 1.0);
-
-        std::env::remove_var("SQE_METRICS__TRACES_OTLP_ENDPOINT");
-        std::env::remove_var("SQE_METRICS__TRACE_SAMPLE_RATE");
+        // (label, var, value, error must contain any of)
+        let cases: Vec<(&str, &str, &str, &[&str])> = vec![
+            (
+                "malformed_bool_override_fails_closed",
+                "SQE_PRODUCTION_MODE",
+                "maybe",
+                // Needs both: checked below as an all-of for this row.
+                &["SQE_PRODUCTION_MODE", "maybe"],
+            ),
+            (
+                "malformed_port_override_fails_closed",
+                "SQE_COORDINATOR__FLIGHT_SQL_PORT",
+                "abc",
+                &["SQE_COORDINATOR__FLIGHT_SQL_PORT", "invalid"],
+            ),
+            (
+                "unknown_env_override_fails_closed",
+                "SQE_QUERY__MAX_CONCURRENT_PER_USR",
+                "3",
+                &[
+                    "MAX_CONCURRENT_PER_USR",
+                    "max_concurrent_per_usr",
+                    "unknown",
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, var, value, needles) in cases {
+            std::env::set_var(var, value);
+            let res = SqeConfig::load_from_str(MINIMAL_TOML);
+            std::env::remove_var(var);
+            match res {
+                Ok(_) => failures.push(format!("{label}: loaded, want error")),
+                Err(e) => {
+                    let err = e.to_string();
+                    let ok = if label.starts_with("malformed_bool") {
+                        needles.iter().all(|n| err.contains(n))
+                    } else {
+                        needles.iter().any(|n| err.contains(n))
+                    };
+                    if !ok {
+                        failures.push(format!("{label}: got: {err}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn env_overrides_apply_to_coordinator_memory() {
-        // std::env::set_var is process-wide; serialise against every other
-        // env-touching test in this module (see ENV_LOCK docs below).
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-
-        std::env::set_var("SQE_MEMORY_LIMIT", "12GB");
-        std::env::set_var("SQE_MEMORY_POOL", "fair");
-
-        let cfg = load_with_env();
-        assert_eq!(cfg.coordinator.memory_limit, "12GB");
-        assert_eq!(cfg.coordinator.memory_pool, MemoryPoolKind::Fair);
-
-        std::env::remove_var("SQE_MEMORY_LIMIT");
-        std::env::remove_var("SQE_MEMORY_POOL");
-    }
-
-    #[test]
-    fn validate_rejects_enabled_without_sinks() {
-        let cfg = OpenLineageConfig {
-            enabled: true,
-            ..OpenLineageConfig::default()
-        };
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("at least one of file_path or http_endpoint"));
-    }
-
-    #[test]
-    fn validate_rejects_bearer_without_api_key() {
-        let cfg = OpenLineageConfig {
-            enabled: true,
-            file_path: "/tmp/ol.jsonl".into(),
-            auth_mode: "bearer".into(),
-            ..OpenLineageConfig::default()
-        };
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("requires api_key"));
-    }
-
-    #[test]
-    fn validate_rejects_spool_without_http() {
-        let cfg = OpenLineageConfig {
-            enabled: true,
-            file_path: "/tmp/ol.jsonl".into(),
-            spool_path: "/tmp/spool".into(),
-            ..OpenLineageConfig::default()
-        };
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("spool_path requires http_endpoint"));
-    }
-
-    #[test]
-    fn validate_rejects_tiny_spool_cap() {
-        let cfg = OpenLineageConfig {
-            enabled: true,
-            file_path: "/tmp/ol.jsonl".into(),
-            spool_max_bytes: 1024, // 1 KiB, well under 1 MiB
-            ..OpenLineageConfig::default()
-        };
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("at least 1 MiB"));
-    }
-
-    #[test]
-    fn validate_passes_with_valid_config() {
-        let cfg = OpenLineageConfig {
-            enabled: true,
-            file_path: "/tmp/ol.jsonl".into(),
-            ..OpenLineageConfig::default()
-        };
-        assert!(cfg.validate().is_ok());
+    fn openlineage_validate_table() {
+        // (label, config, needle; None = must validate)
+        let cases: Vec<(&str, OpenLineageConfig, Option<&str>)> = vec![
+            (
+                "validate_rejects_enabled_without_sinks",
+                OpenLineageConfig {
+                    enabled: true,
+                    ..OpenLineageConfig::default()
+                },
+                Some("at least one of file_path or http_endpoint"),
+            ),
+            (
+                "validate_rejects_bearer_without_api_key",
+                OpenLineageConfig {
+                    enabled: true,
+                    file_path: "/tmp/ol.jsonl".into(),
+                    auth_mode: "bearer".into(),
+                    ..OpenLineageConfig::default()
+                },
+                Some("requires api_key"),
+            ),
+            (
+                "validate_rejects_spool_without_http",
+                OpenLineageConfig {
+                    enabled: true,
+                    file_path: "/tmp/ol.jsonl".into(),
+                    spool_path: "/tmp/spool".into(),
+                    ..OpenLineageConfig::default()
+                },
+                Some("spool_path requires http_endpoint"),
+            ),
+            (
+                "validate_rejects_tiny_spool_cap",
+                OpenLineageConfig {
+                    enabled: true,
+                    file_path: "/tmp/ol.jsonl".into(),
+                    spool_max_bytes: 1024, // 1 KiB, well under 1 MiB
+                    ..OpenLineageConfig::default()
+                },
+                Some("at least 1 MiB"),
+            ),
+            (
+                "validate_passes_with_valid_config",
+                OpenLineageConfig {
+                    enabled: true,
+                    file_path: "/tmp/ol.jsonl".into(),
+                    ..OpenLineageConfig::default()
+                },
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, cfg, needle) in cases {
+            match (cfg.validate(), needle) {
+                (Ok(()), None) => {}
+                (Ok(()), Some(n)) => {
+                    failures.push(format!("{label}: accepted, want error with {n:?}"))
+                }
+                (Err(e), None) => failures.push(format!("{label}: rejected: {e}")),
+                (Err(e), Some(n)) if !e.contains(n) => {
+                    failures.push(format!("{label}: error lacks {n:?}: {e}"))
+                }
+                (Err(_), Some(_)) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // --- Provider env-var override (issue #14 regression test) ---
@@ -9076,42 +9251,130 @@ audience = "polaris"
         }
     }
 
+    // Issue #74: trusted-proxy matching and client-IP resolution.
     #[test]
-    fn trusted_proxy_matches_inside_ipv4_range_only() {
-        let sec = trusts(&["10.42.0.0/16"]);
-        assert!(sec.is_trusted_proxy("10.42.7.9"));
-        assert!(sec.is_trusted_proxy("10.42.255.255:51234"));
-        assert!(!sec.is_trusted_proxy("10.43.0.1"));
-        // Exact entries keep working.
-        assert!(trusts(&["10.0.0.1"]).is_trusted_proxy("10.0.0.1:443"));
-        assert!(!trusts(&["10.0.0.1"]).is_trusted_proxy("10.0.0.2"));
-        // A dual-stack listener reports IPv4 peers as mapped IPv6.
-        assert!(sec.is_trusted_proxy("[::ffff:10.42.1.1]:9000"));
-        assert!(!trusts(&[]).is_trusted_proxy("10.42.1.1"));
-    }
-
-    #[test]
-    fn trusted_proxy_matches_ipv6_range() {
-        let sec = trusts(&["fd00:42::/32"]);
-        assert!(sec.is_trusted_proxy("fd00:42:1::5"));
-        assert!(sec.is_trusted_proxy("[fd00:42:ffff::1]:8080"));
-        assert!(!sec.is_trusted_proxy("fd00:43::1"));
-        assert!(!sec.is_trusted_proxy("10.42.0.1"));
-    }
-
-    #[test]
-    fn client_ip_resolution_honours_cidr_proxies() {
-        let sec = trusts(&["10.42.0.0/16"]);
-        // Ingress pod in the range: the rightmost hop outside it is the client.
-        assert_eq!(
-            sec.resolve_client_ip(Some("10.42.3.4:5000"), Some("203.0.113.7, 10.42.9.9")),
-            "203.0.113.7"
-        );
-        // A peer outside the range cannot spoof the client IP.
-        assert_eq!(
-            sec.resolve_client_ip(Some("192.0.2.1:5000"), Some("203.0.113.7")),
-            "192.0.2.1:5000"
-        );
+    fn trusted_proxy_resolution_table() {
+        // A: (label, trusted entries, address, want trusted)
+        let matches: Vec<(&str, &[&str], &str, bool)> = vec![
+            ("ipv4 range: inside", &["10.42.0.0/16"], "10.42.7.9", true),
+            (
+                "ipv4 range: inside with port",
+                &["10.42.0.0/16"],
+                "10.42.255.255:51234",
+                true,
+            ),
+            ("ipv4 range: outside", &["10.42.0.0/16"], "10.43.0.1", false),
+            (
+                // A dual-stack listener reports IPv4 peers as mapped IPv6.
+                "ipv4 range: mapped ipv6",
+                &["10.42.0.0/16"],
+                "[::ffff:10.42.1.1]:9000",
+                true,
+            ),
+            // Exact entries keep working.
+            (
+                "exact entry: with port",
+                &["10.0.0.1"],
+                "10.0.0.1:443",
+                true,
+            ),
+            ("exact entry: other host", &["10.0.0.1"], "10.0.0.2", false),
+            ("no entries trust nobody", &[], "10.42.1.1", false),
+            (
+                "ipv6 range: inside",
+                &["fd00:42::/32"],
+                "fd00:42:1::5",
+                true,
+            ),
+            (
+                "ipv6 range: inside with port",
+                &["fd00:42::/32"],
+                "[fd00:42:ffff::1]:8080",
+                true,
+            ),
+            (
+                "ipv6 range: outside",
+                &["fd00:42::/32"],
+                "fd00:43::1",
+                false,
+            ),
+            (
+                "ipv6 range: ipv4 address",
+                &["fd00:42::/32"],
+                "10.42.0.1",
+                false,
+            ),
+        ];
+        // B: (label, trusted entries, peer, x-forwarded-for, want client ip)
+        let resolves: Vec<(&str, &[&str], &str, Option<&str>, &str)> = vec![
+            (
+                // Ingress pod in the range: the rightmost hop outside it is the client.
+                "client_ip_resolution_honours_cidr_proxies (in range)",
+                &["10.42.0.0/16"],
+                "10.42.3.4:5000",
+                Some("203.0.113.7, 10.42.9.9"),
+                "203.0.113.7",
+            ),
+            (
+                // A peer outside the range cannot spoof the client IP.
+                "client_ip_resolution_honours_cidr_proxies (outside)",
+                &["10.42.0.0/16"],
+                "192.0.2.1:5000",
+                Some("203.0.113.7"),
+                "192.0.2.1:5000",
+            ),
+            (
+                "security_default_ignores_x_forwarded_for",
+                &[],
+                "10.0.0.1:55555",
+                Some("1.2.3.4"),
+                "10.0.0.1:55555",
+            ),
+            (
+                "security_trusted_proxy_returns_forwarded_for",
+                &["10.0.0.1"],
+                "10.0.0.1:33333",
+                Some("203.0.113.7"),
+                "203.0.113.7",
+            ),
+            (
+                "security_chain_walks_right_to_left_skipping_trusted",
+                &["10.0.0.1", "10.0.0.2"],
+                "10.0.0.1",
+                Some("203.0.113.7, 10.0.0.2, 10.0.0.1"),
+                "203.0.113.7",
+            ),
+            (
+                "security_untrusted_peer_keeps_peer_addr",
+                &["10.0.0.99"],
+                "198.51.100.5",
+                Some("1.2.3.4"),
+                "198.51.100.5",
+            ),
+            (
+                "security_handles_missing_forwarded_for",
+                &["10.0.0.1"],
+                "10.0.0.1",
+                None,
+                "10.0.0.1",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, entries, addr, want) in matches {
+            let got = trusts(entries).is_trusted_proxy(addr);
+            if got != want {
+                failures.push(format!(
+                    "{label}: is_trusted_proxy({addr}) = {got}, want {want}"
+                ));
+            }
+        }
+        for (label, entries, peer, xff, want) in resolves {
+            let got = trusts(entries).resolve_client_ip(Some(peer), xff);
+            if got != want {
+                failures.push(format!("{label}: resolved {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -9143,54 +9406,6 @@ audience = "polaris"
 
     // --- SecurityConfig::resolve_client_ip (issue #74 regression tests) ---
 
-    #[test]
-    fn security_default_ignores_x_forwarded_for() {
-        let security = SecurityConfig::default();
-        let resolved = security.resolve_client_ip(Some("10.0.0.1:55555"), Some("1.2.3.4"));
-        assert_eq!(resolved, "10.0.0.1:55555");
-    }
-
-    #[test]
-    fn security_trusted_proxy_returns_forwarded_for() {
-        let security = SecurityConfig {
-            trusted_proxies: vec!["10.0.0.1".to_string()],
-            ..Default::default()
-        };
-        let resolved = security.resolve_client_ip(Some("10.0.0.1:33333"), Some("203.0.113.7"));
-        assert_eq!(resolved, "203.0.113.7");
-    }
-
-    #[test]
-    fn security_chain_walks_right_to_left_skipping_trusted() {
-        let security = SecurityConfig {
-            trusted_proxies: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
-            ..Default::default()
-        };
-        let resolved =
-            security.resolve_client_ip(Some("10.0.0.1"), Some("203.0.113.7, 10.0.0.2, 10.0.0.1"));
-        assert_eq!(resolved, "203.0.113.7");
-    }
-
-    #[test]
-    fn security_untrusted_peer_keeps_peer_addr() {
-        let security = SecurityConfig {
-            trusted_proxies: vec!["10.0.0.99".to_string()],
-            ..Default::default()
-        };
-        let resolved = security.resolve_client_ip(Some("198.51.100.5"), Some("1.2.3.4"));
-        assert_eq!(resolved, "198.51.100.5");
-    }
-
-    #[test]
-    fn security_handles_missing_forwarded_for() {
-        let security = SecurityConfig {
-            trusted_proxies: vec!["10.0.0.1".to_string()],
-            ..Default::default()
-        };
-        let resolved = security.resolve_client_ip(Some("10.0.0.1"), None);
-        assert_eq!(resolved, "10.0.0.1");
-    }
-
     // --- AuthConfig::has_admin_role (issue #3 regression tests) ---
 
     fn auth_with_admin_roles(roles: Vec<&str>) -> AuthConfig {
@@ -9200,68 +9415,125 @@ audience = "polaris"
     }
 
     #[test]
-    fn admin_role_matches_when_caller_in_allowlist() {
-        let auth = auth_with_admin_roles(vec!["service_admin", "catalog_admin"]);
-        let caller_roles = vec!["analyst".to_string(), "catalog_admin".to_string()];
-        assert!(auth.has_admin_role(&caller_roles));
+    fn admin_role_match_table() {
+        // (label, admin allowlist, caller roles, want admin)
+        let cases: Vec<(&str, Vec<&str>, Vec<&str>, bool)> = vec![
+            (
+                "admin_role_matches_when_caller_in_allowlist",
+                vec!["service_admin", "catalog_admin"],
+                vec!["analyst", "catalog_admin"],
+                true,
+            ),
+            (
+                "admin_role_misses_when_caller_lacks_admin",
+                vec!["service_admin", "catalog_admin"],
+                vec!["analyst", "viewer"],
+                false,
+            ),
+            (
+                "admin_role_misses_when_caller_has_no_roles",
+                vec!["service_admin"],
+                vec![],
+                false,
+            ),
+            (
+                // Operator explicitly cleared the allowlist - every admin
+                // statement is rejected, even for users who happen to hold
+                // a role named "service_admin".
+                "admin_role_fails_closed_when_allowlist_empty",
+                vec![],
+                vec!["service_admin"],
+                false,
+            ),
+            (
+                // Role names are exact-match. SERVICE_ADMIN != service_admin.
+                "admin_role_match_is_case_sensitive",
+                vec!["service_admin"],
+                vec!["SERVICE_ADMIN"],
+                false,
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(label, allow, caller, want)| {
+                let caller: Vec<String> = caller.into_iter().map(String::from).collect();
+                let got = auth_with_admin_roles(allow).has_admin_role(&caller);
+                (got != want).then(|| format!("{label}: got {got}, want {want}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn admin_role_misses_when_caller_lacks_admin() {
-        let auth = auth_with_admin_roles(vec!["service_admin", "catalog_admin"]);
-        let caller_roles = vec!["analyst".to_string(), "viewer".to_string()];
-        assert!(!auth.has_admin_role(&caller_roles));
-    }
-
-    #[test]
-    fn admin_role_misses_when_caller_has_no_roles() {
-        let auth = auth_with_admin_roles(vec!["service_admin"]);
-        assert!(!auth.has_admin_role(&[]));
-    }
-
-    #[test]
-    fn admin_role_fails_closed_when_allowlist_empty() {
-        // Operator explicitly cleared the allowlist - every admin
-        // statement is rejected, even for users who happen to hold
-        // a role named "service_admin".
-        let auth = auth_with_admin_roles(vec![]);
-        let caller_roles = vec!["service_admin".to_string()];
-        assert!(!auth.has_admin_role(&caller_roles));
-    }
-
-    #[test]
-    fn admin_role_match_is_case_sensitive() {
-        // Role names are exact-match. SERVICE_ADMIN != service_admin.
-        let auth = auth_with_admin_roles(vec!["service_admin"]);
-        let caller_roles = vec!["SERVICE_ADMIN".to_string()];
-        assert!(!auth.has_admin_role(&caller_roles));
-    }
-
-    #[test]
-    fn refresh_role_grants_refresh_but_not_admin() {
-        let mut auth = auth_with_admin_roles(vec!["service_admin"]);
-        auth.refresh_roles = vec!["catalog_refresher".to_string()];
-        let caller_roles = vec!["catalog_refresher".to_string()];
-        assert!(auth.has_refresh_role(&caller_roles));
-        assert!(!auth.has_admin_role(&caller_roles));
-        // An admin may refresh too; a role in neither list may not.
-        assert!(auth.has_refresh_role(&["service_admin".to_string()]));
-        assert!(!auth.has_refresh_role(&["analyst".to_string()]));
-    }
-
-    #[test]
-    fn refresh_roles_default_empty_grants_nothing() {
-        let auth: AuthConfig = toml::from_str("").expect("empty auth config");
-        assert!(auth.refresh_roles.is_empty());
-        assert!(!auth.has_refresh_role(&["catalog_refresher".to_string()]));
-        assert!(!auth.has_refresh_role(&[]));
-    }
-
-    #[test]
-    fn refresh_roles_parse_from_toml() {
-        let auth: AuthConfig = toml::from_str(r#"refresh_roles = ["refresher"]"#).unwrap();
-        assert!(auth.has_refresh_role(&["refresher".to_string()]));
-        assert!(!auth.has_admin_role(&["refresher".to_string()]));
+    fn refresh_role_table() {
+        let with_refresh = |admin: Vec<&str>, refresh: &[&str]| {
+            let mut auth = auth_with_admin_roles(admin);
+            auth.refresh_roles = refresh.iter().map(|r| r.to_string()).collect();
+            auth
+        };
+        let default_auth: AuthConfig = toml::from_str("").expect("empty auth config");
+        assert!(default_auth.refresh_roles.is_empty());
+        let toml_auth: AuthConfig = toml::from_str(r#"refresh_roles = ["refresher"]"#).unwrap();
+        // (label, auth, caller roles, want refresh, want admin (None = not asserted))
+        let cases: Vec<(&str, AuthConfig, Vec<&str>, bool, Option<bool>)> = vec![
+            (
+                "refresh_role_grants_refresh_but_not_admin",
+                with_refresh(vec!["service_admin"], &["catalog_refresher"]),
+                vec!["catalog_refresher"],
+                true,
+                Some(false),
+            ),
+            (
+                // An admin may refresh too.
+                "refresh_role_grants_refresh_but_not_admin (admin may refresh)",
+                with_refresh(vec!["service_admin"], &["catalog_refresher"]),
+                vec!["service_admin"],
+                true,
+                None,
+            ),
+            (
+                // A role in neither list may not.
+                "refresh_role_grants_refresh_but_not_admin (other role)",
+                with_refresh(vec!["service_admin"], &["catalog_refresher"]),
+                vec!["analyst"],
+                false,
+                None,
+            ),
+            (
+                "refresh_roles_default_empty_grants_nothing (refresher)",
+                default_auth.clone(),
+                vec!["catalog_refresher"],
+                false,
+                None,
+            ),
+            (
+                "refresh_roles_default_empty_grants_nothing (no roles)",
+                default_auth,
+                vec![],
+                false,
+                None,
+            ),
+            (
+                "refresh_roles_parse_from_toml",
+                toml_auth,
+                vec!["refresher"],
+                true,
+                Some(false),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, auth, caller, want_refresh, want_admin) in cases {
+            let caller: Vec<String> = caller.into_iter().map(String::from).collect();
+            if auth.has_refresh_role(&caller) != want_refresh {
+                failures.push(format!("{label}: refresh want {want_refresh}"));
+            }
+            if let Some(want) = want_admin {
+                if auth.has_admin_role(&caller) != want {
+                    failures.push(format!("{label}: admin want {want}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn coord_with_secret(secret: &str) -> CoordinatorConfig {
@@ -9272,139 +9544,6 @@ audience = "polaris"
             "#
         );
         toml::from_str(&toml_src).expect("valid coordinator config")
-    }
-
-    #[test]
-    fn session_context_cache_ttl_env_override_applies() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var("SQE_COORDINATOR__SESSION_CONTEXT_CACHE_TTL_SECS", "5");
-
-        let cfg = load_with_env();
-        assert_eq!(cfg.coordinator.session_context_cache_ttl_secs, 5);
-
-        std::env::remove_var("SQE_COORDINATOR__SESSION_CONTEXT_CACHE_TTL_SECS");
-    }
-
-    #[test]
-    fn coordinator_debug_does_not_leak_worker_secret() {
-        let cfg = coord_with_secret("super-secret-cluster-root-AAA");
-        let dbg = format!("{:?}", cfg);
-        assert!(
-            !dbg.contains("super-secret-cluster-root-AAA"),
-            "worker_secret leaked to Debug output: {dbg}"
-        );
-        assert!(dbg.contains("<set>"), "presence sentinel missing: {dbg}");
-        assert!(
-            dbg.contains("CoordinatorConfig"),
-            "struct tag missing: {dbg}"
-        );
-    }
-
-    #[test]
-    fn coordinator_debug_distinguishes_unset_worker_secret() {
-        let cfg = coord_with_secret("");
-        let dbg = format!("{:?}", cfg);
-        assert!(
-            dbg.contains("worker_secret: <unset>"),
-            "expected unset sentinel: {dbg}"
-        );
-    }
-
-    /// Regression for #131: when `per_user_memory_budget` is smaller than
-    /// `max_query_memory`, every query is rejected on admission. Validate
-    /// at config-load instead.
-    #[test]
-    fn validate_rejects_per_user_budget_below_max_query_memory() {
-        let mut config = valid_config();
-        config.query.max_query_memory = "32GB".to_string();
-        config.query.per_user_memory_budget = "1GB".to_string();
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("per_user_memory_budget") && err.contains("max_query_memory"),
-            "expected budget-vs-per-query guard, got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_accepts_per_user_budget_equal_to_max_query_memory() {
-        let mut config = valid_config();
-        config.query.max_query_memory = "32GB".to_string();
-        config.query.per_user_memory_budget = "32GB".to_string();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_per_user_budget_disabled() {
-        let mut config = valid_config();
-        config.query.max_query_memory = "32GB".to_string();
-        config.query.per_user_memory_budget = "0".to_string();
-        // "0" disables the gate, so the size relationship is irrelevant.
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_rejects_ranger_zero_timeout() {
-        let mut config = valid_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.ranger.url = "http://ranger:6080".to_string();
-        config.policy.ranger.service_name = "hive".to_string();
-        config.policy.ranger.timeout_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("policy.ranger.timeout_secs"),
-            "expected zero-timeout guard, got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_ranger_zero_breaker_threshold() {
-        let mut config = valid_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.ranger.url = "http://ranger:6080".to_string();
-        config.policy.ranger.service_name = "hive".to_string();
-        config.policy.ranger.breaker_failure_threshold = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("policy.ranger.breaker_failure_threshold"),
-            "expected zero-threshold guard, got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_ranger_guards_do_not_fire_for_other_engines() {
-        // The Ranger numeric guards must not affect non-Ranger deployments.
-        let mut config = valid_config();
-        config.policy.ranger.timeout_secs = 0;
-        config.policy.ranger.breaker_failure_threshold = 0;
-        // engine stays at its default (not Ranger), so these zeros are ignored.
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_rejects_zero_metadata_cache_ttl_under_policy_engine() {
-        // A disabled table metadata cache (ttl=0) makes every tag lookup miss,
-        // and the rewriter now fails closed on an unknown tag state, denying
-        // every query. Reject the misconfig at load time under a policy engine.
-        let mut config = valid_config();
-        config.policy.engine = PolicyEngine::Ranger;
-        config.policy.ranger.url = "http://ranger:6080".to_string();
-        config.policy.ranger.service_name = "hive".to_string();
-        config.catalog.metadata_cache_ttl_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("catalog.metadata_cache_ttl_secs"),
-            "expected metadata-cache-ttl guard, got: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_zero_metadata_cache_ttl_allowed_under_passthrough() {
-        // Passthrough applies no policy, so a disabled metadata cache is a
-        // legitimate tuning choice (no tag lookups happen).
-        let mut config = valid_config();
-        config.policy.engine = PolicyEngine::Passthrough;
-        config.catalog.metadata_cache_ttl_secs = 0;
-        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -9421,55 +9560,6 @@ audience = "polaris"
         config.policy.engine = PolicyEngine::InMemory;
         config.catalog.revalidate_each_statement = Some(false);
         assert!(!config.revalidate_each_statement(), "explicit opt-out wins");
-    }
-
-    #[test]
-    fn validate_rejects_zero_metadata_cache_ttl_under_inmemory_engine() {
-        // The guard fires for any non-passthrough engine, not just Ranger.
-        let mut config = valid_config();
-        config.policy.engine = PolicyEngine::InMemory;
-        config.catalog.metadata_cache_ttl_secs = 0;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("catalog.metadata_cache_ttl_secs"),
-            "expected metadata-cache-ttl guard under in-memory engine, got: {err}"
-        );
-    }
-    #[test]
-    fn malformed_bool_override_fails_closed() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var("SQE_PRODUCTION_MODE", "maybe");
-        let err = SqeConfig::load_from_str(MINIMAL_TOML)
-            .unwrap_err()
-            .to_string();
-        std::env::remove_var("SQE_PRODUCTION_MODE");
-        assert!(
-            err.contains("SQE_PRODUCTION_MODE") && err.contains("maybe"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn trimmed_bool_override_is_accepted() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var("SQE_PRODUCTION_MODE", " true ");
-        let cfg = load_with_env();
-        std::env::remove_var("SQE_PRODUCTION_MODE");
-        assert!(cfg.coordinator.production_mode);
-    }
-
-    #[test]
-    fn malformed_port_override_fails_closed() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var("SQE_COORDINATOR__FLIGHT_SQL_PORT", "abc");
-        let err = SqeConfig::load_from_str(MINIMAL_TOML)
-            .unwrap_err()
-            .to_string();
-        std::env::remove_var("SQE_COORDINATOR__FLIGHT_SQL_PORT");
-        assert!(
-            err.contains("SQE_COORDINATOR__FLIGHT_SQL_PORT") || err.contains("invalid"),
-            "got: {err}"
-        );
     }
 
     #[test]
@@ -9592,22 +9682,6 @@ audience = "polaris"
     }
 
     #[test]
-    fn unknown_env_override_fails_closed() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        std::env::set_var("SQE_QUERY__MAX_CONCURRENT_PER_USR", "3");
-        let err = SqeConfig::load_from_str(MINIMAL_TOML)
-            .unwrap_err()
-            .to_string();
-        std::env::remove_var("SQE_QUERY__MAX_CONCURRENT_PER_USR");
-        assert!(
-            err.contains("MAX_CONCURRENT_PER_USR")
-                || err.contains("max_concurrent_per_usr")
-                || err.contains("unknown"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
     fn layered_loader_covers_fields_the_old_allowlist_missed() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("SQE_QUERY__SORT_MODE", "strict");
@@ -9649,25 +9723,31 @@ warehouse = "wh"
     }
 
     #[test]
-    fn unknown_sort_mode_is_a_deserialize_error() {
-        let err = toml::from_str::<QueryConfig>(r#"sort_mode = "adaptve""#)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("adaptve") || err.contains("unknown"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn unknown_memory_pool_is_a_deserialize_error() {
-        let err = toml::from_str::<CoordinatorConfig>(r#"memory_pool = "Fair""#)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("Fair") || err.contains("unknown"),
-            "got: {err}"
-        );
+    fn unknown_enum_value_is_deserialize_error_table() {
+        // (label, deserialize error text, needle that must name the bad value)
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "unknown_sort_mode_is_a_deserialize_error",
+                toml::from_str::<QueryConfig>(r#"sort_mode = "adaptve""#)
+                    .unwrap_err()
+                    .to_string(),
+                "adaptve",
+            ),
+            (
+                "unknown_memory_pool_is_a_deserialize_error",
+                toml::from_str::<CoordinatorConfig>(r#"memory_pool = "Fair""#)
+                    .unwrap_err()
+                    .to_string(),
+                "Fair",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, err, needle) in cases {
+            if !(err.contains(needle) || err.contains("unknown")) {
+                failures.push(format!("{label}: got: {err}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -9903,19 +9983,64 @@ mod ranger_config_tests {
     }
 
     #[test]
-    fn ranger_config_defaults() {
-        let c = RangerConfig::default();
-        assert_eq!(c.service_name, "polaris");
-        assert_eq!(c.admin_user, "admin");
-        assert_eq!(c.timeout_secs, 30);
-        assert!(!c.accept_invalid_certs);
-        assert!(c.realm.is_empty());
-    }
-
-    #[test]
-    fn access_control_config_default_includes_ranger() {
-        let c = AccessControlConfig::default();
-        assert_eq!(c.ranger.service_name, "polaris");
+    fn ranger_defaults_table() {
+        let r = RangerConfig::default();
+        let p = crate::config::RangerPolicyConfig::default();
+        // (label, got, want)
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "access_control_config_default_includes_ranger",
+                AccessControlConfig::default().ranger.service_name,
+                "polaris".into(),
+            ),
+            (
+                "ranger_config_defaults service_name",
+                r.service_name,
+                "polaris".into(),
+            ),
+            (
+                "ranger_config_defaults admin_user",
+                r.admin_user,
+                "admin".into(),
+            ),
+            (
+                "ranger_config_defaults timeout_secs",
+                r.timeout_secs.to_string(),
+                "30".into(),
+            ),
+            (
+                "ranger_config_defaults accept_invalid_certs",
+                r.accept_invalid_certs.to_string(),
+                "false".into(),
+            ),
+            (
+                "ranger_config_defaults realm empty",
+                r.realm.is_empty().to_string(),
+                "true".into(),
+            ),
+            (
+                "ranger_policy_config_defaults service_name",
+                p.service_name,
+                "hive".into(),
+            ),
+            (
+                "ranger_policy_config_defaults admin_user",
+                p.admin_user,
+                "admin".into(),
+            ),
+            (
+                "ranger_policy_config_defaults cache_ttl_secs",
+                p.cache_ttl_secs.to_string(),
+                "30".into(),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Both spellings, because the surrounding block mixes them: this struct's own
@@ -10052,66 +10177,85 @@ mod ranger_config_tests {
     }
 
     #[test]
-    fn ranger_policy_config_defaults() {
-        let c = crate::config::RangerPolicyConfig::default();
-        assert_eq!(c.service_name, "hive");
-        assert_eq!(c.admin_user, "admin");
-        assert_eq!(c.cache_ttl_secs, 30);
-    }
-
-    #[test]
-    fn audit_config_defaults_are_back_compatible() {
+    fn audit_defaults_table() {
+        let mut failures = Vec::new();
         let c = AuditConfig::default();
-        assert_eq!(c.format, "native");
-        assert!(c.gdpr_tags.is_empty());
-        assert_eq!(c.gdpr_identifier_mode, "tokenize");
-        assert!(!c.superdebug_log_results);
-        assert_eq!(c.queue_capacity, 10_000);
-        assert_eq!(c.fail_mode, "open");
-    }
-
-    #[test]
-    fn audit_export_config_defaults() {
+        let got = (
+            c.format.as_str(),
+            c.gdpr_tags.is_empty(),
+            c.gdpr_identifier_mode.as_str(),
+            c.superdebug_log_results,
+            c.queue_capacity,
+            c.fail_mode.as_str(),
+        );
+        let want = ("native", true, "tokenize", false, 10_000, "open");
+        if got != want {
+            failures.push(format!(
+                "audit_config_defaults_are_back_compatible: got {got:?}, want {want:?}"
+            ));
+        }
         let c = AuditExportConfig::default();
-        assert!(!c.enabled);
-        assert_eq!(c.target, "otlp");
-        assert_eq!(c.batch_max, 512);
-        assert_eq!(c.flush_interval_ms, 2000);
-        assert_eq!(c.start_at, "now");
-        assert_eq!(c.max_spool_bytes, 1_073_741_824);
+        let got = (
+            c.enabled,
+            c.target.as_str(),
+            c.batch_max,
+            c.flush_interval_ms,
+            c.start_at.as_str(),
+            c.max_spool_bytes,
+        );
+        let want = (false, "otlp", 512, 2000, "now", 1_073_741_824);
+        if got != want {
+            failures.push(format!(
+                "audit_export_config_defaults: got {got:?}, want {want:?}"
+            ));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn write_memory_safety_defaults() {
-        let c = QueryConfig::default();
-        assert_eq!(c.fanout_max_open_writers, 0, "0 = auto");
-        assert_eq!(c.fanout_buffer_budget, "0", "\"0\" = auto");
-        assert!(c.write_buffer_tracking, "tracking on by default");
-        assert!(!c.merge_target_streaming, "B2 off by default");
-        assert!(c.merge_cardinality_check, "cardinality check on by default");
-    }
-
-    /// A config file predating the write-memory-safety knobs still parses, and
-    /// the new fields fall back to their defaults (`#[serde(default)]`).
-    #[test]
-    fn write_memory_safety_knobs_are_back_compatible() {
-        let toml = r#"
-timeout_secs = 120
-max_query_memory = "512MB"
-"#;
-        let c: QueryConfig = toml::from_str(toml).expect("old config still parses");
-        assert_eq!(c.fanout_max_open_writers, 0);
-        assert_eq!(c.fanout_buffer_budget, "0");
-        assert!(c.write_buffer_tracking);
-        // Explicit overrides round-trip.
-        let toml = r#"
-fanout_max_open_writers = 32
-fanout_buffer_budget = "256MB"
-write_buffer_tracking = false
-"#;
-        let c: QueryConfig = toml::from_str(toml).expect("overrides parse");
-        assert_eq!(c.fanout_max_open_writers, 32);
-        assert_eq!(c.fanout_buffer_budget, "256MB");
-        assert!(!c.write_buffer_tracking);
+    fn query_write_knob_defaults_table() {
+        // (label, toml, want (fanout_max_open_writers, fanout_buffer_budget, write_buffer_tracking))
+        // A config file predating the write-memory-safety knobs still parses,
+        // and the new fields fall back to their defaults (`#[serde(default)]`).
+        let cases: Vec<(&str, Option<&str>, (usize, &str, bool))> = vec![
+            ("write_memory_safety_defaults", None, (0, "0", true)),
+            (
+                "write_memory_safety_knobs_are_back_compatible (old config)",
+                Some("timeout_secs = 120\nmax_query_memory = \"512MB\"\n"),
+                (0, "0", true),
+            ),
+            (
+                "write_memory_safety_knobs_are_back_compatible (overrides)",
+                Some(
+                    "fanout_max_open_writers = 32\nfanout_buffer_budget = \"256MB\"\nwrite_buffer_tracking = false\n",
+                ),
+                (32, "256MB", false),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, toml_src, want) in cases {
+            let c: QueryConfig = match toml_src {
+                None => QueryConfig::default(),
+                Some(s) => toml::from_str(s).expect("config parses"),
+            };
+            let got = (
+                c.fanout_max_open_writers,
+                c.fanout_buffer_budget.as_str(),
+                c.write_buffer_tracking,
+            );
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if toml_src.is_none() {
+                // B2 off, cardinality check on by default.
+                if c.merge_target_streaming {
+                    failures.push(format!("{label}: merge_target_streaming must be off"));
+                }
+                if !c.merge_cardinality_check {
+                    failures.push(format!("{label}: merge_cardinality_check must be on"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

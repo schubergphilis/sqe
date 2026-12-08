@@ -584,35 +584,58 @@ mod tests {
     }
 
     #[test]
-    fn test_is_idle_returns_false_immediately() {
-        let session = make_session();
-        // 15-minute idle timeout: a fresh session should not be idle
-        assert!(!session.is_idle(std::time::Duration::from_secs(900)));
-    }
-
-    #[test]
-    fn test_is_idle_returns_true_after_timeout() {
-        let mut session = make_session();
-        // Simulate last activity 20 minutes ago
-        session.last_activity = Utc::now() - Duration::seconds(1200);
-        // 15-minute (900s) idle timeout - session should be idle
-        assert!(session.is_idle(std::time::Duration::from_secs(900)));
-    }
-
-    #[test]
-    fn test_is_absolute_expired_returns_false_immediately() {
-        let session = make_session();
-        // 8-hour absolute timeout: a fresh session should not be expired
-        assert!(!session.is_absolute_expired(std::time::Duration::from_secs(28800)));
-    }
-
-    #[test]
-    fn test_is_absolute_expired_returns_true_after_timeout() {
-        let mut session = make_session();
-        // Simulate session created 9 hours ago
-        session.created_at = Utc::now() - Duration::hours(9);
-        // 8-hour (28800s) absolute timeout: session should be expired
-        assert!(session.is_absolute_expired(std::time::Duration::from_secs(28800)));
+    fn idle_and_absolute_expiry_table() {
+        let idle = |s: &Session| s.is_idle(std::time::Duration::from_secs(900));
+        let expired = |s: &Session| s.is_absolute_expired(std::time::Duration::from_secs(28800));
+        type Setup = fn(&mut Session);
+        type Check = fn(&Session) -> bool;
+        // (label, setup, check, want)
+        let cases: Vec<(&str, Setup, Check, bool)> = vec![
+            (
+                // 15-minute idle timeout: a fresh session should not be idle.
+                "test_is_idle_returns_false_immediately",
+                |_| {},
+                idle,
+                false,
+            ),
+            (
+                // Last activity 20 minutes ago against a 900s timeout.
+                "test_is_idle_returns_true_after_timeout",
+                |s| s.last_activity = Utc::now() - Duration::seconds(1200),
+                idle,
+                true,
+            ),
+            (
+                // 10 minutes ago against 900s: still active.
+                "test_active_session_survives_idle_timeout",
+                |s| s.last_activity = Utc::now() - Duration::seconds(600),
+                idle,
+                false,
+            ),
+            (
+                // 8-hour absolute timeout: a fresh session should not be expired.
+                "test_is_absolute_expired_returns_false_immediately",
+                |_| {},
+                expired,
+                false,
+            ),
+            (
+                // Created 9 hours ago against 28800s.
+                "test_is_absolute_expired_returns_true_after_timeout",
+                |s| s.created_at = Utc::now() - Duration::hours(9),
+                expired,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, setup, check, want) in cases {
+            let mut session = make_session();
+            setup(&mut session);
+            if check(&session) != want {
+                failures.push(format!("{label}: want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -637,15 +660,6 @@ mod tests {
         // Touch should not reset created_at
         session.touch();
         assert!(session.is_absolute_expired(std::time::Duration::from_secs(28800)));
-    }
-
-    #[test]
-    fn test_active_session_survives_idle_timeout() {
-        let mut session = make_session();
-        // Simulate last activity 10 minutes ago
-        session.last_activity = Utc::now() - Duration::seconds(600);
-        // 15-minute (900s) idle timeout: session is still active
-        assert!(!session.is_idle(std::time::Duration::from_secs(900)));
     }
 
     #[test]
@@ -729,23 +743,33 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_authority_defaults_to_false() {
-        let session = make_session();
-        assert!(!session.has_maintenance_authority());
-    }
-
-    #[test]
-    fn with_maintenance_authority_true_is_reported_by_accessor() {
-        let session = make_session().with_maintenance_authority(true);
-        assert!(session.has_maintenance_authority());
-    }
-
-    #[test]
-    fn with_maintenance_authority_false_is_reported_by_accessor() {
-        let session = make_session()
-            .with_maintenance_authority(true)
-            .with_maintenance_authority(false);
-        assert!(!session.has_maintenance_authority());
+    fn maintenance_authority_table() {
+        // (label, session, want)
+        let cases: Vec<(&str, Session, bool)> = vec![
+            (
+                "maintenance_authority_defaults_to_false",
+                make_session(),
+                false,
+            ),
+            (
+                "with_maintenance_authority_true_is_reported_by_accessor",
+                make_session().with_maintenance_authority(true),
+                true,
+            ),
+            (
+                "with_maintenance_authority_false_is_reported_by_accessor",
+                make_session()
+                    .with_maintenance_authority(true)
+                    .with_maintenance_authority(false),
+                false,
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .iter()
+            .filter(|(_, s, want)| s.has_maintenance_authority() != *want)
+            .map(|(label, _, want)| format!("{label}: want {want}"))
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

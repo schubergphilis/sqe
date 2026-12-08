@@ -418,28 +418,74 @@ mod tests {
     // --- Issue #16: Debug never leaks secret material ---
 
     #[test]
-    fn bearer_debug_does_not_leak_token() {
-        let s = Secret::Bearer {
-            token: "ey-very-secret-jwt".to_string(),
-        };
-        let d = format!("{:?}", s);
-        assert!(!d.contains("ey-very-secret-jwt"), "leaked: {d}");
-        assert!(d.contains("<set>"), "presence sentinel missing: {d}");
-        assert!(d.contains("Bearer"), "variant tag missing: {d}");
-    }
-
-    #[test]
-    fn oauth2_debug_does_not_leak_client_secret() {
-        let s = Secret::OAuth2 {
-            client_id: Some("sp-client".to_string()),
-            client_secret: "very-secret-client-value".to_string(),
-            token_url: Some("https://idp.example.com/token".to_string()),
-            scope: Some("all-apis".to_string()),
-        };
-        let d = format!("{:?}", s);
-        assert!(!d.contains("very-secret-client-value"), "leaked: {d}");
-        assert!(d.contains("<set>") && d.contains("sp-client"), "{d}");
-        assert_eq!(s.type_name(), "oauth2");
+    fn secret_debug_redacts_table() {
+        // (label, secret, text that must not appear, text that must appear)
+        let cases: Vec<(&str, Secret, &[&str], &[&str])> = vec![
+            (
+                "bearer_debug_does_not_leak_token",
+                Secret::Bearer {
+                    token: "ey-very-secret-jwt".to_string(),
+                },
+                &["ey-very-secret-jwt"],
+                // Presence sentinel and variant tag.
+                &["<set>", "Bearer"],
+            ),
+            (
+                "oauth2_debug_does_not_leak_client_secret",
+                Secret::OAuth2 {
+                    client_id: Some("sp-client".to_string()),
+                    client_secret: "very-secret-client-value".to_string(),
+                    token_url: Some("https://idp.example.com/token".to_string()),
+                    scope: Some("all-apis".to_string()),
+                },
+                &["very-secret-client-value"],
+                &["<set>", "sp-client"],
+            ),
+            (
+                "basic_debug_does_not_leak_password",
+                Secret::Basic {
+                    username: "alice".to_string(),
+                    password: "hunter2-very-private".to_string(), // gitleaks:allow (test fixture)
+                },
+                &["hunter2-very-private"],
+                // Username appears (not a secret).
+                &["alice"],
+            ),
+            (
+                "aws_debug_redacts_credentials_but_keeps_region",
+                Secret::Aws {
+                    // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- synthetic EXAMPLE key id, test fixture
+                    access_key: Some("AKIAEXAMPLEXXXXXXXXX".to_string()),
+                    secret_key: Some("supersecret-key-value".to_string()),
+                    session_token: Some("session-token-payload".to_string()),
+                    region: Some("eu-central-1".to_string()),
+                    profile: Some("prod".to_string()),
+                },
+                &[
+                    // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- synthetic EXAMPLE key id, asserting it is redacted
+                    "AKIAEXAMPLEXXXXXXXXX",
+                    "supersecret-key-value",
+                    "session-token-payload",
+                ],
+                // Non-credential fields are still useful for diagnostics.
+                &["eu-central-1", "prod"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, secret, hidden, visible) in cases {
+            let d = format!("{secret:?}");
+            for h in hidden {
+                if d.contains(h) {
+                    failures.push(format!("{label}: leaked {h:?}: {d}"));
+                }
+            }
+            for v in visible {
+                if !d.contains(v) {
+                    failures.push(format!("{label}: missing {v:?}: {d}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -451,50 +497,10 @@ mod tests {
             scope: None,
         };
         let json = serde_json::to_string(&s).expect("serialize");
+        assert_eq!(s.type_name(), "oauth2");
         assert!(json.contains(r#""kind":"oauth2""#), "{json}");
         let back: Secret = serde_json::from_str(&json).expect("deserialize");
         assert!(matches!(back, Secret::OAuth2 { .. }));
-    }
-
-    #[test]
-    fn aws_debug_redacts_credentials_but_keeps_region() {
-        let s = Secret::Aws {
-            // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- synthetic EXAMPLE key id, test fixture
-            access_key: Some("AKIAEXAMPLEXXXXXXXXX".to_string()),
-            secret_key: Some("supersecret-key-value".to_string()),
-            session_token: Some("session-token-payload".to_string()),
-            region: Some("eu-central-1".to_string()),
-            profile: Some("prod".to_string()),
-        };
-        let d = format!("{:?}", s);
-        assert!(
-            // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- synthetic EXAMPLE key id, asserting it is redacted
-            !d.contains("AKIAEXAMPLEXXXXXXXXX"),
-            "access_key leaked: {d}"
-        );
-        assert!(
-            !d.contains("supersecret-key-value"),
-            "secret_key leaked: {d}"
-        );
-        assert!(
-            !d.contains("session-token-payload"),
-            "session_token leaked: {d}"
-        );
-        // Non-credential fields are still useful for diagnostics.
-        assert!(d.contains("eu-central-1"), "region missing: {d}");
-        assert!(d.contains("prod"), "profile missing: {d}");
-    }
-
-    #[test]
-    fn basic_debug_does_not_leak_password() {
-        let s = Secret::Basic {
-            username: "alice".to_string(),
-            password: "hunter2-very-private".to_string(), // gitleaks:allow (test fixture)
-        };
-        let d = format!("{:?}", s);
-        assert!(!d.contains("hunter2-very-private"), "password leaked: {d}");
-        // Username appears (not a secret).
-        assert!(d.contains("alice"), "username missing: {d}");
     }
 
     #[test]
@@ -555,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn error_conversion_preserves_classifier_for_already_exists() {
+    fn secret_store_error_conversion_table() {
         // AlreadyExists must convert into a `SqeError::Catalog` whose
         // string contains the right phrase so `error_code()` still classifies
         // it as DuplicateTable (issue #12 alignment).
@@ -566,10 +572,6 @@ mod tests {
             }
             other => panic!("expected SqeError::Catalog, got: {other:?}"),
         }
-    }
-
-    #[test]
-    fn error_conversion_routes_poisoned_to_internal() {
         let err: crate::error::SqeError = SecretStoreError::Poisoned.into();
         assert!(matches!(err, crate::error::SqeError::Internal(_)));
     }

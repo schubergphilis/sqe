@@ -312,54 +312,86 @@ mod tests {
     }
 
     #[test]
-    fn unset_identity_is_never_checked() {
-        assert!(errors(&config(None, false, PolicyEngine::Passthrough)).is_empty());
-    }
-
-    #[test]
-    fn identity_on_ranger_with_scoped_keys_is_accepted() {
-        assert!(errors(&config(Some(identity()), true, PolicyEngine::Ranger)).is_empty());
-    }
-
-    #[test]
-    fn identity_refuses_other_modes() {
-        let errs = errors(&config(
-            Some(CatalogAuthConfig::SessionBearer),
-            true,
-            PolicyEngine::Ranger,
-        ));
-        assert!(
-            errs.iter().any(|e| e.contains("client_credentials")),
-            "{errs:?}"
-        );
-    }
-
-    #[test]
-    fn identity_needs_vended_credentials() {
-        let errs = errors(&config(Some(identity()), false, PolicyEngine::Ranger));
-        assert!(
-            errs.iter()
-                .any(|e| e.contains("require_vended_credentials")),
-            "{errs:?}"
-        );
-    }
-
-    #[test]
-    fn identity_refuses_passthrough_and_in_memory_policy() {
-        for engine in [PolicyEngine::Passthrough, PolicyEngine::InMemory] {
-            let errs = errors(&config(Some(identity()), true, engine));
-            assert!(errs.iter().any(|e| e.contains("policy.engine")), "{errs:?}");
+    fn identity_validation_table() {
+        // (label, credentials, vended, engine, catalog_scoped, expected error substring)
+        let cases: Vec<(
+            &str,
+            Option<CatalogAuthConfig>,
+            bool,
+            PolicyEngine,
+            bool,
+            Option<&str>,
+        )> = vec![
+            (
+                "unset_identity_is_never_checked",
+                None,
+                false,
+                PolicyEngine::Passthrough,
+                true,
+                None,
+            ),
+            (
+                "identity_on_ranger_with_scoped_keys_is_accepted",
+                Some(identity()),
+                true,
+                PolicyEngine::Ranger,
+                true,
+                None,
+            ),
+            (
+                "identity_refuses_other_modes",
+                Some(CatalogAuthConfig::SessionBearer),
+                true,
+                PolicyEngine::Ranger,
+                true,
+                Some("client_credentials"),
+            ),
+            (
+                "identity_needs_vended_credentials",
+                Some(identity()),
+                false,
+                PolicyEngine::Ranger,
+                true,
+                Some("require_vended_credentials"),
+            ),
+            (
+                "identity_refuses_passthrough_and_in_memory_policy (passthrough)",
+                Some(identity()),
+                true,
+                PolicyEngine::Passthrough,
+                true,
+                Some("policy.engine"),
+            ),
+            (
+                "identity_refuses_passthrough_and_in_memory_policy (in_memory)",
+                Some(identity()),
+                true,
+                PolicyEngine::InMemory,
+                true,
+                Some("policy.engine"),
+            ),
+            (
+                "identity_needs_catalog_scoped_ranger_keys",
+                Some(identity()),
+                true,
+                PolicyEngine::Ranger,
+                false,
+                Some("catalog_scoped"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, creds, vended, engine, scoped, expect) in cases {
+            let mut cfg = config(creds, vended, engine);
+            cfg.policy.ranger.catalog_scoped = scoped;
+            let errs = errors(&cfg);
+            match expect {
+                None if !errs.is_empty() => failures.push(format!("{label}: {errs:?}")),
+                Some(s) if !errs.iter().any(|e| e.contains(s)) => {
+                    failures.push(format!("{label}: want {s:?}, got {errs:?}"))
+                }
+                _ => {}
+            }
         }
-    }
-
-    #[test]
-    fn identity_needs_catalog_scoped_ranger_keys() {
-        let mut cfg = config(Some(identity()), true, PolicyEngine::Ranger);
-        cfg.policy.ranger.catalog_scoped = false;
-        let errs = errors(&cfg);
-        assert!(
-            errs.iter().any(|e| e.contains("catalog_scoped")),
-            "{errs:?}"
-        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

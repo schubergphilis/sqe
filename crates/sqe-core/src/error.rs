@@ -1667,21 +1667,55 @@ mod tests {
     // --- Issue #12: transient catalog failures (5xx, network, circuit) ---
 
     #[test]
-    fn classify_catalog_503_is_unavailable_not_internal() {
-        let err = SqeError::Catalog("Polaris returned 503 Service Unavailable".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::CatalogUnavailable);
-    }
-
-    #[test]
-    fn classify_catalog_502_bad_gateway_is_unavailable() {
-        let err = SqeError::Catalog("HTTP 502 Bad Gateway from upstream".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::CatalogUnavailable);
-    }
-
-    #[test]
-    fn classify_catalog_504_gateway_timeout_is_unavailable() {
-        let err = SqeError::Catalog("HTTP 504 Gateway Timeout".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::CatalogUnavailable);
+    fn classify_catalog_text_table() {
+        use SqeErrorCode::{CatalogUnavailable, CircuitBreakerOpen, TableNotFound};
+        // (label, catalog message, want)
+        let cases: [(&str, &str, SqeErrorCode); 7] = [
+            (
+                "classify_catalog_503_is_unavailable_not_internal",
+                "Polaris returned 503 Service Unavailable",
+                CatalogUnavailable,
+            ),
+            (
+                "classify_catalog_502_bad_gateway_is_unavailable",
+                "HTTP 502 Bad Gateway from upstream",
+                CatalogUnavailable,
+            ),
+            (
+                "classify_catalog_504_gateway_timeout_is_unavailable",
+                "HTTP 504 Gateway Timeout",
+                CatalogUnavailable,
+            ),
+            (
+                "classify_catalog_connection_refused_is_unavailable",
+                "Failed to send request: connection refused (os error 61)",
+                CatalogUnavailable,
+            ),
+            (
+                "classify_catalog_dns_failure_is_unavailable",
+                "dns lookup failed: NXDOMAIN",
+                CatalogUnavailable,
+            ),
+            (
+                "classify_catalog_circuit_breaker_open",
+                "circuit breaker open for polaris-rest",
+                CircuitBreakerOpen,
+            ),
+            (
+                // The transient checks must not steal genuine 404s.
+                "classify_catalog_genuine_404_still_not_found",
+                "Failed to load: HTTP 404 Not Found",
+                TableNotFound,
+            ),
+        ];
+        let failures: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(label, msg, want)| {
+                let got = SqeError::Catalog(msg.to_string()).error_code();
+                (got != want).then(|| format!("{label}: {msg:?} -> {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Review 300: a transport timeout underneath an otherwise unclassifiable
@@ -1713,32 +1747,6 @@ mod tests {
         let io = std::io::Error::other("bad json");
         let err = SqeError::catalog_src("Failed to parse view response", Outer(io));
         assert_eq!(err.error_code(), SqeErrorCode::CatalogError);
-    }
-
-    #[test]
-    fn classify_catalog_connection_refused_is_unavailable() {
-        let err =
-            SqeError::Catalog("Failed to send request: connection refused (os error 61)".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::CatalogUnavailable);
-    }
-
-    #[test]
-    fn classify_catalog_dns_failure_is_unavailable() {
-        let err = SqeError::Catalog("dns lookup failed: NXDOMAIN".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::CatalogUnavailable);
-    }
-
-    #[test]
-    fn classify_catalog_circuit_breaker_open() {
-        let err = SqeError::Catalog("circuit breaker open for polaris-rest".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::CircuitBreakerOpen);
-    }
-
-    #[test]
-    fn classify_catalog_genuine_404_still_not_found() {
-        // The new transient checks must not steal genuine 404s.
-        let err = SqeError::Catalog("Failed to load: HTTP 404 Not Found".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::TableNotFound);
     }
 
     #[test]
@@ -1862,72 +1870,76 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     #[test]
-    fn catalog_http_401_is_authentication_failed() {
-        let err = SqeError::CatalogHttp {
-            status: 401,
-            op: CatalogOp::LoadTable,
+    fn http_status_variant_to_code_table() {
+        use SqeErrorCode::{
+            AccessDenied, AuthenticationFailed, CatalogUnavailable, DuplicateTable, TableNotFound,
+        };
+        let http = |status, op| SqeError::CatalogHttp {
+            status,
+            op,
             body: String::new(),
         };
-        assert_eq!(err.error_code(), SqeErrorCode::AuthenticationFailed);
-    }
-
-    #[test]
-    fn catalog_http_403_is_access_denied() {
-        let err = SqeError::CatalogHttp {
-            status: 403,
-            op: CatalogOp::CreateTable,
-            body: String::new(),
-        };
-        assert_eq!(err.error_code(), SqeErrorCode::AccessDenied);
-    }
-
-    #[test]
-    fn catalog_http_404_is_not_found() {
-        let err = SqeError::CatalogHttp {
-            status: 404,
-            op: CatalogOp::LoadTable,
-            body: String::new(),
-        };
-        assert!(err.is_not_found());
-        assert_eq!(err.error_code(), SqeErrorCode::TableNotFound);
-    }
-
-    #[test]
-    fn catalog_http_409_is_duplicate() {
-        let err = SqeError::CatalogHttp {
-            status: 409,
-            op: CatalogOp::CreateTable,
-            body: String::new(),
-        };
-        assert_eq!(err.error_code(), SqeErrorCode::DuplicateTable);
-    }
-
-    #[test]
-    fn catalog_http_503_is_unavailable() {
-        let err = SqeError::CatalogHttp {
-            status: 503,
-            op: CatalogOp::ListTables,
-            body: String::new(),
-        };
-        assert_eq!(err.error_code(), SqeErrorCode::CatalogUnavailable);
-    }
-
-    #[test]
-    fn execution_auth_401_is_authentication_failed() {
-        let err = SqeError::ExecutionAuth {
-            status: 401,
-            body: "token expired".to_string(),
-        };
-        assert_eq!(err.error_code(), SqeErrorCode::AuthenticationFailed);
-    }
-
-    #[test]
-    fn execution_auth_403_is_access_denied() {
-        let err = SqeError::ExecutionAuth {
-            status: 403,
-            body: String::new(),
-        };
-        assert_eq!(err.error_code(), SqeErrorCode::AccessDenied);
+        // (label, error, want code, want is_not_found)
+        let cases: Vec<(&str, SqeError, SqeErrorCode, bool)> = vec![
+            (
+                "catalog_http_401_is_authentication_failed",
+                http(401, CatalogOp::LoadTable),
+                AuthenticationFailed,
+                false,
+            ),
+            (
+                "catalog_http_403_is_access_denied",
+                http(403, CatalogOp::CreateTable),
+                AccessDenied,
+                false,
+            ),
+            (
+                "catalog_http_404_is_not_found",
+                http(404, CatalogOp::LoadTable),
+                TableNotFound,
+                true,
+            ),
+            (
+                "catalog_http_409_is_duplicate",
+                http(409, CatalogOp::CreateTable),
+                DuplicateTable,
+                false,
+            ),
+            (
+                "catalog_http_503_is_unavailable",
+                http(503, CatalogOp::ListTables),
+                CatalogUnavailable,
+                false,
+            ),
+            (
+                "execution_auth_401_is_authentication_failed",
+                SqeError::ExecutionAuth {
+                    status: 401,
+                    body: "token expired".to_string(),
+                },
+                AuthenticationFailed,
+                false,
+            ),
+            (
+                "execution_auth_403_is_access_denied",
+                SqeError::ExecutionAuth {
+                    status: 403,
+                    body: String::new(),
+                },
+                AccessDenied,
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, err, want, not_found) in cases {
+            if err.error_code() != want {
+                failures.push(format!("{label}: {:?}, want {want:?}", err.error_code()));
+            }
+            if not_found && !err.is_not_found() {
+                failures.push(format!("{label}: is_not_found() is false"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
