@@ -88,7 +88,7 @@ parquet-geospatial = "60.1"
 # Planar geometry for the ST_* functions (sqe-geo). `wkb` and `geo-traits`
 # are already in the graph via parquet-geospatial. `geo` without its default
 # features: no triangulation (earcut, spade) and no rayon threads.
-geo = { version = "0.33", default-features = false }
+geo = { version = "0.34", default-features = false }
 geo-traits = "0.3"
 geo-types = "0.7"
 wkb = "0.9"
