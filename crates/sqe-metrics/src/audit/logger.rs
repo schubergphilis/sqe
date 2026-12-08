@@ -1681,46 +1681,70 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_entry_serialization() {
-        let entry = test_entry();
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("\"username\":\"test\""));
-        assert!(json.contains("\"query_hash\":"));
-        assert!(json.contains("\"session_id\":\"sess-123\""));
-    }
+    fn audit_entry_serialization_table() {
+        let mut omits_none = test_entry();
+        omits_none.query_text = None;
+        omits_none.client_ip = None;
+        omits_none.session_id = None;
+        let mut policy_fields = test_entry();
+        policy_fields.row_filters_applied = 2;
+        policy_fields.columns_masked = vec!["salary".to_string(), "ssn".to_string()];
+        policy_fields.columns_restricted = vec!["notes".to_string()];
+        policy_fields.policy_denied = false;
+        let mut policy_denied = test_entry();
+        policy_denied.policy_denied = true;
 
-    #[test]
-    fn test_audit_entry_omits_none_fields() {
-        let mut entry = test_entry();
-        entry.query_text = None;
-        entry.client_ip = None;
-        entry.session_id = None;
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(!json.contains("query_text"));
-        assert!(!json.contains("client_ip"));
-        assert!(!json.contains("session_id"));
-    }
-
-    #[test]
-    fn test_audit_entry_policy_fields_serialize() {
-        let mut entry = test_entry();
-        entry.row_filters_applied = 2;
-        entry.columns_masked = vec!["salary".to_string(), "ssn".to_string()];
-        entry.columns_restricted = vec!["notes".to_string()];
-        entry.policy_denied = false;
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("\"row_filters_applied\":2"));
-        assert!(json.contains("\"columns_masked\":[\"salary\",\"ssn\"]"));
-        assert!(json.contains("\"columns_restricted\":[\"notes\"]"));
-        assert!(json.contains("\"policy_denied\":false"));
-    }
-
-    #[test]
-    fn test_audit_entry_policy_denied_serialize() {
-        let mut entry = test_entry();
-        entry.policy_denied = true;
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("\"policy_denied\":true"));
+        // (label, entry, substrings the JSON must hold, substrings it must not)
+        let cases: Vec<(&str, AuditEntry, Vec<&str>, Vec<&str>)> = vec![
+            (
+                "test_audit_entry_serialization",
+                test_entry(),
+                vec![
+                    "\"username\":\"test\"",
+                    "\"query_hash\":",
+                    "\"session_id\":\"sess-123\"",
+                ],
+                vec![],
+            ),
+            (
+                "test_audit_entry_omits_none_fields",
+                omits_none,
+                vec![],
+                vec!["query_text", "client_ip", "session_id"],
+            ),
+            (
+                "test_audit_entry_policy_fields_serialize",
+                policy_fields,
+                vec![
+                    "\"row_filters_applied\":2",
+                    "\"columns_masked\":[\"salary\",\"ssn\"]",
+                    "\"columns_restricted\":[\"notes\"]",
+                    "\"policy_denied\":false",
+                ],
+                vec![],
+            ),
+            (
+                "test_audit_entry_policy_denied_serialize",
+                policy_denied,
+                vec!["\"policy_denied\":true"],
+                vec![],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, entry, present, absent) in cases {
+            let json = serde_json::to_string(&entry).unwrap();
+            for needle in present {
+                if !json.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {json}"));
+                }
+            }
+            for needle in absent {
+                if json.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} must not appear in {json}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1744,17 +1768,31 @@ mod tests {
     }
 
     #[test]
-    fn test_query_hash_normalises() {
-        let h1 = query_hash("select  1  from   t");
-        let h2 = query_hash("SELECT 1 FROM T");
-        assert_eq!(h1, h2, "Hashes should match after normalisation");
-    }
-
-    #[test]
-    fn test_query_hash_differs_for_different_sql() {
-        let h1 = query_hash("SELECT 1");
-        let h2 = query_hash("SELECT 2");
-        assert_ne!(h1, h2);
+    fn query_hash_table() {
+        // (label, sql a, sql b, want equal hashes)
+        let cases = [
+            // Hashes should match after normalisation.
+            (
+                "test_query_hash_normalises",
+                "select  1  from   t",
+                "SELECT 1 FROM T",
+                true,
+            ),
+            (
+                "test_query_hash_differs_for_different_sql",
+                "SELECT 1",
+                "SELECT 2",
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, a, b, want_equal) in cases {
+            let (h1, h2) = (query_hash(a), query_hash(b));
+            if (h1 == h2) != want_equal {
+                failures.push(format!("{label}: {h1} vs {h2}, want equal = {want_equal}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// #812: one query shape, one fingerprint, whatever its values.
@@ -1771,88 +1809,87 @@ mod tests {
     }
 
     #[test]
-    fn test_file_logger_writes() {
-        let (_dir, path) = fresh_audit_path("sqe-audit-test.jsonl");
-        let path_str = path.to_str().unwrap();
+    fn file_logger_flush_table() {
+        // (label, number of entries logged before the flush)
+        let cases = [
+            ("test_file_logger_writes", 1usize),
+            // All entries are visible after flush.
+            ("test_flush_blocks_until_written", 50),
+        ];
+        let mut failures = Vec::new();
+        for (label, n) in cases {
+            let (_dir, path) = fresh_audit_path("sqe-audit-test.jsonl");
+            let logger = AuditLogger::new(path.to_str().unwrap()).unwrap();
+            for _ in 0..n {
+                logger.log(&test_entry());
+            }
+            logger.flush();
 
-        let logger = AuditLogger::new(path_str).unwrap();
-        logger.log(&test_entry());
-        logger.flush();
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 1, "exactly one entry written, got: {content}");
-        assert!(lines[0].contains("\"username\":\"test\""));
-        assert!(lines[0].contains("query_hash"));
-    }
-
-    #[test]
-    fn test_flush_blocks_until_written() {
-        let (_dir, path) = fresh_audit_path("sqe-audit-flush-test.jsonl");
-        let path_str = path.to_str().unwrap();
-
-        let logger = AuditLogger::new(path_str).unwrap();
-        for _ in 0..50 {
-            logger.log(&test_entry());
+            let content = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = content.lines().collect();
+            if lines.len() != n {
+                failures.push(format!(
+                    "{label}: got {} entries, want {n}: {content}",
+                    lines.len()
+                ));
+            }
+            if n == 1
+                && !(lines[0].contains("\"username\":\"test\"") && lines[0].contains("query_hash"))
+            {
+                failures.push(format!(
+                    "{label}: entry lacks username/query_hash: {content}"
+                ));
+            }
         }
-        logger.flush();
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines = content.lines().count();
-        assert_eq!(lines, 50, "all entries visible after flush");
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn test_audit_log_does_not_contain_create_secret_literal() {
-        let (_dir, path) = fresh_audit_path("sqe-audit-secret-test.jsonl");
-        let path_str = path.to_str().unwrap();
+    fn written_log_redaction_table() {
+        // (label, statement type, query text, secret that must not reach the
+        // file, marker that must)
+        let cases = [
+            (
+                "test_audit_log_does_not_contain_create_secret_literal",
+                "create_secret",
+                "CREATE SECRET prod_token (TYPE bearer, TOKEN 'eyJSECRETJWTPAYLOAD')",
+                "eyJSECRETJWTPAYLOAD",
+                "[REDACTED]",
+            ),
+            (
+                "test_log_redacts_pii_in_written_file",
+                "query",
+                "SELECT * FROM users WHERE email = 'carol@example.com'",
+                "carol@example.com",
+                "[EMAIL]",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, statement_type, text, leaked, marker) in cases {
+            let (_dir, path) = fresh_audit_path("sqe-audit-redact-test.jsonl");
+            let logger = AuditLogger::new(path.to_str().unwrap()).unwrap();
+            let mut entry = test_entry();
+            entry.statement_type = statement_type.to_string();
+            entry.query_text = Some(text.to_string());
+            logger.log(&entry);
+            logger.flush();
 
-        let logger = AuditLogger::new(path_str).unwrap();
-        let mut entry = test_entry();
-        entry.statement_type = "create_secret".to_string();
-        entry.query_text =
-            Some("CREATE SECRET prod_token (TYPE bearer, TOKEN 'eyJSECRETJWTPAYLOAD')".to_string());
-        logger.log(&entry);
-        logger.flush();
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "exactly one entry must exist so the negative assertion below is meaningful, got: {content}"
-        );
-        assert!(
-            !content.contains("eyJSECRETJWTPAYLOAD"),
-            "secret literal leaked to audit log: {content}"
-        );
-        assert!(content.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn test_log_redacts_pii_in_written_file() {
-        let (_dir, path) = fresh_audit_path("sqe-audit-pii-test.jsonl");
-        let path_str = path.to_str().unwrap();
-
-        let logger = AuditLogger::new(path_str).unwrap();
-        let mut entry = test_entry();
-        entry.query_text =
-            Some("SELECT * FROM users WHERE email = 'carol@example.com'".to_string());
-        logger.log(&entry);
-        logger.flush();
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "exactly one entry must exist so the negative assertion below is meaningful, got: {content}"
-        );
-        assert!(
-            !content.contains("carol@example.com"),
-            "PII must not appear in audit log"
-        );
-        assert!(content.contains("[EMAIL]"));
+            let content = std::fs::read_to_string(&path).unwrap();
+            // Exactly one entry must exist so the negative assertion below is
+            // meaningful.
+            if content.lines().count() != 1 {
+                failures.push(format!("{label}: want exactly one entry, got: {content}"));
+            }
+            if content.contains(leaked) {
+                failures.push(format!(
+                    "{label}: {leaked:?} leaked to audit log: {content}"
+                ));
+            }
+            if !content.contains(marker) {
+                failures.push(format!("{label}: {marker:?} missing from {content}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Regression test for two defects fixed in this commit:

@@ -868,49 +868,62 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn start_at_now_fresh_cursor_no_backfill_then_ships_new() {
-        let dir = tempdir().unwrap();
-        let spool = dir.path().join("audit.jsonl");
-        let cursor_path = dir.path().join("audit.cursor");
+    async fn start_at_now_table() {
+        // (label, backlog seqs, seq appended after construction)
+        let cases: [(&str, &[u64], u64); 2] = [
+            // The "backlog" is seqs 1, 2, 3.
+            (
+                "start_at_now_fresh_cursor_no_backfill_then_ships_new",
+                &[1, 2, 3],
+                4,
+            ),
+            // Cold start over a spool holding only seq 0: that record is
+            // backlog and must not ship.
+            ("start_at_now_skips_a_lone_seq_zero_backlog", &[0], 1),
+        ];
+        let mut failures = Vec::new();
+        for (label, backlog, new_seq) in cases {
+            let dir = tempdir().unwrap();
+            let spool = dir.path().join("audit.jsonl");
+            let cursor_path = dir.path().join("audit.cursor");
+            write_spool(&spool, backlog);
 
-        // Pre-populate the spool with seqs 1, 2, 3 (the "backlog").
-        write_spool(&spool, &[1, 2, 3]);
+            let stub = StubExporter::new(false);
+            let mut shipper = make_shipper(
+                spool.clone(),
+                cursor_path.clone(),
+                stub.clone(),
+                10,
+                StartAt::Now,
+            );
 
-        let stub = StubExporter::new(false);
-        let mut shipper = make_shipper(
-            spool.clone(),
-            cursor_path.clone(),
-            stub.clone(),
-            10,
-            StartAt::Now,
-        );
+            // First pass: cursor was fresh + StartAt::Now, so the backlog is
+            // NOT shipped.
+            let o1 = shipper.ship_once().await;
+            if o1.failed || o1.shipped != 0 || !stub.shipped.lock().unwrap().is_empty() {
+                failures.push(format!(
+                    "{label}: first pass must not fail nor backfill (failed {}, shipped {})",
+                    o1.failed, o1.shipped
+                ));
+            }
 
-        // First pass: cursor was fresh + StartAt::Now, so the backlog is NOT shipped.
-        let o1 = shipper.ship_once().await;
-        assert!(!o1.failed, "ship_once should not fail");
-        assert_eq!(
-            o1.shipped, 0,
-            "StartAt::Now must not backfill existing records"
-        );
-        assert!(
-            stub.shipped.lock().unwrap().is_empty(),
-            "no records should be shipped on the first pass with StartAt::Now"
-        );
+            // Append a new record AFTER the shipper was constructed.
+            write_spool(&spool, &[new_seq]);
 
-        // Append a new record (seq 4) AFTER the shipper was constructed.
-        write_spool(&spool, &[4]);
-
-        // Second pass: only seq 4 (the new record) should be shipped.
-        let o2 = shipper.ship_once().await;
-        assert!(!o2.failed);
-        assert_eq!(
-            o2.shipped, 1,
-            "only the post-construction record should be shipped"
-        );
-        assert_eq!(o2.advanced_to, 4);
-
-        let seqs = stub.shipped.lock().unwrap().clone();
-        assert_eq!(seqs, vec![4], "seqs 1-3 must not be shipped; only seq 4");
+            // Second pass: only the new record should be shipped.
+            let o2 = shipper.ship_once().await;
+            if o2.failed || o2.shipped != 1 || o2.advanced_to != new_seq {
+                failures.push(format!(
+                    "{label}: second pass got failed {} shipped {} advanced_to {}, want shipped 1 advanced_to {new_seq}",
+                    o2.failed, o2.shipped, o2.advanced_to
+                ));
+            }
+            let seqs = stub.shipped.lock().unwrap().clone();
+            if seqs != vec![new_seq] {
+                failures.push(format!("{label}: shipped {seqs:?}, want only [{new_seq}]"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---------------------------------------------------------------------------
@@ -971,27 +984,6 @@ mod tests {
         let stub2 = StubExporter::new(false);
         let mut s2 = make_shipper(spool, cursor_path, stub2.clone(), 10, StartAt::Beginning);
         assert_eq!(s2.ship_once().await.shipped, 0, "restart must not reship");
-    }
-
-    /// Cold start with `StartAt::Now` over a spool holding only seq 0: that
-    /// record is backlog and must not ship.
-    #[tokio::test]
-    async fn start_at_now_skips_a_lone_seq_zero_backlog() {
-        let dir = tempdir().unwrap();
-        let spool = dir.path().join("audit.jsonl");
-        write_spool(&spool, &[0]);
-        let stub = StubExporter::new(false);
-        let mut s = make_shipper(
-            spool.clone(),
-            dir.path().join("c"),
-            stub.clone(),
-            10,
-            StartAt::Now,
-        );
-        assert_eq!(s.ship_once().await.shipped, 0);
-        write_spool(&spool, &[1]);
-        assert_eq!(s.ship_once().await.shipped, 1);
-        assert_eq!(*stub.shipped.lock().unwrap(), vec![1]);
     }
 
     // ---------------------------------------------------------------------------

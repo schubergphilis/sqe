@@ -147,22 +147,31 @@ mod tests {
     /// Construction smoke test: builds OtlpExporter with a dummy endpoint without
     /// panicking. No collector is started; delivery is proven by the Task 7 stub tests.
     #[tokio::test]
-    async fn otlp_exporter_constructs_without_panic() {
-        // Use a syntactically valid endpoint; connection is lazy so no network activity.
-        let exporter = OtlpExporter::new("http://localhost:4317");
-        assert!(
-            exporter.is_ok(),
-            "OtlpExporter::new should succeed: {exporter:?}"
-        );
-    }
-
-    /// An `https://` collector must be accepted. Without a TLS feature on
-    /// opentelemetry-otlp the build fails ("uses HTTPS but no TLS feature is
-    /// enabled") and the audit shipper silently never starts.
-    #[tokio::test]
-    async fn otlp_exporter_accepts_https_endpoint() {
-        let exporter = OtlpExporter::new("https://collector.example:4317");
-        assert!(exporter.is_ok(), "https endpoint must build: {exporter:?}");
+    async fn otlp_exporter_endpoint_table() {
+        let cases = [
+            // Use a syntactically valid endpoint; connection is lazy so no
+            // network activity.
+            (
+                "otlp_exporter_constructs_without_panic",
+                "http://localhost:4317",
+            ),
+            // An `https://` collector must be accepted. Without a TLS feature
+            // on opentelemetry-otlp the build fails ("uses HTTPS but no TLS
+            // feature is enabled") and the audit shipper silently never
+            // starts.
+            (
+                "otlp_exporter_accepts_https_endpoint",
+                "https://collector.example:4317",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, endpoint) in cases {
+            let exporter = OtlpExporter::new(endpoint);
+            if exporter.is_err() {
+                failures.push(format!("{label}: endpoint must build: {exporter:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Regression guard for MUST-FIX 1 (at-least-once guarantee).
