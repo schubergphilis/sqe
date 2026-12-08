@@ -199,7 +199,8 @@ impl PolarisGrantBackend {
             let text = super::response_body_or_unreadable(resp).await;
             // Log the raw Polaris body server-side only; it can name internal
             // roles/catalogs. Return a generic message to the client (AUTH-06).
-            warn!(http_status = %status, polaris_body = %text, "Polaris token fetch failed");
+            warn!(http_status = %status, "Polaris token fetch failed");
+            debug!(http_status = %status, polaris_body = %text, "Polaris token fetch failure response body");
             return Err(sqe_core::SqeError::Auth(format!(
                 "Polaris token fetch failed (HTTP {status})"
             )));

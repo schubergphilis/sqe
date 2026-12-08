@@ -101,7 +101,8 @@ impl OAuthClient {
                 .text()
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
-            warn!(status = %status, body = %body, "OAuth token endpoint rejected credentials");
+            warn!(status = %status, "OAuth token endpoint rejected credentials");
+            debug!(body = %body, "OAuth token endpoint rejection response body");
             return Err(sqe_core::SqeError::Auth(
                 "Authentication failed".to_string(),
             ));

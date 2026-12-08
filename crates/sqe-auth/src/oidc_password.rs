@@ -90,7 +90,8 @@ impl OidcPasswordClient {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, body = %body, "OIDC provider rejected credentials");
+            warn!(status = %status, "OIDC provider rejected credentials");
+            debug!(body = %body, "OIDC provider rejection response body");
             return Err(sqe_core::SqeError::Auth(
                 "Authentication failed".to_string(),
             ));
@@ -127,7 +128,8 @@ impl OidcPasswordClient {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, body = %body, "OIDC provider rejected token refresh");
+            warn!(status = %status, "OIDC provider rejected token refresh");
+            debug!(body = %body, "OIDC provider refresh rejection response body");
             return Err(sqe_core::SqeError::Auth(
                 "Authentication failed".to_string(),
             ));
@@ -364,5 +366,73 @@ mod tests {
             client.token_url,
             "http://localhost:8080/realms/test/protocol/openid-connect/token"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(src);
+            Ok(src.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    // #202
+    // An IdP rejection body must not reach warn-level logs; only debug carries it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn idp_rejection_body_not_in_warn_log() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/realms/test/protocol/openid-connect/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"error":"invalid_grant","error_description":"SECRET-MARKER"}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let mut config = test_config();
+        config.keycloak_url = server.uri();
+        let client = OidcPasswordClient::new(&config).unwrap();
+
+        let warn_buf = LogBuf::default();
+        let debug_buf = LogBuf::default();
+        let warn_sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(warn_buf.clone())
+            .finish();
+        let debug_sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(debug_buf.clone())
+            .finish();
+
+        {
+            let _guard = tracing::subscriber::set_default(warn_sub);
+            assert!(client.exchange_credentials("alice", "pw").await.is_err());
+        }
+        {
+            let _guard = tracing::subscriber::set_default(debug_sub);
+            assert!(client.exchange_credentials("alice", "pw").await.is_err());
+        }
+
+        let warn_log = String::from_utf8_lossy(&warn_buf.0.lock().unwrap()).to_string();
+        let debug_log = String::from_utf8_lossy(&debug_buf.0.lock().unwrap()).to_string();
+        assert!(warn_log.contains("rejected credentials"), "{warn_log}");
+        assert!(warn_log.contains("400"), "{warn_log}");
+        assert!(!warn_log.contains("SECRET-MARKER"), "{warn_log}");
+        assert!(debug_log.contains("SECRET-MARKER"), "{debug_log}");
     }
 }
