@@ -3440,52 +3440,70 @@ mod tests {
     }
 
     #[test]
-    fn keyless_with_only_the_prefix_list_is_quiet() {
-        let mut storage = keyless_storage();
-        storage.tvf.allowed_object_store_prefixes = vec!["s3://staging/ingest/".to_string()];
-        assert!(keyless_bypass_warnings(&storage).is_empty());
-    }
-
-    #[test]
-    fn keyless_with_allow_all_warns() {
-        let mut storage = keyless_storage();
-        storage.tvf.allow_all_object_stores = true;
-        let warnings = keyless_bypass_warnings(&storage);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        for needle in [
-            "allow_all_object_stores",
-            "--allow-all-buckets",
-            "AWS default credential chain",
-        ] {
-            assert!(warnings[0].contains(needle), "{needle}: {}", warnings[0]);
+    fn keyless_bypass_warnings_table() {
+        type Setup = fn(&mut sqe_core::config::StorageConfig);
+        // (label, setup, want warning count, substrings the first warning holds)
+        let cases: Vec<(&str, Setup, usize, Vec<&str>)> = vec![
+            (
+                "keyless_with_only_the_prefix_list_is_quiet",
+                |s| s.tvf.allowed_object_store_prefixes = vec!["s3://staging/ingest/".to_string()],
+                0,
+                vec![],
+            ),
+            (
+                "keyless_with_allow_all_warns",
+                |s| s.tvf.allow_all_object_stores = true,
+                1,
+                vec![
+                    "allow_all_object_stores",
+                    "--allow-all-buckets",
+                    "AWS default credential chain",
+                ],
+            ),
+            (
+                "keyless_with_admin_roles_warns_and_names_them",
+                |s| s.tvf.object_store_admin_roles = vec!["platform-admin".into(), "ops".into()],
+                1,
+                vec!["object_store_admin_roles (platform-admin, ops)"],
+            ),
+            (
+                "keyless_with_both_bypasses_warns_twice",
+                |s| {
+                    s.tvf.allow_all_object_stores = true;
+                    s.tvf.object_store_admin_roles = vec!["admin".into()];
+                },
+                2,
+                vec![],
+            ),
+            (
+                "a_static_key_silences_the_keyless_warning",
+                |s| {
+                    s.s3_access_key = "AKIAEXAMPLE".to_string();
+                    s.tvf.allow_all_object_stores = true;
+                    s.tvf.object_store_admin_roles = vec!["admin".into()];
+                },
+                0,
+                vec![],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, setup, want_count, needles) in cases {
+            let mut storage = keyless_storage();
+            setup(&mut storage);
+            let warnings = keyless_bypass_warnings(&storage);
+            if warnings.len() != want_count {
+                failures.push(format!(
+                    "{label}: got {warnings:?}, want {want_count} warnings"
+                ));
+                continue;
+            }
+            for needle in needles {
+                if !warnings[0].contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {}", warnings[0]));
+                }
+            }
         }
-    }
-
-    #[test]
-    fn keyless_with_admin_roles_warns_and_names_them() {
-        let mut storage = keyless_storage();
-        storage.tvf.object_store_admin_roles = vec!["platform-admin".into(), "ops".into()];
-        let warnings = keyless_bypass_warnings(&storage);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let expected = "object_store_admin_roles (platform-admin, ops)";
-        assert!(warnings[0].contains(expected), "{}", warnings[0]);
-    }
-
-    #[test]
-    fn keyless_with_both_bypasses_warns_twice() {
-        let mut storage = keyless_storage();
-        storage.tvf.allow_all_object_stores = true;
-        storage.tvf.object_store_admin_roles = vec!["admin".into()];
-        assert_eq!(keyless_bypass_warnings(&storage).len(), 2);
-    }
-
-    #[test]
-    fn a_static_key_silences_the_keyless_warning() {
-        let mut storage = keyless_storage();
-        storage.s3_access_key = "AKIAEXAMPLE".to_string();
-        storage.tvf.allow_all_object_stores = true;
-        storage.tvf.object_store_admin_roles = vec!["admin".into()];
-        assert!(keyless_bypass_warnings(&storage).is_empty());
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The AI portal's shape: a legacy `[catalog]` block on Polaris with
@@ -3951,34 +3969,53 @@ token_endpoint = "http://127.0.0.1:1/token"
     }
 
     #[test]
-    fn distributed_enabled_off_for_single_node_default() {
-        // #226 security guard: the default single-node config (empty
-        // worker_urls, empty worker_secret, opt-in off) must NOT enable the
-        // worker path, or it would accept unauthenticated heartbeats and route
-        // user bearer tokens to unknown workers.
-        let coord = coordinator_config_from("");
-        assert!(!distributed_enabled(&coord));
-    }
-
-    #[test]
-    fn distributed_enabled_on_for_static_worker_urls() {
-        let coord = coordinator_config_from("worker_urls = [\"http://w1:50052\"]");
-        assert!(distributed_enabled(&coord));
-    }
-
-    #[test]
-    fn distributed_enabled_on_for_heartbeat_discovery_via_secret() {
-        // Dynamic discovery: no static URLs, but a worker_secret is set, so
-        // heartbeats are authenticated and the registry must be wired (#226).
-        let coord = coordinator_config_from("worker_secret = \"hunter2\"");
-        assert!(coord.worker_urls.is_empty());
-        assert!(distributed_enabled(&coord));
-    }
-
-    #[test]
-    fn distributed_enabled_on_for_explicit_unauthenticated_opt_in() {
-        let coord = coordinator_config_from("allow_unauthenticated_workers = true");
-        assert!(distributed_enabled(&coord));
+    fn distributed_enabled_table() {
+        // (label, coordinator TOML, want enabled, want no static worker_urls)
+        let cases = [
+            // #226 security guard: the default single-node config (empty
+            // worker_urls, empty worker_secret, opt-in off) must NOT enable
+            // the worker path, or it would accept unauthenticated heartbeats
+            // and route user bearer tokens to unknown workers.
+            (
+                "distributed_enabled_off_for_single_node_default",
+                "",
+                false,
+                false,
+            ),
+            (
+                "distributed_enabled_on_for_static_worker_urls",
+                "worker_urls = [\"http://w1:50052\"]",
+                true,
+                false,
+            ),
+            // Dynamic discovery: no static URLs, but a worker_secret is set,
+            // so heartbeats are authenticated and the registry must be wired
+            // (#226).
+            (
+                "distributed_enabled_on_for_heartbeat_discovery_via_secret",
+                "worker_secret = \"hunter2\"",
+                true,
+                true,
+            ),
+            (
+                "distributed_enabled_on_for_explicit_unauthenticated_opt_in",
+                "allow_unauthenticated_workers = true",
+                true,
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, toml_src, want, want_no_urls) in cases {
+            let coord = coordinator_config_from(toml_src);
+            let got = distributed_enabled(&coord);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if want_no_urls && !coord.worker_urls.is_empty() {
+                failures.push(format!("{label}: worker_urls not empty"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
