@@ -572,183 +572,233 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_time_travel_passes_through() {
-        let (sql, specs) = extract_time_travel_spec("SELECT * FROM t").unwrap();
-        assert_eq!(sql, "SELECT * FROM t");
-        assert!(specs.is_empty());
+    fn extract_time_travel_spec_table() {
+        // (label, input, expected remaining SQL (None = not asserted),
+        //  expected (table, version) per clause)
+        let cases: Vec<(&str, &str, Option<&str>, Vec<(&str, VersionRef)>)> = vec![
+            (
+                "no_time_travel_passes_through",
+                "SELECT * FROM t",
+                Some("SELECT * FROM t"),
+                vec![],
+            ),
+            (
+                "extract_numeric_version",
+                "SELECT * FROM t FOR VERSION AS OF 12345",
+                Some("SELECT * FROM t"),
+                vec![("t", VersionRef::SnapshotId(12345))],
+            ),
+            (
+                "extract_named_ref",
+                "SELECT * FROM ns.t FOR VERSION AS OF 'feature_x'",
+                Some("SELECT * FROM ns.t"),
+                vec![("ns.t", VersionRef::Named("feature_x".to_string()))],
+            ),
+            (
+                "extract_with_join",
+                "SELECT * FROM a FOR VERSION AS OF 1 JOIN b ON a.id = b.id",
+                Some("SELECT * FROM a JOIN b ON a.id = b.id"),
+                vec![("a", VersionRef::SnapshotId(1))],
+            ),
+            (
+                "extract_multiple_refs",
+                "SELECT * FROM a FOR VERSION AS OF 'b1', t FOR VERSION AS OF 99",
+                None,
+                vec![
+                    ("a", VersionRef::Named("b1".to_string())),
+                    ("t", VersionRef::SnapshotId(99)),
+                ],
+            ),
+            (
+                "case_insensitive_match",
+                "SELECT * FROM t for version as of 42",
+                Some("SELECT * FROM t"),
+                vec![("t", VersionRef::SnapshotId(42))],
+            ),
+            // iceberg uses UNASSIGNED_SNAPSHOT_ID = -1; accept negatives at the parser.
+            (
+                "negative_snapshot_id",
+                "SELECT * FROM t FOR VERSION AS OF -1",
+                None,
+                vec![("t", VersionRef::SnapshotId(-1))],
+            ),
+            // --- FOR TIMESTAMP / SYSTEM_TIME AS OF (#5) ---
+            // Clause stripped so sqlparser can parse the remainder.
+            (
+                "extracts_for_timestamp_as_of_typed_literal",
+                "SELECT * FROM ns.t FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00'",
+                Some("SELECT * FROM ns.t"),
+                vec![(
+                    "ns.t",
+                    VersionRef::Timestamp("TIMESTAMP '2026-01-01 00:00:00'".to_string()),
+                )],
+            ),
+            (
+                "extracts_for_system_time_as_of_quoted_string",
+                "SELECT a FROM t FOR SYSTEM_TIME AS OF '2026-01-01' WHERE a > 1",
+                Some("SELECT a FROM t WHERE a > 1"),
+                vec![("t", VersionRef::Timestamp("'2026-01-01'".to_string()))],
+            ),
+            (
+                "extracts_for_timestamp_as_of_epoch_millis",
+                "SELECT * FROM t FOR TIMESTAMP AS OF 1700000000000",
+                None,
+                vec![("t", VersionRef::Timestamp("1700000000000".to_string()))],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want_sql, want_specs) in cases {
+            match extract_time_travel_spec(input) {
+                Err(e) => failures.push(format!("{label}: unexpected error {e}")),
+                Ok((sql, specs)) => {
+                    if let Some(want) = want_sql {
+                        if sql != want {
+                            failures.push(format!("{label}: sql got {sql:?}, want {want:?}"));
+                        }
+                    }
+                    let got: Vec<(&str, &VersionRef)> = specs
+                        .iter()
+                        .map(|s| (s.table.as_str(), &s.version))
+                        .collect();
+                    let want: Vec<(&str, &VersionRef)> =
+                        want_specs.iter().map(|(t, v)| (*t, v)).collect();
+                    if got != want {
+                        failures.push(format!("{label}: specs got {got:?}, want {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn extract_numeric_version() {
-        let input = "SELECT * FROM t FOR VERSION AS OF 12345";
-        let (sql, specs) = extract_time_travel_spec(input).unwrap();
-        assert_eq!(sql, "SELECT * FROM t");
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].table, "t");
-        assert_eq!(specs[0].version, VersionRef::SnapshotId(12345));
-    }
-
-    #[test]
-    fn extract_named_ref() {
-        let input = "SELECT * FROM ns.t FOR VERSION AS OF 'feature_x'";
-        let (sql, specs) = extract_time_travel_spec(input).unwrap();
-        assert_eq!(sql, "SELECT * FROM ns.t");
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].table, "ns.t");
-        assert_eq!(specs[0].version, VersionRef::Named("feature_x".to_string()));
-    }
-
-    #[test]
-    fn extract_with_join() {
-        let input = "SELECT * FROM a FOR VERSION AS OF 1 JOIN b ON a.id = b.id";
-        let (sql, specs) = extract_time_travel_spec(input).unwrap();
-        assert_eq!(sql, "SELECT * FROM a JOIN b ON a.id = b.id");
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].table, "a");
-        assert_eq!(specs[0].version, VersionRef::SnapshotId(1));
-    }
-
-    #[test]
-    fn extract_multiple_refs() {
-        let input = "SELECT * FROM a FOR VERSION AS OF 'b1', t FOR VERSION AS OF 99";
-        let (_sql, specs) = extract_time_travel_spec(input).unwrap();
-        assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0].version, VersionRef::Named("b1".to_string()));
-        assert_eq!(specs[1].version, VersionRef::SnapshotId(99));
-    }
-
-    #[test]
-    fn case_insensitive_match() {
-        let input = "SELECT * FROM t for version as of 42";
-        let (sql, specs) = extract_time_travel_spec(input).unwrap();
-        assert_eq!(sql, "SELECT * FROM t");
-        assert_eq!(specs[0].version, VersionRef::SnapshotId(42));
-    }
-
-    #[test]
-    fn reject_unterminated_string() {
-        let input = "SELECT * FROM t FOR VERSION AS OF 'oops";
-        assert!(extract_time_travel_spec(input).is_err());
-    }
-
-    #[test]
-    fn reject_missing_version_arg() {
-        let input = "SELECT * FROM t FOR VERSION AS OF ";
-        assert!(extract_time_travel_spec(input).is_err());
-    }
-
-    #[test]
-    fn negative_snapshot_id() {
-        // iceberg uses UNASSIGNED_SNAPSHOT_ID = -1; accept negatives at the parser.
-        let input = "SELECT * FROM t FOR VERSION AS OF -1";
-        let (_sql, specs) = extract_time_travel_spec(input).unwrap();
-        assert_eq!(specs[0].version, VersionRef::SnapshotId(-1));
+    fn extract_time_travel_spec_error_table() {
+        // (label, input, text the error must contain; "" = any error)
+        let cases = [
+            (
+                "reject_unterminated_string",
+                "SELECT * FROM t FOR VERSION AS OF 'oops",
+                "",
+            ),
+            (
+                "reject_missing_version_arg",
+                "SELECT * FROM t FOR VERSION AS OF ",
+                "",
+            ),
+            (
+                "timestamp_token_rejects_garbage",
+                "SELECT * FROM t FOR TIMESTAMP AS OF xyz",
+                "FOR TIMESTAMP AS OF",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            match extract_time_travel_spec(input) {
+                Err(e) if e.to_string().contains(want) => {}
+                other => failures.push(format!("{label}: got {other:?}, want Err({want:?})")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── Incremental scan clause (Phase G) ────────────────────────────────
 
     #[test]
-    fn no_incremental_passes_through() {
-        let (sql, specs) = extract_incremental_spec("SELECT * FROM t").unwrap();
-        assert_eq!(sql, "SELECT * FROM t");
-        assert!(specs.is_empty());
-    }
-
-    #[test]
-    fn extract_incremental_between_snapshots() {
-        let input = "SELECT * FROM ns.t FOR INCREMENTAL BETWEEN SNAPSHOT 100 AND SNAPSHOT 105";
-        let (sql, specs) = extract_incremental_spec(input).unwrap();
-        assert_eq!(sql, "SELECT * FROM ns.t");
-        assert_eq!(specs.len(), 1);
-        assert_eq!(
-            specs[0],
-            IncrementalSpec {
-                table: "ns.t".to_string(),
-                start: 100,
-                end: 105,
+    fn extract_incremental_spec_table() {
+        // (label, input, expected remaining SQL (None = not asserted),
+        //  expected specs)
+        let cases: Vec<(&str, &str, Option<&str>, Vec<IncrementalSpec>)> = vec![
+            (
+                "no_incremental_passes_through",
+                "SELECT * FROM t",
+                Some("SELECT * FROM t"),
+                vec![],
+            ),
+            (
+                "extract_incremental_between_snapshots",
+                "SELECT * FROM ns.t FOR INCREMENTAL BETWEEN SNAPSHOT 100 AND SNAPSHOT 105",
+                Some("SELECT * FROM ns.t"),
+                vec![IncrementalSpec {
+                    table: "ns.t".to_string(),
+                    start: 100,
+                    end: 105,
+                }],
+            ),
+            (
+                "extract_incremental_case_insensitive",
+                "select * from t for incremental between snapshot 1 and snapshot 2",
+                None,
+                vec![IncrementalSpec {
+                    table: "t".to_string(),
+                    start: 1,
+                    end: 2,
+                }],
+            ),
+            // Snapshot ids are random: the older snapshot may hold the larger id.
+            (
+                "incremental_accepts_a_numerically_descending_pair",
+                "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 102 AND SNAPSHOT 100",
+                None,
+                vec![IncrementalSpec {
+                    table: "t".to_string(),
+                    start: 102,
+                    end: 100,
+                }],
+            ),
+            // Equal start/end is a valid empty range (open-closed interval).
+            (
+                "incremental_allows_equal_snapshots",
+                "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 5 AND SNAPSHOT 5",
+                None,
+                vec![IncrementalSpec {
+                    table: "t".to_string(),
+                    start: 5,
+                    end: 5,
+                }],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want_sql, want_specs) in cases {
+            match extract_incremental_spec(input) {
+                Err(e) => failures.push(format!("{label}: unexpected error {e}")),
+                Ok((sql, specs)) => {
+                    if let Some(want) = want_sql {
+                        if sql != want {
+                            failures.push(format!("{label}: sql got {sql:?}, want {want:?}"));
+                        }
+                    }
+                    if specs != want_specs {
+                        failures.push(format!("{label}: specs got {specs:?}, want {want_specs:?}"));
+                    }
+                }
             }
-        );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn extract_incremental_case_insensitive() {
-        let input = "select * from t for incremental between snapshot 1 and snapshot 2";
-        let (_sql, specs) = extract_incremental_spec(input).unwrap();
-        assert_eq!(specs[0].start, 1);
-        assert_eq!(specs[0].end, 2);
-    }
-
-    #[test]
-    fn incremental_accepts_a_numerically_descending_pair() {
-        // Snapshot ids are random: the older snapshot may hold the larger id.
-        let input = "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 102 AND SNAPSHOT 100";
-        let (_sql, specs) = extract_incremental_spec(input).unwrap();
-        assert_eq!((specs[0].start, specs[0].end), (102, 100));
-    }
-
-    #[test]
-    fn incremental_requires_and_snapshot() {
-        let input = "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 1 SNAPSHOT 2";
-        let err = extract_incremental_spec(input).unwrap_err();
-        assert!(err.to_string().contains("AND SNAPSHOT"));
-    }
-
-    #[test]
-    fn incremental_rejects_non_integer() {
-        let input = "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 'abc' AND SNAPSHOT 2";
-        let err = extract_incremental_spec(input).unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("expected integer"));
-    }
-
-    #[test]
-    fn incremental_allows_equal_snapshots() {
-        // Equal start/end is a valid empty range (open-closed interval).
-        let input = "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 5 AND SNAPSHOT 5";
-        let (_sql, specs) = extract_incremental_spec(input).unwrap();
-        assert_eq!(specs[0].start, 5);
-        assert_eq!(specs[0].end, 5);
-    }
-
-    // --- FOR TIMESTAMP / SYSTEM_TIME AS OF (#5) ---
-
-    #[test]
-    fn extracts_for_timestamp_as_of_typed_literal() {
-        let (sql, specs) = extract_time_travel_spec(
-            "SELECT * FROM ns.t FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00'",
-        )
-        .unwrap();
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].table, "ns.t");
-        assert_eq!(
-            specs[0].version,
-            VersionRef::Timestamp("TIMESTAMP '2026-01-01 00:00:00'".to_string())
-        );
-        // Clause stripped so sqlparser can parse the remainder.
-        assert_eq!(sql, "SELECT * FROM ns.t");
-    }
-
-    #[test]
-    fn extracts_for_system_time_as_of_quoted_string() {
-        let (sql, specs) = extract_time_travel_spec(
-            "SELECT a FROM t FOR SYSTEM_TIME AS OF '2026-01-01' WHERE a > 1",
-        )
-        .unwrap();
-        assert_eq!(specs[0].table, "t");
-        assert_eq!(
-            specs[0].version,
-            VersionRef::Timestamp("'2026-01-01'".to_string())
-        );
-        assert_eq!(sql, "SELECT a FROM t WHERE a > 1");
-    }
-
-    #[test]
-    fn extracts_for_timestamp_as_of_epoch_millis() {
-        let (_sql, specs) =
-            extract_time_travel_spec("SELECT * FROM t FOR TIMESTAMP AS OF 1700000000000").unwrap();
-        assert_eq!(
-            specs[0].version,
-            VersionRef::Timestamp("1700000000000".to_string())
-        );
+    fn extract_incremental_spec_error_table() {
+        // (label, input, lowercase text the error must contain)
+        let cases = [
+            (
+                "incremental_requires_and_snapshot",
+                "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 1 SNAPSHOT 2",
+                "and snapshot",
+            ),
+            (
+                "incremental_rejects_non_integer",
+                "SELECT * FROM t FOR INCREMENTAL BETWEEN SNAPSHOT 'abc' AND SNAPSHOT 2",
+                "expected integer",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            match extract_incremental_spec(input) {
+                Err(e) if e.to_string().to_lowercase().contains(want) => {}
+                other => failures.push(format!("{label}: got {other:?}, want Err(~{want:?})")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -764,11 +814,5 @@ mod tests {
             crate::parse_and_classify_typed(&classifiable).is_ok(),
             "FOR TIMESTAMP AS OF should classify after the strip"
         );
-    }
-
-    #[test]
-    fn timestamp_token_rejects_garbage() {
-        let err = extract_time_travel_spec("SELECT * FROM t FOR TIMESTAMP AS OF xyz").unwrap_err();
-        assert!(err.to_string().contains("FOR TIMESTAMP AS OF"));
     }
 }

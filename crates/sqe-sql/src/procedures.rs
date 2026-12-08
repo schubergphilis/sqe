@@ -1014,41 +1014,6 @@ mod tests {
     }
 
     #[test]
-    fn tableref_parses_two_part() {
-        let r = TableRef::parse("ns.t").unwrap();
-        assert_eq!(r.namespace, "ns");
-        assert_eq!(r.name, "t");
-        assert_eq!(r.catalog, None);
-    }
-
-    #[test]
-    fn tableref_parses_three_part() {
-        let r = TableRef::parse("cat.ns.t").unwrap();
-        assert_eq!(r.catalog.as_deref(), Some("cat"));
-        assert_eq!(r.namespace, "ns");
-        assert_eq!(r.name, "t");
-    }
-
-    #[test]
-    fn tableref_single_part_uses_default_namespace() {
-        let r = TableRef::parse("orders").unwrap();
-        assert_eq!(r.namespace, "default");
-        assert_eq!(r.name, "orders");
-    }
-
-    #[test]
-    fn tableref_four_parts_is_catalog_and_nested_namespace() {
-        let r = TableRef::parse("cat.a.b.t").unwrap();
-        assert_eq!(r.catalog.as_deref(), Some("cat"));
-        assert_eq!(r.namespace, "a.b");
-        assert_eq!(r.namespace_parts(), vec!["a", "b"]);
-        assert_eq!(r.name, "t");
-        assert_eq!(r.as_string(), "cat.a.b.t");
-        let flat = TableRef::parse("ns.t").unwrap();
-        assert_eq!(flat.namespace_parts(), vec!["ns"]);
-    }
-
-    #[test]
     fn tableref_rejects_empty_segments() {
         assert!(TableRef::parse("cat.a..t").is_err());
         assert!(TableRef::parse("cat..t").is_err());
@@ -1098,56 +1063,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_rewrite_data_files_sort_strategy() {
-        let stmt = parse_first(
-            "CALL system.rewrite_data_files(table => 'ns.t', strategy => 'sort', \
-             sort_order => 'a ASC, b DESC')",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RewriteDataFiles {
-                strategy,
-                sort_order,
-                ..
-            } => {
-                assert_eq!(strategy.as_deref(), Some("sort"));
-                assert_eq!(sort_order.as_deref(), Some("a ASC, b DESC"));
-            }
-            other => panic!("Expected RewriteDataFiles, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_rewrite_data_files_rewrite_all() {
-        let stmt =
-            parse_first("CALL system.rewrite_data_files(table => 'ns.t', rewrite_all => true)");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RewriteDataFiles { rewrite_all, .. } => {
-                assert_eq!(rewrite_all, Some(true));
-            }
-            other => panic!("Expected RewriteDataFiles, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_rewrite_data_files_delete_file_threshold() {
-        let stmt = parse_first(
-            "CALL system.rewrite_data_files(table => 'ns.t', delete_file_threshold => 3)",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RewriteDataFiles {
-                delete_file_threshold,
-                ..
-            } => {
-                assert_eq!(delete_file_threshold, Some(3));
-            }
-            other => panic!("Expected RewriteDataFiles, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn parses_rewrite_data_files_delete_ratio_threshold() {
         for (arg, want) in [("0.3", 0.3), ("1", 1.0), ("1.0", 1.0)] {
             let stmt = parse_first(&format!(
@@ -1179,42 +1094,6 @@ mod tests {
             ));
             let msg = try_parse_call(&stmt).unwrap_err().to_string();
             assert!(msg.contains("delete_ratio_threshold"), "{arg}: {msg}");
-        }
-    }
-
-    #[test]
-    fn parses_rewrite_data_files_distributed_override() {
-        let stmt = parse_first(
-            "CALL system.rewrite_data_files(table => 'ns.t', distributed => 'require')",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RewriteDataFiles { distributed, .. } => {
-                assert_eq!(distributed.as_deref(), Some("require"));
-            }
-            other => panic!("Expected RewriteDataFiles, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_rewrite_data_files_with_options() {
-        let stmt = parse_first(
-            "CALL system.rewrite_data_files(table => 'ns.t', target_file_size_bytes => 268435456, \
-             min_input_files => 10, max_concurrent_file_group_rewrites => 2)",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RewriteDataFiles {
-                target_file_size_bytes,
-                min_input_files,
-                max_concurrent_file_group_rewrites,
-                ..
-            } => {
-                assert_eq!(target_file_size_bytes, Some(268_435_456));
-                assert_eq!(min_input_files, Some(10));
-                assert_eq!(max_concurrent_file_group_rewrites, Some(2));
-            }
-            other => panic!("Expected RewriteDataFiles, got {other:?}"),
         }
     }
 
@@ -1261,77 +1140,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_remove_orphan_files_defaults() {
-        let stmt = parse_first("CALL system.remove_orphan_files(table => 'ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RemoveOrphanFiles {
-                older_than,
-                dry_run,
-                ..
-            } => {
-                assert!(older_than.is_none());
-                assert!(!dry_run, "deleting stays the default");
-            }
-            other => panic!("Expected RemoveOrphanFiles, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_remove_orphan_files_dry_run() {
-        let stmt = parse_first("CALL system.remove_orphan_files(table => 'ns.t', dry_run => true)");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        assert!(matches!(
-            call,
-            ProcedureCall::RemoveOrphanFiles { dry_run: true, .. }
-        ));
-    }
-
-    #[test]
-    fn parses_rewrite_manifests() {
-        let stmt = parse_first("CALL system.rewrite_manifests(table => 'ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        assert!(matches!(call, ProcedureCall::RewriteManifests { .. }));
-    }
-
-    #[test]
-    fn unknown_option_is_error() {
-        let stmt =
-            parse_first("CALL system.rewrite_data_files(table => 'ns.t', bogus_flag => 'x')");
-        let err = try_parse_call(&stmt).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("Unknown argument 'bogus_flag'"), "{msg}");
-    }
-
-    #[test]
-    fn unnamed_arg_is_error() {
-        let stmt = parse_first("CALL system.rewrite_data_files('ns.t')");
-        let err = try_parse_call(&stmt).unwrap_err();
-        assert!(err.to_string().contains("named arguments"));
-    }
-
-    #[test]
-    fn missing_table_is_error() {
-        let stmt = parse_first("CALL system.rewrite_data_files(retain_last => 5)");
-        let err = try_parse_call(&stmt).unwrap_err();
-        assert!(err.to_string().contains("requires a `table =>"));
-    }
-
-    #[test]
-    fn unknown_procedure_returns_none() {
-        let stmt = parse_first("CALL system.do_something(table => 'ns.t')");
-        let out = try_parse_call(&stmt).unwrap();
-        assert!(out.is_none(), "unknown procedure should not match");
-    }
-
-    #[test]
-    fn non_system_schema_returns_none() {
-        let stmt = parse_first("CALL other.rewrite_data_files(table => 'ns.t')");
-        let out = try_parse_call(&stmt).unwrap();
-        assert!(out.is_none(), "non-system schema should not match");
-    }
-
-    #[test]
     fn timestamp_without_tz_defaults_to_utc() {
         let stmt = parse_first(
             "CALL system.expire_snapshots(table => 'ns.t', older_than => '2026-04-01 12:00:00')",
@@ -1342,94 +1150,6 @@ mod tests {
             assert_eq!(ts.to_rfc3339(), "2026-04-01T12:00:00+00:00");
         } else {
             panic!("wrong variant");
-        }
-    }
-
-    #[test]
-    fn procedure_name_label_stable() {
-        let stmt = parse_first("CALL system.rewrite_data_files(table => 'ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        assert_eq!(call.name(), "rewrite_data_files");
-        assert_eq!(call.table().unwrap().as_string(), "ns.t");
-    }
-
-    #[test]
-    fn parses_purge_orphan_locations_defaults_dry_run_true() {
-        let stmt = parse_first("CALL system.purge_orphan_locations(namespace => 'dev_silver')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        assert_eq!(call.name(), "purge_orphan_locations");
-        assert!(call.table().is_none());
-        match call {
-            ProcedureCall::PurgeOrphanLocations { namespace, dry_run } => {
-                assert_eq!(namespace.as_string(), "dev_silver");
-                assert!(dry_run, "dry_run must default to true");
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_purge_orphan_locations_with_dry_run_false() {
-        let stmt = parse_first(
-            "CALL system.purge_orphan_locations(namespace => 'main_warehouse.dev_silver', dry_run => false)",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::PurgeOrphanLocations { namespace, dry_run } => {
-                assert_eq!(namespace.as_string(), "main_warehouse.dev_silver");
-                assert_eq!(namespace.catalog.as_deref(), Some("main_warehouse"));
-                assert_eq!(namespace.namespace, "dev_silver");
-                assert!(!dry_run);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn purge_orphan_locations_rejects_unknown_arg() {
-        let stmt =
-            parse_first("CALL system.purge_orphan_locations(namespace => 'ns', force => true)");
-        let err = try_parse_call(&stmt).expect_err("unknown arg should reject");
-        assert!(
-            err.to_string().contains("force"),
-            "error must name the offending arg: {err}"
-        );
-    }
-
-    #[test]
-    fn purge_orphan_locations_requires_namespace() {
-        let stmt = parse_first("CALL system.purge_orphan_locations(dry_run => true)");
-        let err = try_parse_call(&stmt).expect_err("missing namespace should reject");
-        assert!(err.to_string().contains("namespace"));
-    }
-
-    #[test]
-    fn parses_suggest_bloom_filter_columns_bare() {
-        let stmt = parse_first("CALL system.suggest_bloom_filter_columns(table => 'ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::SuggestBloomFilterColumns {
-                table,
-                history_limit,
-            } => {
-                assert_eq!(table.as_string(), "ns.t");
-                assert_eq!(history_limit, None);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_suggest_bloom_filter_columns_with_limit() {
-        let stmt = parse_first(
-            "CALL system.suggest_bloom_filter_columns(table => 'ns.t', history_limit => 500)",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::SuggestBloomFilterColumns { history_limit, .. } => {
-                assert_eq!(history_limit, Some(500))
-            }
-            other => panic!("unexpected: {other:?}"),
         }
     }
 
@@ -1455,193 +1175,6 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
-    }
-
-    #[test]
-    fn register_table_requires_metadata_location() {
-        let stmt = parse_first("CALL system.register_table(table => 'ns.t')");
-        let err = try_parse_call(&stmt).expect_err("missing metadata_location should reject");
-        assert!(
-            err.to_string().contains("metadata_location"),
-            "error must name the missing arg: {err}"
-        );
-    }
-
-    #[test]
-    fn register_table_rejects_unknown_arg() {
-        let stmt = parse_first(
-            "CALL system.register_table(table => 'ns.t', metadata_location => 's3://x', \
-             properties => 'foo')",
-        );
-        let err = try_parse_call(&stmt).expect_err("unknown arg should reject");
-        assert!(err.to_string().contains("properties"));
-    }
-
-    #[test]
-    fn parses_drop_table_defaults_purge_false() {
-        let stmt = parse_first("CALL system.drop_table(table => 'ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::DropTable { table, purge } => {
-                assert_eq!(table.as_string(), "ns.t");
-                assert!(!purge, "purge must default to false (safe)");
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_drop_table_with_purge_true() {
-        let stmt = parse_first("CALL system.drop_table(table => 'ns.t', purge => true)");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::DropTable { purge, .. } => assert!(purge),
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_set_current_snapshot() {
-        let stmt = parse_first(
-            "CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => 1234567890)",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::SetCurrentSnapshot { table, snapshot_id } => {
-                assert_eq!(table.as_string(), "ns.t");
-                assert_eq!(snapshot_id, 1_234_567_890);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn set_current_snapshot_requires_snapshot_id() {
-        let stmt = parse_first("CALL system.set_current_snapshot(table => 'ns.t')");
-        let err = try_parse_call(&stmt).expect_err("missing snapshot_id should reject");
-        assert!(err.to_string().contains("snapshot_id"));
-    }
-
-    #[test]
-    fn parses_rollback_to_snapshot() {
-        let stmt = parse_first(
-            "CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 9876543210)",
-        );
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RollbackToSnapshot { table, snapshot_id } => {
-                assert_eq!(table.as_string(), "ns.t");
-                assert_eq!(snapshot_id, 9_876_543_210);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn snapshot_id_accepts_negative() {
-        // Iceberg snapshot ids are i64 and can be negative when generated
-        // by hashing. The parser must accept the unary-minus form.
-        let stmt =
-            parse_first("CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => -42)");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::SetCurrentSnapshot { snapshot_id, .. } => assert_eq!(snapshot_id, -42),
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    fn call_err(sql: &str) -> String {
-        let stmt = parse_first(sql);
-        try_parse_call(&stmt)
-            .err()
-            .unwrap_or_else(|| panic!("expected error for {sql}"))
-            .to_string()
-    }
-
-    #[test]
-    fn positional_rollback_to_snapshot() {
-        // Trino sends positional args (schema, table, snapshot_id). SQE folds
-        // schema+table into its single `table` ref. See issue #316.
-        let stmt = parse_first("CALL system.rollback_to_snapshot('default', 'orders', 9876543210)");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RollbackToSnapshot { table, snapshot_id } => {
-                assert_eq!(table.as_string(), "default.orders");
-                assert_eq!(snapshot_id, 9_876_543_210);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn positional_rollback_null_args_match_trino_messages() {
-        // testRollbackToSnapshotWithNullArgument asserts these exact phrases.
-        assert!(call_err(
-            "CALL system.rollback_to_snapshot(NULL, 'customer_orders', 8954597067493422955)"
-        )
-        .contains("schema cannot be null"));
-        assert!(
-            call_err("CALL system.rollback_to_snapshot('testdb', NULL, 8954597067493422955)")
-                .contains("table cannot be null")
-        );
-        assert!(
-            call_err("CALL system.rollback_to_snapshot('testdb', 'customer_orders', NULL)")
-                .contains("snapshot_id cannot be null")
-        );
-    }
-
-    #[test]
-    fn mixed_named_and_positional_rejected() {
-        let err = call_err("CALL system.rollback_to_snapshot('default', table => 'orders', 1)");
-        assert!(
-            err.contains("Named and positional arguments cannot be mixed"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn positional_unsupported_procedure_errors_clearly() {
-        // A procedure without a verified Trino positional signature stays
-        // named-only; the error must name the procedure and point at named args.
-        let err = call_err("CALL system.drop_table('ns', 'orders')");
-        assert!(err.contains("drop_table"), "got: {err}");
-        assert!(err.contains("named arguments"), "got: {err}");
-    }
-
-    #[test]
-    fn named_rollback_to_snapshot_still_works() {
-        // Regression: the named form must keep working unchanged.
-        let stmt =
-            parse_first("CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 7)");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::RollbackToSnapshot { table, snapshot_id } => {
-                assert_eq!(table.as_string(), "ns.t");
-                assert_eq!(snapshot_id, 7);
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-    }
-
-    // ── table_health (Phase 4a advisory compaction, task 3) ─────────────
-
-    #[test]
-    fn parses_table_health() {
-        let stmt = parse_first("CALL system.table_health(table => 'ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        match call {
-            ProcedureCall::TableHealth { table } => {
-                assert_eq!(table.as_string(), "ns.t");
-            }
-            other => panic!("Expected TableHealth, got {other:?}"),
-        }
-        assert_eq!(
-            try_parse_call(&parse_first("CALL system.table_health(table => 'ns.t')"))
-                .unwrap()
-                .expect("match")
-                .name(),
-            "table_health"
-        );
     }
 
     #[test]
@@ -1746,72 +1279,561 @@ mod tests {
     }
 
     #[test]
-    fn reproject_column_tags_requires_exactly_one_scope() {
-        let missing = try_parse_call(&parse_first("CALL system.reproject_column_tags()"))
-            .expect_err("missing scope");
-        assert!(
-            missing.to_string().contains("exactly one of"),
-            "got: {missing}"
+    fn tableref_parse_table() {
+        // (label, input, catalog, namespace, name, namespace parts, as_string)
+        type Row = (
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            &'static str,
+            &'static str,
+            Option<&'static [&'static str]>,
+            Option<&'static str>,
         );
-
-        let both = try_parse_call(&parse_first(
-            "CALL system.reproject_column_tags(table => 'ns.t', catalog => 'c')",
-        ))
-        .expect_err("two scopes");
-        assert!(both.to_string().contains("exactly one of"), "got: {both}");
-    }
-
-    #[test]
-    fn reproject_column_tags_rejects_unknown_arg() {
-        let err = try_parse_call(&parse_first(
-            "CALL system.reproject_column_tags(table => 'ns.t', dry_run => true)",
-        ))
-        .expect_err("unknown arg");
-        assert!(err.to_string().contains("dry_run"), "got: {err}");
-    }
-
-    #[test]
-    fn table_health_requires_table() {
-        let stmt = parse_first("CALL system.table_health()");
-        let err = try_parse_call(&stmt).expect_err("missing table should reject");
-        assert!(err.to_string().contains("requires a `table =>"));
-    }
-
-    #[test]
-    fn table_health_rejects_unknown_arg() {
-        let stmt = parse_first("CALL system.table_health(table => 'ns.t', history_limit => 500)");
-        let err = try_parse_call(&stmt).expect_err("unknown arg should reject");
-        assert!(err.to_string().contains("history_limit"));
-    }
-
-    #[test]
-    fn table_health_table_accessor_returns_target() {
-        let stmt = parse_first("CALL system.table_health(table => 'cat.ns.t')");
-        let call = try_parse_call(&stmt).unwrap().expect("match");
-        assert_eq!(call.table().unwrap().as_string(), "cat.ns.t");
-    }
-
-    #[test]
-    fn new_procedures_name_label_stable() {
-        for (sql, expected) in [
+        let rows: [Row; 4] = [
             (
-                "CALL system.register_table(table => 'ns.t', metadata_location => 's3://x')",
-                "register_table",
-            ),
-            ("CALL system.drop_table(table => 'ns.t')", "drop_table"),
-            (
-                "CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => 1)",
-                "set_current_snapshot",
+                "tableref_parses_two_part",
+                "ns.t",
+                None,
+                "ns",
+                "t",
+                None,
+                None,
             ),
             (
-                "CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 1)",
-                "rollback_to_snapshot",
+                "tableref_parses_three_part",
+                "cat.ns.t",
+                Some("cat"),
+                "ns",
+                "t",
+                None,
+                None,
             ),
-        ] {
-            let stmt = parse_first(sql);
-            let call = try_parse_call(&stmt).unwrap().expect("match");
-            assert_eq!(call.name(), expected, "for {sql}");
-            assert_eq!(call.table().unwrap().as_string(), "ns.t");
+            (
+                "tableref_single_part_uses_default_namespace",
+                "orders",
+                None,
+                "default",
+                "orders",
+                None,
+                None,
+            ),
+            (
+                "tableref_four_parts_is_catalog_and_nested_namespace",
+                "cat.a.b.t",
+                Some("cat"),
+                "a.b",
+                "t",
+                Some(&["a", "b"]),
+                Some("cat.a.b.t"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, catalog, ns, name, parts, as_string) in rows {
+            let r = match TableRef::parse(input) {
+                Ok(r) => r,
+                Err(e) => {
+                    failures.push(format!("{label}: {e}"));
+                    continue;
+                }
+            };
+            if r.catalog.as_deref() != catalog {
+                failures.push(format!("{label}: catalog {:?}", r.catalog));
+            }
+            if r.namespace != ns || r.name != name {
+                failures.push(format!("{label}: got {}.{}", r.namespace, r.name));
+            }
+            if let Some(p) = parts {
+                if r.namespace_parts() != p {
+                    failures.push(format!("{label}: parts {:?}", r.namespace_parts()));
+                }
+            }
+            if let Some(s) = as_string {
+                if r.as_string() != s {
+                    failures.push(format!("{label}: as_string {}", r.as_string()));
+                }
+            }
         }
+        // A flat namespace has one part (from tableref_four_parts_...).
+        let flat = TableRef::parse("ns.t").unwrap();
+        if flat.namespace_parts() != vec!["ns"] {
+            failures.push("tableref_four_parts_is_catalog_and_nested_namespace/flat".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn rewrite_data_files_args_table() {
+        // (label, sql, [(field, Debug of the parsed value)])
+        let rows: [(&str, &str, &[(&str, &str)]); 5] = [
+            (
+                "parses_rewrite_data_files_sort_strategy",
+                "CALL system.rewrite_data_files(table => 'ns.t', strategy => 'sort', \
+                 sort_order => 'a ASC, b DESC')",
+                &[
+                    ("strategy", "Some(\"sort\")"),
+                    ("sort_order", "Some(\"a ASC, b DESC\")"),
+                ],
+            ),
+            (
+                "parses_rewrite_data_files_rewrite_all",
+                "CALL system.rewrite_data_files(table => 'ns.t', rewrite_all => true)",
+                &[("rewrite_all", "Some(true)")],
+            ),
+            (
+                "parses_rewrite_data_files_delete_file_threshold",
+                "CALL system.rewrite_data_files(table => 'ns.t', delete_file_threshold => 3)",
+                &[("delete_file_threshold", "Some(3)")],
+            ),
+            (
+                "parses_rewrite_data_files_distributed_override",
+                "CALL system.rewrite_data_files(table => 'ns.t', distributed => 'require')",
+                &[("distributed", "Some(\"require\")")],
+            ),
+            (
+                "parses_rewrite_data_files_with_options",
+                "CALL system.rewrite_data_files(table => 'ns.t', target_file_size_bytes => 268435456, \
+                 min_input_files => 10, max_concurrent_file_group_rewrites => 2)",
+                &[
+                    ("target_file_size_bytes", "Some(268435456)"),
+                    ("min_input_files", "Some(10)"),
+                    ("max_concurrent_file_group_rewrites", "Some(2)"),
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            let call = try_parse_call(&parse_first(sql)).unwrap().expect("match");
+            let ProcedureCall::RewriteDataFiles {
+                target_file_size_bytes,
+                min_input_files,
+                max_concurrent_file_group_rewrites,
+                strategy,
+                sort_order,
+                delete_file_threshold,
+                distributed,
+                rewrite_all,
+                ..
+            } = call
+            else {
+                failures.push(format!("{label}: not RewriteDataFiles"));
+                continue;
+            };
+            let got = [
+                (
+                    "target_file_size_bytes",
+                    format!("{target_file_size_bytes:?}"),
+                ),
+                ("min_input_files", format!("{min_input_files:?}")),
+                (
+                    "max_concurrent_file_group_rewrites",
+                    format!("{max_concurrent_file_group_rewrites:?}"),
+                ),
+                ("strategy", format!("{strategy:?}")),
+                ("sort_order", format!("{sort_order:?}")),
+                (
+                    "delete_file_threshold",
+                    format!("{delete_file_threshold:?}"),
+                ),
+                ("distributed", format!("{distributed:?}")),
+                ("rewrite_all", format!("{rewrite_all:?}")),
+            ];
+            for (field, expected) in want {
+                let actual = got
+                    .iter()
+                    .find(|(f, _)| f == field)
+                    .map(|(_, v)| v.as_str());
+                if actual != Some(*expected) {
+                    failures.push(format!("{label}: {field} = {actual:?}, want {expected}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn snapshot_procedure_parse_table() {
+        // (label, sql, is_rollback, table, snapshot id)
+        let rows: [(&str, &str, bool, &str, i64); 5] = [
+            (
+                "parses_rollback_to_snapshot",
+                "CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 9876543210)",
+                true,
+                "ns.t",
+                9_876_543_210,
+            ),
+            (
+                "parses_set_current_snapshot",
+                "CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => 1234567890)",
+                false,
+                "ns.t",
+                1_234_567_890,
+            ),
+            // Iceberg snapshot ids are i64 and can be negative when generated
+            // by hashing. The parser must accept the unary-minus form.
+            (
+                "snapshot_id_accepts_negative",
+                "CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => -42)",
+                false,
+                "ns.t",
+                -42,
+            ),
+            // Trino sends positional args (schema, table, snapshot_id). SQE folds
+            // schema+table into its single `table` ref. See issue #316.
+            (
+                "positional_rollback_to_snapshot",
+                "CALL system.rollback_to_snapshot('default', 'orders', 9876543210)",
+                true,
+                "default.orders",
+                9_876_543_210,
+            ),
+            // Regression: the named form must keep working unchanged (#316).
+            (
+                "named_rollback_to_snapshot_still_works",
+                "CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 7)",
+                true,
+                "ns.t",
+                7,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, rollback, want_table, want_id) in rows {
+            let call = try_parse_call(&parse_first(sql)).unwrap().expect("match");
+            let got = match call {
+                ProcedureCall::RollbackToSnapshot { table, snapshot_id } if rollback => {
+                    Some((table.as_string(), snapshot_id))
+                }
+                ProcedureCall::SetCurrentSnapshot { table, snapshot_id } if !rollback => {
+                    Some((table.as_string(), snapshot_id))
+                }
+                _ => None,
+            };
+            if got != Some((want_table.to_string(), want_id)) {
+                failures.push(format!("{label}: got {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn destructive_flag_default_table() {
+        // The safe default of every destructive flag, and its override. The
+        // summary string carries every field the original tests asserted.
+        fn summary(call: ProcedureCall) -> String {
+            let name = call.name();
+            let table_none = call.table().is_none();
+            match call {
+                ProcedureCall::DropTable { table, purge } => {
+                    format!("{name} {} purge={purge}", table.as_string())
+                }
+                ProcedureCall::PurgeOrphanLocations { namespace, dry_run } => format!(
+                    "{name} {} catalog={:?} ns={} dry_run={dry_run} table_none={table_none}",
+                    namespace.as_string(),
+                    namespace.catalog,
+                    namespace.namespace
+                ),
+                ProcedureCall::RemoveOrphanFiles {
+                    older_than,
+                    dry_run,
+                    ..
+                } => format!(
+                    "{name} older_than_none={} dry_run={dry_run}",
+                    older_than.is_none()
+                ),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+        let rows: [(&str, &str, &str); 6] = [
+            // purge must default to false (safe)
+            (
+                "parses_drop_table_defaults_purge_false",
+                "CALL system.drop_table(table => 'ns.t')",
+                "drop_table ns.t purge=false",
+            ),
+            (
+                "parses_drop_table_with_purge_true",
+                "CALL system.drop_table(table => 'ns.t', purge => true)",
+                "drop_table ns.t purge=true",
+            ),
+            // dry_run must default to true
+            (
+                "parses_purge_orphan_locations_defaults_dry_run_true",
+                "CALL system.purge_orphan_locations(namespace => 'dev_silver')",
+                "purge_orphan_locations dev_silver catalog=None ns=dev_silver dry_run=true table_none=true",
+            ),
+            (
+                "parses_purge_orphan_locations_with_dry_run_false",
+                "CALL system.purge_orphan_locations(namespace => 'main_warehouse.dev_silver', dry_run => false)",
+                "purge_orphan_locations main_warehouse.dev_silver catalog=Some(\"main_warehouse\") ns=dev_silver dry_run=false table_none=true",
+            ),
+            // deleting stays the default
+            (
+                "parses_remove_orphan_files_defaults",
+                "CALL system.remove_orphan_files(table => 'ns.t')",
+                "remove_orphan_files older_than_none=true dry_run=false",
+            ),
+            (
+                "parses_remove_orphan_files_dry_run",
+                "CALL system.remove_orphan_files(table => 'ns.t', dry_run => true)",
+                "remove_orphan_files older_than_none=true dry_run=true",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            let call = try_parse_call(&parse_first(sql)).unwrap().expect("match");
+            let got = summary(call);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn procedure_name_and_table_label_table() {
+        // (label, sql, variant prefix of the Debug form ("" = unchecked), name, table)
+        let rows: [(&str, &str, &str, &str, &str); 8] = [
+            (
+                "procedure_name_label_stable",
+                "CALL system.rewrite_data_files(table => 'ns.t')",
+                "",
+                "rewrite_data_files",
+                "ns.t",
+            ),
+            (
+                "parses_rewrite_manifests",
+                "CALL system.rewrite_manifests(table => 'ns.t')",
+                "RewriteManifests",
+                "rewrite_manifests",
+                "ns.t",
+            ),
+            (
+                "parses_table_health",
+                "CALL system.table_health(table => 'ns.t')",
+                "TableHealth",
+                "table_health",
+                "ns.t",
+            ),
+            (
+                "table_health_table_accessor_returns_target",
+                "CALL system.table_health(table => 'cat.ns.t')",
+                "",
+                "table_health",
+                "cat.ns.t",
+            ),
+            (
+                "new_procedures_name_label_stable/register_table",
+                "CALL system.register_table(table => 'ns.t', metadata_location => 's3://x')",
+                "",
+                "register_table",
+                "ns.t",
+            ),
+            (
+                "new_procedures_name_label_stable/drop_table",
+                "CALL system.drop_table(table => 'ns.t')",
+                "",
+                "drop_table",
+                "ns.t",
+            ),
+            (
+                "new_procedures_name_label_stable/set_current_snapshot",
+                "CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => 1)",
+                "",
+                "set_current_snapshot",
+                "ns.t",
+            ),
+            (
+                "new_procedures_name_label_stable/rollback_to_snapshot",
+                "CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 1)",
+                "",
+                "rollback_to_snapshot",
+                "ns.t",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, variant, name, table) in rows {
+            let call = try_parse_call(&parse_first(sql)).unwrap().expect("match");
+            if !format!("{call:?}").starts_with(variant) {
+                failures.push(format!("{label}: variant {call:?}"));
+            }
+            if call.name() != name {
+                failures.push(format!("{label}: name {}", call.name()));
+            }
+            let got = call.table().map(|t| t.as_string());
+            if got.as_deref() != Some(table) {
+                failures.push(format!("{label}: table {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn suggest_bloom_filter_columns_parse_table() {
+        let rows = [
+            (
+                "parses_suggest_bloom_filter_columns_bare",
+                "CALL system.suggest_bloom_filter_columns(table => 'ns.t')",
+                "None",
+            ),
+            (
+                "parses_suggest_bloom_filter_columns_with_limit",
+                "CALL system.suggest_bloom_filter_columns(table => 'ns.t', history_limit => 500)",
+                "Some(500)",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want_limit) in rows {
+            let call = try_parse_call(&parse_first(sql)).unwrap().expect("match");
+            match call {
+                ProcedureCall::SuggestBloomFilterColumns {
+                    table,
+                    history_limit,
+                } => {
+                    if table.as_string() != "ns.t" || format!("{history_limit:?}") != want_limit {
+                        failures.push(format!("{label}: {} {history_limit:?}", table.as_string()));
+                    }
+                }
+                other => failures.push(format!("{label}: unexpected {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn procedure_non_match_table() {
+        let rows = [
+            (
+                "unknown_procedure_returns_none",
+                "CALL system.do_something(table => 'ns.t')",
+            ),
+            (
+                "non_system_schema_returns_none",
+                "CALL other.rewrite_data_files(table => 'ns.t')",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in rows {
+            match try_parse_call(&parse_first(sql)) {
+                Ok(None) => {}
+                other => failures.push(format!("{label}: got {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn procedure_call_errors_table() {
+        // (label, sql, texts the error must contain)
+        let rows: [(&str, &str, &[&str]); 18] = [
+            (
+                "missing_table_is_error",
+                "CALL system.rewrite_data_files(retain_last => 5)",
+                &["requires a `table =>"],
+            ),
+            (
+                "mixed_named_and_positional_rejected",
+                "CALL system.rollback_to_snapshot('default', table => 'orders', 1)",
+                &["Named and positional arguments cannot be mixed"],
+            ),
+            // testRollbackToSnapshotWithNullArgument asserts these exact phrases (#316).
+            (
+                "positional_rollback_null_args_match_trino_messages/schema",
+                "CALL system.rollback_to_snapshot(NULL, 'customer_orders', 8954597067493422955)",
+                &["schema cannot be null"],
+            ),
+            (
+                "positional_rollback_null_args_match_trino_messages/table",
+                "CALL system.rollback_to_snapshot('testdb', NULL, 8954597067493422955)",
+                &["table cannot be null"],
+            ),
+            (
+                "positional_rollback_null_args_match_trino_messages/snapshot_id",
+                "CALL system.rollback_to_snapshot('testdb', 'customer_orders', NULL)",
+                &["snapshot_id cannot be null"],
+            ),
+            // A procedure without a verified Trino positional signature stays
+            // named-only; the error must name the procedure and point at named args.
+            (
+                "positional_unsupported_procedure_errors_clearly",
+                "CALL system.drop_table('ns', 'orders')",
+                &["drop_table", "named arguments"],
+            ),
+            (
+                "purge_orphan_locations_rejects_unknown_arg",
+                "CALL system.purge_orphan_locations(namespace => 'ns', force => true)",
+                &["force"],
+            ),
+            (
+                "purge_orphan_locations_requires_namespace",
+                "CALL system.purge_orphan_locations(dry_run => true)",
+                &["namespace"],
+            ),
+            (
+                "register_table_rejects_unknown_arg",
+                "CALL system.register_table(table => 'ns.t', metadata_location => 's3://x', \
+                 properties => 'foo')",
+                &["properties"],
+            ),
+            (
+                "register_table_requires_metadata_location",
+                "CALL system.register_table(table => 'ns.t')",
+                &["metadata_location"],
+            ),
+            (
+                "reproject_column_tags_rejects_unknown_arg",
+                "CALL system.reproject_column_tags(table => 'ns.t', dry_run => true)",
+                &["dry_run"],
+            ),
+            (
+                "reproject_column_tags_requires_exactly_one_scope/missing",
+                "CALL system.reproject_column_tags()",
+                &["exactly one of"],
+            ),
+            (
+                "reproject_column_tags_requires_exactly_one_scope/both",
+                "CALL system.reproject_column_tags(table => 'ns.t', catalog => 'c')",
+                &["exactly one of"],
+            ),
+            (
+                "set_current_snapshot_requires_snapshot_id",
+                "CALL system.set_current_snapshot(table => 'ns.t')",
+                &["snapshot_id"],
+            ),
+            (
+                "table_health_rejects_unknown_arg",
+                "CALL system.table_health(table => 'ns.t', history_limit => 500)",
+                &["history_limit"],
+            ),
+            (
+                "table_health_requires_table",
+                "CALL system.table_health()",
+                &["requires a `table =>"],
+            ),
+            (
+                "unknown_option_is_error",
+                "CALL system.rewrite_data_files(table => 'ns.t', bogus_flag => 'x')",
+                &["Unknown argument 'bogus_flag'"],
+            ),
+            (
+                "unnamed_arg_is_error",
+                "CALL system.rewrite_data_files('ns.t')",
+                &["named arguments"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, texts) in rows {
+            match try_parse_call(&parse_first(sql)) {
+                Err(e) => {
+                    let msg = e.to_string();
+                    for t in texts {
+                        if !msg.contains(t) {
+                            failures.push(format!("{label}: error {msg:?} lacks {t:?}"));
+                        }
+                    }
+                }
+                other => failures.push(format!("{label}: got {other:?}, want Err")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

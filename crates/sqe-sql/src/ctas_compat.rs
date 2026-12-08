@@ -346,180 +346,187 @@ mod tests {
     }
 
     #[test]
-    fn with_data_suffix_is_stripped() {
-        let out = rewrite_ctas_compat("CREATE TABLE iceberg.default.t AS SELECT 1 a WITH DATA");
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(out.contains("SELECT 1 a"), "query preserved: {out}");
-        assert!(
-            !out.to_ascii_uppercase().contains("WITH DATA"),
-            "suffix gone: {out}"
-        );
-    }
-
-    #[test]
-    fn with_no_data_becomes_empty_via_limit_zero() {
-        let out = rewrite_ctas_compat("CREATE TABLE t AS SELECT 1 a WITH NO DATA");
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.to_ascii_uppercase().contains("LIMIT 0"),
-            "empties result: {out}"
-        );
-        assert!(
-            !out.to_ascii_uppercase().contains("NO DATA"),
-            "suffix gone: {out}"
-        );
-    }
-
-    #[test]
-    fn column_alias_list_becomes_derived_table_aliases() {
-        let out = rewrite_ctas_compat(
-            "CREATE TABLE iceberg.default.t (id, part_col) AS VALUES (0, 'a'), (1, 'b')",
-        );
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.contains(&format!("{CTA_ALIAS}(id, part_col)")),
-            "aliases applied: {out}"
-        );
-        assert!(
-            out.contains("VALUES (0, 'a'), (1, 'b')"),
-            "query preserved: {out}"
-        );
-        // The typed-coldef interpretation (which demanded a type) is gone.
-        assert!(
-            !out.contains("(id, part_col) AS"),
-            "alias list moved off the name: {out}"
-        );
-    }
-
-    #[test]
-    fn alias_list_and_with_no_data_combine() {
-        let out = rewrite_ctas_compat("CREATE TABLE t (a, b) AS VALUES (1, 2) WITH NO DATA");
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.contains(&format!("{CTA_ALIAS}(a, b)")),
-            "aliases applied: {out}"
-        );
-        assert!(
-            out.to_ascii_uppercase().contains("LIMIT 0"),
-            "empties result: {out}"
-        );
-    }
-
-    #[test]
-    fn as_table_qualified_source_becomes_select_star() {
-        // #330: `AS TABLE cat.schema.tbl` is Trino sugar for `AS SELECT * FROM
-        // cat.schema.tbl`. The dotted source is what sqlparser chokes on.
-        let out = rewrite_ctas_compat(
-            "CREATE TABLE iceberg.default.t WITH (format='PARQUET') AS TABLE tpch.tiny.nation",
-        );
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.contains("AS SELECT * FROM tpch.tiny.nation"),
-            "AS TABLE expanded to SELECT *: {out}"
-        );
-        // The WITH (format=...) table option is preserved on the header.
-        assert!(
-            out.contains("WITH (format='PARQUET')"),
-            "table options kept: {out}"
-        );
-        assert!(
-            !out.to_ascii_uppercase().contains("AS TABLE"),
-            "AS TABLE form gone: {out}"
-        );
-    }
-
-    #[test]
-    fn as_table_with_no_data_combines() {
-        // `AS TABLE <src> WITH NO DATA` -> empty copy of the source schema.
-        let out = rewrite_ctas_compat("CREATE TABLE t AS TABLE tpch.tiny.nation WITH NO DATA");
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.contains("SELECT * FROM tpch.tiny.nation"),
-            "source expanded: {out}"
-        );
-        assert!(
-            out.to_ascii_uppercase().contains("LIMIT 0"),
-            "empties result: {out}"
-        );
-    }
-
-    #[test]
-    fn as_table_quoted_source_preserved() {
-        let out = rewrite_ctas_compat(r#"CREATE TABLE t AS TABLE iceberg."my schema".events"#);
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.contains(r#"SELECT * FROM iceberg."my schema".events"#),
-            "quoted identifier preserved: {out}"
-        );
-    }
-
-    #[test]
-    fn typed_column_def_list_keeps_definition_but_strips_with_data() {
-        // A typed coldef list is NOT an alias list: leave it in place, only the
-        // WITH DATA suffix is stripped.
-        let out = rewrite_ctas_compat("CREATE TABLE t (a int) AS SELECT 1 WITH DATA");
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(out.contains("(a int)"), "typed coldef preserved: {out}");
-        assert!(
-            !out.to_ascii_uppercase().contains("WITH DATA"),
-            "suffix gone: {out}"
-        );
-        assert!(
-            !out.contains(CTA_ALIAS),
-            "must not alias-wrap a typed list: {out}"
-        );
-    }
-
-    #[test]
-    fn quoted_name_with_alias_list() {
-        let out = rewrite_ctas_compat(r#"CREATE TABLE "cat"."sch"."t" (x, y) AS SELECT 1, 2"#);
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.contains(r#""cat"."sch"."t""#),
-            "quoted name preserved: {out}"
-        );
-        assert!(
-            out.contains(&format!("{CTA_ALIAS}(x, y)")),
-            "aliases applied: {out}"
-        );
-    }
-
-    #[test]
-    fn already_parseable_ctas_is_untouched() {
-        let sql = "CREATE TABLE t AS SELECT 1 AS a";
-        assert_eq!(rewrite_ctas_compat(sql), sql);
-    }
-
-    #[test]
-    fn non_ctas_statements_untouched() {
-        for sql in [
-            "SELECT 1",
-            "CREATE TABLE t (a int, b varchar)",
-            "INSERT INTO t VALUES (1)",
-            "DROP TABLE t",
-        ] {
-            assert_eq!(rewrite_ctas_compat(sql), sql, "should be untouched: {sql}");
+    fn rewrite_ctas_compat_contains_table() {
+        struct Row {
+            label: &'static str,
+            input: &'static str,
+            /// Output must contain (as written).
+            has: Vec<String>,
+            /// Output must not contain (as written).
+            lacks: Vec<String>,
+            /// Uppercased output must contain.
+            has_upper: Vec<&'static str>,
+            /// Uppercased output must not contain.
+            lacks_upper: Vec<&'static str>,
         }
+        let row = |label, input, has, lacks, has_upper, lacks_upper| Row {
+            label,
+            input,
+            has,
+            lacks,
+            has_upper,
+            lacks_upper,
+        };
+        let cases = vec![
+            // WITH DATA suffix is stripped, the query preserved.
+            row(
+                "with_data_suffix_is_stripped",
+                "CREATE TABLE iceberg.default.t AS SELECT 1 a WITH DATA",
+                vec!["SELECT 1 a".into()],
+                vec![],
+                vec![],
+                vec!["WITH DATA"],
+            ),
+            // WITH NO DATA empties the result via LIMIT 0.
+            row(
+                "with_no_data_becomes_empty_via_limit_zero",
+                "CREATE TABLE t AS SELECT 1 a WITH NO DATA",
+                vec![],
+                vec![],
+                vec!["LIMIT 0"],
+                vec!["NO DATA"],
+            ),
+            // The typed-coldef interpretation (which demanded a type) is gone:
+            // the alias list moves off the name.
+            row(
+                "column_alias_list_becomes_derived_table_aliases",
+                "CREATE TABLE iceberg.default.t (id, part_col) AS VALUES (0, 'a'), (1, 'b')",
+                vec![
+                    format!("{CTA_ALIAS}(id, part_col)"),
+                    "VALUES (0, 'a'), (1, 'b')".into(),
+                ],
+                vec!["(id, part_col) AS".into()],
+                vec![],
+                vec![],
+            ),
+            row(
+                "alias_list_and_with_no_data_combine",
+                "CREATE TABLE t (a, b) AS VALUES (1, 2) WITH NO DATA",
+                vec![format!("{CTA_ALIAS}(a, b)")],
+                vec![],
+                vec!["LIMIT 0"],
+                vec![],
+            ),
+            // #330: `AS TABLE cat.schema.tbl` is Trino sugar for `AS SELECT *
+            // FROM cat.schema.tbl`. The dotted source is what sqlparser chokes
+            // on. The WITH (format=...) table option is preserved on the header.
+            row(
+                "as_table_qualified_source_becomes_select_star",
+                "CREATE TABLE iceberg.default.t WITH (format='PARQUET') AS TABLE tpch.tiny.nation",
+                vec![
+                    "AS SELECT * FROM tpch.tiny.nation".into(),
+                    "WITH (format='PARQUET')".into(),
+                ],
+                vec![],
+                vec![],
+                vec!["AS TABLE"],
+            ),
+            // `AS TABLE <src> WITH NO DATA` -> empty copy of the source schema.
+            row(
+                "as_table_with_no_data_combines",
+                "CREATE TABLE t AS TABLE tpch.tiny.nation WITH NO DATA",
+                vec!["SELECT * FROM tpch.tiny.nation".into()],
+                vec![],
+                vec!["LIMIT 0"],
+                vec![],
+            ),
+            row(
+                "as_table_quoted_source_preserved",
+                r#"CREATE TABLE t AS TABLE iceberg."my schema".events"#,
+                vec![r#"SELECT * FROM iceberg."my schema".events"#.into()],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            // A typed coldef list is NOT an alias list: leave it in place, only
+            // the WITH DATA suffix is stripped.
+            row(
+                "typed_column_def_list_keeps_definition_but_strips_with_data",
+                "CREATE TABLE t (a int) AS SELECT 1 WITH DATA",
+                vec!["(a int)".into()],
+                vec![CTA_ALIAS.to_string()],
+                vec![],
+                vec!["WITH DATA"],
+            ),
+            row(
+                "quoted_name_with_alias_list",
+                r#"CREATE TABLE "cat"."sch"."t" (x, y) AS SELECT 1, 2"#,
+                vec![r#""cat"."sch"."t""#.into(), format!("{CTA_ALIAS}(x, y)")],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            row(
+                "or_replace_and_if_not_exists_modifiers_preserved",
+                "CREATE OR REPLACE TABLE t (a, b) AS SELECT 1, 2 WITH DATA",
+                vec![format!("{CTA_ALIAS}(a, b)")],
+                vec![],
+                vec!["OR REPLACE"],
+                vec![],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for c in cases {
+            let out = rewrite_ctas_compat(c.input);
+            if !parses(&out) {
+                failures.push(format!("{}: rewrite must parse: {out}", c.label));
+            }
+            let upper = out.to_ascii_uppercase();
+            for want in &c.has {
+                if !out.contains(want.as_str()) {
+                    failures.push(format!("{}: {out} lacks {want:?}", c.label));
+                }
+            }
+            for bad in &c.lacks {
+                if out.contains(bad.as_str()) {
+                    failures.push(format!("{}: {out} contains {bad:?}", c.label));
+                }
+            }
+            for want in &c.has_upper {
+                if !upper.contains(want) {
+                    failures.push(format!("{}: {out} lacks {want:?} (case-folded)", c.label));
+                }
+            }
+            for bad in &c.lacks_upper {
+                if upper.contains(bad) {
+                    failures.push(format!("{}: {out} contains {bad:?} (case-folded)", c.label));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn unrelated_parse_error_is_not_masked() {
-        // Broken for a reason this rewrite does not handle: returned unchanged.
-        let sql = "CREATE TABLE t AS SELECT FROM";
-        assert_eq!(rewrite_ctas_compat(sql), sql);
-    }
-
-    #[test]
-    fn or_replace_and_if_not_exists_modifiers_preserved() {
-        let out = rewrite_ctas_compat("CREATE OR REPLACE TABLE t (a, b) AS SELECT 1, 2 WITH DATA");
-        assert!(parses(&out), "rewrite must parse: {out}");
-        assert!(
-            out.to_ascii_uppercase().contains("OR REPLACE"),
-            "modifier kept: {out}"
-        );
-        assert!(
-            out.contains(&format!("{CTA_ALIAS}(a, b)")),
-            "aliases applied: {out}"
-        );
+    fn ctas_compat_unchanged_table() {
+        let cases = [
+            (
+                "already_parseable_ctas_is_untouched",
+                "CREATE TABLE t AS SELECT 1 AS a",
+            ),
+            ("non_ctas_statements_untouched/select", "SELECT 1"),
+            (
+                "non_ctas_statements_untouched/create_table",
+                "CREATE TABLE t (a int, b varchar)",
+            ),
+            (
+                "non_ctas_statements_untouched/insert",
+                "INSERT INTO t VALUES (1)",
+            ),
+            ("non_ctas_statements_untouched/drop_table", "DROP TABLE t"),
+            // Broken for a reason this rewrite does not handle: returned
+            // unchanged.
+            (
+                "unrelated_parse_error_is_not_masked",
+                "CREATE TABLE t AS SELECT FROM",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let got = rewrite_ctas_compat(sql);
+            if got != sql {
+                failures.push(format!("{label}: got {got:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -601,51 +601,157 @@ mod tests {
     }
 
     #[test]
-    fn folds_tables_and_columns_of_an_upper_case_catalog() {
-        assert_eq!(
-            fold("SELECT id, region AS r FROM sf.sqe_probe.sf_run_basic WHERE region = 'eu' ORDER BY r", None),
-            r#"SELECT "ID", "REGION" AS "R" FROM sf."SQE_PROBE"."SF_RUN_BASIC" WHERE "REGION" = 'eu' ORDER BY "R""#
-        );
-    }
-
-    #[test]
-    fn leaves_other_catalogs_alone() {
-        let sql = "SELECT id FROM iceberg.s.t WHERE id = 1";
-        assert_eq!(fold(sql, None), sql);
-        assert_eq!(fold(sql, Some("sf")), sql);
-    }
-
-    #[test]
-    fn quoted_names_keep_their_case() {
-        assert_eq!(
-            fold(r#"SELECT "id", x FROM sf."sqe_probe"."sqe_basic""#, None),
-            r#"SELECT "id", "X" FROM sf."sqe_probe"."sqe_basic""#
-        );
-    }
-
-    #[test]
-    fn session_catalog_resolves_short_names() {
-        assert_eq!(
-            fold("SELECT id FROM s.t", Some("sf")),
-            r#"SELECT "ID" FROM "S"."T""#
-        );
-        assert_eq!(
-            fold("SELECT id FROM s.t", Some("iceberg")),
-            "SELECT id FROM s.t"
-        );
-    }
-
-    #[test]
-    fn use_folds_the_schema_of_an_upper_case_catalog() {
-        assert_eq!(fold("USE sf.sqe_probe", None), r#"USE sf."SQE_PROBE""#);
-        assert_eq!(fold("USE sqe_probe", Some("sf")), r#"USE "SQE_PROBE""#);
-        assert_eq!(fold(r#"USE sf."lower""#, None), r#"USE sf."lower""#);
-        assert_eq!(
-            fold("USE sf.information_schema", None),
-            "USE sf.information_schema"
-        );
-        assert_eq!(fold("USE iceberg.s", None), "USE iceberg.s");
-        assert_eq!(fold("USE sqe_probe", Some("iceberg")), "USE sqe_probe");
+    fn fold_upper_case_identifiers_table() {
+        // (label, input, session catalog, expected folded SQL)
+        let cases: [(&str, &str, Option<&str>, &str); 22] = [
+            (
+                "folds_tables_and_columns_of_an_upper_case_catalog",
+                "SELECT id, region AS r FROM sf.sqe_probe.sf_run_basic WHERE region = 'eu' ORDER BY r",
+                None,
+                r#"SELECT "ID", "REGION" AS "R" FROM sf."SQE_PROBE"."SF_RUN_BASIC" WHERE "REGION" = 'eu' ORDER BY "R""#,
+            ),
+            (
+                "leaves_other_catalogs_alone/no_session",
+                "SELECT id FROM iceberg.s.t WHERE id = 1",
+                None,
+                "SELECT id FROM iceberg.s.t WHERE id = 1",
+            ),
+            (
+                "leaves_other_catalogs_alone/session_sf",
+                "SELECT id FROM iceberg.s.t WHERE id = 1",
+                Some("sf"),
+                "SELECT id FROM iceberg.s.t WHERE id = 1",
+            ),
+            (
+                "quoted_names_keep_their_case",
+                r#"SELECT "id", x FROM sf."sqe_probe"."sqe_basic""#,
+                None,
+                r#"SELECT "id", "X" FROM sf."sqe_probe"."sqe_basic""#,
+            ),
+            (
+                "session_catalog_resolves_short_names/sf",
+                "SELECT id FROM s.t",
+                Some("sf"),
+                r#"SELECT "ID" FROM "S"."T""#,
+            ),
+            (
+                "session_catalog_resolves_short_names/iceberg",
+                "SELECT id FROM s.t",
+                Some("iceberg"),
+                "SELECT id FROM s.t",
+            ),
+            (
+                "use_folds_the_schema_of_an_upper_case_catalog/qualified",
+                "USE sf.sqe_probe",
+                None,
+                r#"USE sf."SQE_PROBE""#,
+            ),
+            (
+                "use_folds_the_schema_of_an_upper_case_catalog/session_sf",
+                "USE sqe_probe",
+                Some("sf"),
+                r#"USE "SQE_PROBE""#,
+            ),
+            (
+                "use_folds_the_schema_of_an_upper_case_catalog/quoted",
+                r#"USE sf."lower""#,
+                None,
+                r#"USE sf."lower""#,
+            ),
+            (
+                "use_folds_the_schema_of_an_upper_case_catalog/information_schema",
+                "USE sf.information_schema",
+                None,
+                "USE sf.information_schema",
+            ),
+            (
+                "use_folds_the_schema_of_an_upper_case_catalog/other_catalog",
+                "USE iceberg.s",
+                None,
+                "USE iceberg.s",
+            ),
+            (
+                "use_folds_the_schema_of_an_upper_case_catalog/session_iceberg",
+                "USE sqe_probe",
+                Some("iceberg"),
+                "USE sqe_probe",
+            ),
+            (
+                "functions_and_types_never_fold",
+                "SELECT count(*), sum(CAST(amount AS BIGINT)) FROM sf.s.t",
+                None,
+                r#"SELECT count(*), sum(CAST("AMOUNT" AS BIGINT)) FROM sf."S"."T""#,
+            ),
+            (
+                "mixed_catalogs_fold_table_names_only",
+                "SELECT a.id, b.id FROM sf.s.t a JOIN iceberg.s.u b ON a.id = b.id",
+                None,
+                r#"SELECT a.id, b.id FROM sf."S"."T" a JOIN iceberg.s.u b ON a.id = b.id"#,
+            ),
+            (
+                "ctes_and_aliases_fold_consistently",
+                "WITH c AS (SELECT id FROM sf.s.t) SELECT c.id FROM c JOIN sf.s.u x USING (id)",
+                None,
+                r#"WITH "C" AS (SELECT "ID" FROM sf."S"."T") SELECT "C"."ID" FROM "C" JOIN sf."S"."U" "X" USING("ID")"#,
+            ),
+            (
+                "metadata_tables_keep_lower_case_columns/snapshots",
+                "SELECT snapshot_id FROM sf.s.t$snapshots",
+                None,
+                r#"SELECT snapshot_id FROM sf."S"."T$snapshots""#,
+            ),
+            (
+                "metadata_tables_keep_lower_case_columns/information_schema",
+                "SELECT table_name FROM sf.information_schema.tables",
+                None,
+                "SELECT table_name FROM sf.information_schema.tables",
+            ),
+            (
+                "writes_fold_target_and_columns/insert",
+                "INSERT INTO sf.s.t (id, region) VALUES (1, 'eu')",
+                None,
+                r#"INSERT INTO sf."S"."T" ("ID", "REGION") VALUES (1, 'eu')"#,
+            ),
+            (
+                "writes_fold_target_and_columns/update",
+                "UPDATE sf.s.t SET region = 'us' WHERE id = 1",
+                None,
+                r#"UPDATE sf."S"."T" SET "REGION" = 'us' WHERE "ID" = 1"#,
+            ),
+            (
+                "writes_fold_target_and_columns/delete",
+                "DELETE FROM sf.s.t WHERE id = 1",
+                None,
+                r#"DELETE FROM sf."S"."T" WHERE "ID" = 1"#,
+            ),
+            (
+                "writes_fold_target_and_columns/create_table",
+                "CREATE TABLE sf.s.n (id INT, name VARCHAR)",
+                None,
+                r#"CREATE TABLE sf."S"."N" ("ID" INT, "NAME" VARCHAR)"#,
+            ),
+            (
+                "merge_folds_target_source_and_clauses",
+                "MERGE INTO sf.s.t t USING sf.s.u s ON t.id = s.id \
+                 WHEN MATCHED THEN UPDATE SET region = s.region \
+                 WHEN NOT MATCHED THEN INSERT (id, region) VALUES (s.id, s.region)",
+                None,
+                r#"MERGE INTO sf."S"."T" "T" USING sf."S"."U" "S" ON "T"."ID" = "S"."ID" WHEN MATCHED THEN UPDATE SET "REGION" = "S"."REGION" WHEN NOT MATCHED THEN INSERT ("ID", "REGION") VALUES ("S"."ID", "S"."REGION")"#,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, session, want) in cases {
+            let got = fold(sql, session);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        // folding_twice_changes_nothing, on the original input.
+        let once = fold("SELECT id FROM sf.s.t WHERE id > 1", None);
+        if fold(&once, None) != once {
+            failures.push(format!("folding_twice_changes_nothing: {once:?} changed"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -665,90 +771,6 @@ mod tests {
             &catalogs,
             Some("iceberg")
         ));
-    }
-
-    #[test]
-    fn functions_and_types_never_fold() {
-        assert_eq!(
-            fold(
-                "SELECT count(*), sum(CAST(amount AS BIGINT)) FROM sf.s.t",
-                None
-            ),
-            r#"SELECT count(*), sum(CAST("AMOUNT" AS BIGINT)) FROM sf."S"."T""#
-        );
-    }
-
-    #[test]
-    fn mixed_catalogs_fold_table_names_only() {
-        assert_eq!(
-            fold(
-                "SELECT a.id, b.id FROM sf.s.t a JOIN iceberg.s.u b ON a.id = b.id",
-                None
-            ),
-            r#"SELECT a.id, b.id FROM sf."S"."T" a JOIN iceberg.s.u b ON a.id = b.id"#
-        );
-    }
-
-    #[test]
-    fn ctes_and_aliases_fold_consistently() {
-        assert_eq!(
-            fold(
-                "WITH c AS (SELECT id FROM sf.s.t) SELECT c.id FROM c JOIN sf.s.u x USING (id)",
-                None
-            ),
-            r#"WITH "C" AS (SELECT "ID" FROM sf."S"."T") SELECT "C"."ID" FROM "C" JOIN sf."S"."U" "X" USING("ID")"#
-        );
-    }
-
-    #[test]
-    fn metadata_tables_keep_lower_case_columns() {
-        assert_eq!(
-            fold("SELECT snapshot_id FROM sf.s.t$snapshots", None),
-            r#"SELECT snapshot_id FROM sf."S"."T$snapshots""#
-        );
-        assert_eq!(
-            fold("SELECT table_name FROM sf.information_schema.tables", None),
-            "SELECT table_name FROM sf.information_schema.tables"
-        );
-    }
-
-    #[test]
-    fn writes_fold_target_and_columns() {
-        assert_eq!(
-            fold("INSERT INTO sf.s.t (id, region) VALUES (1, 'eu')", None),
-            r#"INSERT INTO sf."S"."T" ("ID", "REGION") VALUES (1, 'eu')"#
-        );
-        assert_eq!(
-            fold("UPDATE sf.s.t SET region = 'us' WHERE id = 1", None),
-            r#"UPDATE sf."S"."T" SET "REGION" = 'us' WHERE "ID" = 1"#
-        );
-        assert_eq!(
-            fold("DELETE FROM sf.s.t WHERE id = 1", None),
-            r#"DELETE FROM sf."S"."T" WHERE "ID" = 1"#
-        );
-        assert_eq!(
-            fold("CREATE TABLE sf.s.n (id INT, name VARCHAR)", None),
-            r#"CREATE TABLE sf."S"."N" ("ID" INT, "NAME" VARCHAR)"#
-        );
-    }
-
-    #[test]
-    fn merge_folds_target_source_and_clauses() {
-        assert_eq!(
-            fold(
-                "MERGE INTO sf.s.t t USING sf.s.u s ON t.id = s.id \
-                 WHEN MATCHED THEN UPDATE SET region = s.region \
-                 WHEN NOT MATCHED THEN INSERT (id, region) VALUES (s.id, s.region)",
-                None
-            ),
-            r#"MERGE INTO sf."S"."T" "T" USING sf."S"."U" "S" ON "T"."ID" = "S"."ID" WHEN MATCHED THEN UPDATE SET "REGION" = "S"."REGION" WHEN NOT MATCHED THEN INSERT ("ID", "REGION") VALUES ("S"."ID", "S"."REGION")"#
-        );
-    }
-
-    #[test]
-    fn folding_twice_changes_nothing() {
-        let once = fold("SELECT id FROM sf.s.t WHERE id > 1", None);
-        assert_eq!(fold(&once, None), once);
     }
 
     #[test]

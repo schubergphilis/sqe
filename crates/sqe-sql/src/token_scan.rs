@@ -273,23 +273,56 @@ mod tests {
     }
 
     #[test]
-    fn trailing_semicolons_are_not_a_second_statement() {
-        assert!(reject_multi_statement(&toks("SELECT 1;")).is_ok());
-        assert!(reject_multi_statement(&toks("SELECT 1;;  ")).is_ok());
-        assert!(reject_multi_statement(&toks("SELECT ';' ; ")).is_ok());
-    }
-
-    #[test]
-    fn a_second_statement_is_named_by_position() {
-        let err = reject_multi_statement(&toks("SELECT 1;\n  SELECT 2")).unwrap_err();
-        assert_eq!(err.error_code(), SqeErrorCode::SyntaxError);
-        assert!(err.to_string().contains("line 2, column 3"), "{err}");
-    }
-
-    #[test]
-    fn a_semicolon_inside_a_literal_or_comment_is_ignored() {
-        assert!(reject_multi_statement(&toks("SELECT 'a; b' -- ; SELECT 2")).is_ok());
-        assert!(reject_multi_statement(&toks("SELECT 1 /* ; SELECT 2 */")).is_ok());
+    fn reject_multi_statement_cases() {
+        // (label, input, None = accepted, Some(position) = SyntaxError naming it)
+        let cases: [(&str, &str, Option<&str>); 6] = [
+            (
+                "trailing_semicolons_are_not_a_second_statement/single",
+                "SELECT 1;",
+                None,
+            ),
+            (
+                "trailing_semicolons_are_not_a_second_statement/doubled",
+                "SELECT 1;;  ",
+                None,
+            ),
+            (
+                "trailing_semicolons_are_not_a_second_statement/literal",
+                "SELECT ';' ; ",
+                None,
+            ),
+            (
+                "a_second_statement_is_named_by_position",
+                "SELECT 1;\n  SELECT 2",
+                Some("line 2, column 3"),
+            ),
+            (
+                "a_semicolon_inside_a_literal_or_comment_is_ignored/line_comment",
+                "SELECT 'a; b' -- ; SELECT 2",
+                None,
+            ),
+            (
+                "a_semicolon_inside_a_literal_or_comment_is_ignored/block_comment",
+                "SELECT 1 /* ; SELECT 2 */",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            match (reject_multi_statement(&toks(input)), want) {
+                (Ok(()), None) => {}
+                (Err(err), Some(position)) => {
+                    if err.error_code() != SqeErrorCode::SyntaxError {
+                        failures.push(format!("{label}: code {:?}", err.error_code()));
+                    }
+                    if !err.to_string().contains(position) {
+                        failures.push(format!("{label}: {err} lacks {position:?}"));
+                    }
+                }
+                (got, want) => failures.push(format!("{label}: got {got:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

@@ -176,46 +176,68 @@ mod tests {
     }
 
     #[test]
-    fn optimize_bare_becomes_rewrite_data_files() {
-        let out = rewrite_alter_execute("ALTER TABLE iceberg.default.t EXECUTE optimize");
-        assert_eq!(
-            out,
-            "CALL system.rewrite_data_files(table => 'iceberg.default.t')"
-        );
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn optimize_with_threshold_drops_arg() {
-        // file_size_threshold has no faithful map; it is dropped (the table is
-        // still compacted, just over a superset of files).
-        let out = rewrite_alter_execute(
-            "ALTER TABLE ns.t EXECUTE optimize(file_size_threshold => '10MB')",
-        );
-        assert_eq!(out, "CALL system.rewrite_data_files(table => 'ns.t')");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn optimize_two_part_name() {
-        let out = rewrite_alter_execute("ALTER TABLE analytics.events EXECUTE optimize;");
-        assert_eq!(
-            out,
-            "CALL system.rewrite_data_files(table => 'analytics.events');"
-        );
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn destructive_procedures_left_alone() {
-        // expire_snapshots / remove_orphan_files carry deletion semantics; never
-        // silently rewrite them (dropping their retention args is unsafe).
-        for sql in [
-            "ALTER TABLE ns.t EXECUTE expire_snapshots(retention_threshold => '7d')",
-            "ALTER TABLE ns.t EXECUTE remove_orphan_files(retention_threshold => '7d')",
-        ] {
-            assert_eq!(rewrite_alter_execute(sql), sql, "left unchanged: {sql}");
+    fn rewrite_alter_execute_exact_table() {
+        let cases = [
+            (
+                "optimize_bare_becomes_rewrite_data_files",
+                "ALTER TABLE iceberg.default.t EXECUTE optimize",
+                "CALL system.rewrite_data_files(table => 'iceberg.default.t')",
+            ),
+            // file_size_threshold has no faithful map; it is dropped (the table
+            // is still compacted, just over a superset of files).
+            (
+                "optimize_with_threshold_drops_arg",
+                "ALTER TABLE ns.t EXECUTE optimize(file_size_threshold => '10MB')",
+                "CALL system.rewrite_data_files(table => 'ns.t')",
+            ),
+            (
+                "optimize_two_part_name",
+                "ALTER TABLE analytics.events EXECUTE optimize;",
+                "CALL system.rewrite_data_files(table => 'analytics.events');",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = rewrite_alter_execute(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if !parses(&got) {
+                failures.push(format!("{label}: output does not parse: {got:?}"));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn rewrite_alter_execute_unchanged_table() {
+        let cases = [
+            // A plain SELECT mentioning the words must not be rewritten.
+            ("already_parseable_untouched", "SELECT 'execute alter' AS x"),
+            // expire_snapshots / remove_orphan_files carry deletion semantics;
+            // never silently rewrite them (dropping their retention args is
+            // unsafe).
+            (
+                "destructive_procedures_left_alone/expire_snapshots",
+                "ALTER TABLE ns.t EXECUTE expire_snapshots(retention_threshold => '7d')",
+            ),
+            (
+                "destructive_procedures_left_alone/remove_orphan_files",
+                "ALTER TABLE ns.t EXECUTE remove_orphan_files(retention_threshold => '7d')",
+            ),
+            (
+                "non_alter_execute_untouched",
+                "ALTER TABLE ns.t ADD COLUMN x int",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let got = rewrite_alter_execute(sql);
+            if got != sql {
+                failures.push(format!("{label}: got {got:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -238,18 +260,5 @@ mod tests {
             }
             other => panic!("expected Procedure, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn non_alter_execute_untouched() {
-        let sql = "ALTER TABLE ns.t ADD COLUMN x int";
-        assert_eq!(rewrite_alter_execute(sql), sql);
-    }
-
-    #[test]
-    fn already_parseable_untouched() {
-        // A plain SELECT mentioning the words must not be rewritten.
-        let sql = "SELECT 'execute alter' AS x";
-        assert_eq!(rewrite_alter_execute(sql), sql);
     }
 }

@@ -751,24 +751,48 @@ mod tests {
     }
 
     #[test]
-    fn multi_statement_input_is_a_syntax_error() {
-        let err = SqlFrontDoor::new(WireDialect::Trino)
-            .normalize("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)")
-            .unwrap_err();
-        assert_eq!(err.error_code(), SqeErrorCode::SyntaxError);
-        assert!(err.to_string().contains("line 1, column 26"), "{err}");
-    }
-
-    #[test]
-    fn unparseable_input_is_a_sourced_syntax_error() {
-        let err = SqlFrontDoor::new(WireDialect::Embedded)
-            .normalize("SELEC 1")
-            .unwrap_err();
-        assert_eq!(err.error_code(), SqeErrorCode::SyntaxError);
-        assert!(
-            std::error::Error::source(&err).is_some(),
-            "parser error must be kept as source"
-        );
+    fn front_door_syntax_error_table() {
+        // (label, dialect, input, message must contain, parser error kept as source)
+        let cases: [(&str, WireDialect, &str, Option<&str>, bool); 3] = [
+            (
+                "empty_input_is_a_syntax_error",
+                WireDialect::Flight,
+                "   ",
+                None,
+                false,
+            ),
+            (
+                "multi_statement_input_is_a_syntax_error",
+                WireDialect::Trino,
+                "CREATE TABLE t (id INT); INSERT INTO t VALUES (1)",
+                Some("line 1, column 26"),
+                false,
+            ),
+            (
+                "unparseable_input_is_a_sourced_syntax_error",
+                WireDialect::Embedded,
+                "SELEC 1",
+                None,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, dialect, input, contains, sourced) in cases {
+            let err = SqlFrontDoor::new(dialect).normalize(input).unwrap_err();
+            if err.error_code() != SqeErrorCode::SyntaxError {
+                failures.push(format!("{label}: code {:?}", err.error_code()));
+            }
+            if let Some(want) = contains {
+                if !err.to_string().contains(want) {
+                    failures.push(format!("{label}: {err} does not contain {want:?}"));
+                }
+            }
+            // The parser error must be kept as source.
+            if sourced && std::error::Error::source(&err).is_none() {
+                failures.push(format!("{label}: parser error not kept as source"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -819,14 +843,6 @@ mod tests {
             assert!(n.source_rewritten());
             assert!(n.sql().contains(crate::VIEW_SECURITY_OPTION), "{}", n.sql());
         }
-    }
-
-    #[test]
-    fn empty_input_is_a_syntax_error() {
-        let err = SqlFrontDoor::new(WireDialect::Flight)
-            .normalize("   ")
-            .unwrap_err();
-        assert_eq!(err.error_code(), SqeErrorCode::SyntaxError);
     }
 
     /// One door's verdict: the kind name, or the error code.

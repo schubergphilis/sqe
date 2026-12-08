@@ -232,89 +232,83 @@ mod tests {
     }
 
     #[test]
-    fn add_field_with_function_transform() {
-        let pe = try_parse_partition_evolution(
-            "ALTER TABLE default.events ADD PARTITION FIELD year(ts)",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            pe,
-            PartitionEvolution::AddField {
-                table: "default.events".to_string(),
-                transform_sql: "year(ts)".to_string(),
+    fn partition_evolution_parse_table() {
+        // The bucket and identity forms originally asserted only the transform;
+        // the table name asserted here is the one in the input.
+        let cases = [
+            (
+                "add_field_with_function_transform",
+                "ALTER TABLE default.events ADD PARTITION FIELD year(ts)",
+                PartitionEvolution::AddField {
+                    table: "default.events".to_string(),
+                    transform_sql: "year(ts)".to_string(),
+                },
+            ),
+            (
+                "add_field_with_bucket",
+                "alter table events add partition field bucket(16, user_id)",
+                PartitionEvolution::AddField {
+                    table: "events".to_string(),
+                    transform_sql: "bucket(16, user_id)".to_string(),
+                },
+            ),
+            (
+                "add_field_with_identity",
+                "ALTER TABLE events ADD PARTITION FIELD region",
+                PartitionEvolution::AddField {
+                    table: "events".to_string(),
+                    transform_sql: "region".to_string(),
+                },
+            ),
+            (
+                "drop_field",
+                "ALTER TABLE default.events DROP PARTITION FIELD region",
+                PartitionEvolution::DropField {
+                    table: "default.events".to_string(),
+                    transform_sql: "region".to_string(),
+                },
+            ),
+            (
+                "replace_field_with_keyword",
+                "ALTER TABLE default.events REPLACE PARTITION FIELD region WITH bucket(16, region)",
+                PartitionEvolution::ReplaceField {
+                    table: "default.events".to_string(),
+                    old_transform_sql: "region".to_string(),
+                    new_transform_sql: "bucket(16, region)".to_string(),
+                },
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            match try_parse_partition_evolution(input) {
+                Ok(Some(got)) if got == want => {}
+                other => failures.push(format!("{label}: got {other:?}, want {want:?}")),
             }
-        );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn add_field_with_bucket() {
-        let pe = try_parse_partition_evolution(
-            "alter table events add partition field bucket(16, user_id)",
-        )
-        .unwrap()
-        .unwrap();
-        assert!(matches!(
-            pe,
-            PartitionEvolution::AddField { transform_sql, .. } if transform_sql == "bucket(16, user_id)"
-        ));
-    }
-
-    #[test]
-    fn add_field_with_identity() {
-        let pe = try_parse_partition_evolution("ALTER TABLE events ADD PARTITION FIELD region")
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            pe,
-            PartitionEvolution::AddField { transform_sql, .. } if transform_sql == "region"
-        ));
-    }
-
-    #[test]
-    fn drop_field() {
-        let pe =
-            try_parse_partition_evolution("ALTER TABLE default.events DROP PARTITION FIELD region")
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            pe,
-            PartitionEvolution::DropField {
-                table: "default.events".to_string(),
-                transform_sql: "region".to_string(),
+    fn partition_evolution_error_table() {
+        let cases = [
+            (
+                "missing_transform_returns_error",
+                "ALTER TABLE t ADD PARTITION FIELD",
+                "missing transform",
+            ),
+            (
+                "replace_without_with_returns_error",
+                "ALTER TABLE t REPLACE PARTITION FIELD region",
+                "WITH",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            match try_parse_partition_evolution(input) {
+                Err(err) if format!("{err}").contains(want) => {}
+                other => failures.push(format!("{label}: got {other:?}, want error with {want:?}")),
             }
-        );
-    }
-
-    #[test]
-    fn replace_field_with_keyword() {
-        let pe = try_parse_partition_evolution(
-            "ALTER TABLE default.events REPLACE PARTITION FIELD region WITH bucket(16, region)",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            pe,
-            PartitionEvolution::ReplaceField {
-                table: "default.events".to_string(),
-                old_transform_sql: "region".to_string(),
-                new_transform_sql: "bucket(16, region)".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn missing_transform_returns_error() {
-        let err = try_parse_partition_evolution("ALTER TABLE t ADD PARTITION FIELD").unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("missing transform"));
-    }
-
-    #[test]
-    fn replace_without_with_returns_error() {
-        let err = try_parse_partition_evolution("ALTER TABLE t REPLACE PARTITION FIELD region")
-            .unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("WITH"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

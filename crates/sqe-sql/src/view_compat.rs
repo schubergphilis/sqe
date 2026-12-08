@@ -344,28 +344,61 @@ mod tests {
     }
 
     #[test]
-    fn security_invoker_is_recognized_too() {
-        let got = rewrite_view_compat("CREATE VIEW v SECURITY INVOKER AS SELECT 1 AS x");
-        assert_eq!(got.security, Some(ViewSecurity::Invoker));
-        assert!(view_parts(&got.sql).1.contains("invoker"));
-    }
-
-    /// Trino spells the view comment without `=`; sqlparser demands one.
-    #[test]
-    fn trino_comment_form_lands_in_the_comment_field() {
-        let got = rewrite_view_compat("CREATE VIEW v COMMENT 'hello' AS SELECT 1 AS x");
-        assert_eq!(got.security, None, "no SECURITY clause here");
-        assert_eq!(view_parts(&got.sql).0.as_deref(), Some("hello"));
-    }
-
-    #[test]
-    fn comment_and_security_compose() {
-        let got =
-            rewrite_view_compat("CREATE VIEW v COMMENT 'c' SECURITY DEFINER AS SELECT 1 AS x");
-        assert_eq!(got.security, Some(ViewSecurity::Definer));
-        let (comment, options) = view_parts(&got.sql);
-        assert_eq!(comment.as_deref(), Some("c"));
-        assert!(options.contains("definer"));
+    fn view_compat_header_table() {
+        // (label, input, security, comment (None = not checked), options must contain)
+        let cases: [(
+            &str,
+            &str,
+            Option<ViewSecurity>,
+            Option<Option<&str>>,
+            &[&str],
+        ); 3] = [
+            (
+                "security_invoker_is_recognized_too",
+                "CREATE VIEW v SECURITY INVOKER AS SELECT 1 AS x",
+                Some(ViewSecurity::Invoker),
+                None,
+                &["invoker"],
+            ),
+            // Trino spells the view comment without `=`; sqlparser demands one.
+            // No SECURITY clause here.
+            (
+                "trino_comment_form_lands_in_the_comment_field",
+                "CREATE VIEW v COMMENT 'hello' AS SELECT 1 AS x",
+                None,
+                Some(Some("hello")),
+                &[],
+            ),
+            (
+                "comment_and_security_compose",
+                "CREATE VIEW v COMMENT 'c' SECURITY DEFINER AS SELECT 1 AS x",
+                Some(ViewSecurity::Definer),
+                Some(Some("c")),
+                &["definer"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, security, comment, option_parts) in cases {
+            let got = rewrite_view_compat(input);
+            if got.security != security {
+                failures.push(format!(
+                    "{label}: security {:?}, want {security:?}",
+                    got.security
+                ));
+            }
+            let (got_comment, options) = view_parts(&got.sql);
+            if let Some(want) = comment {
+                if got_comment.as_deref() != want {
+                    failures.push(format!("{label}: comment {got_comment:?}, want {want:?}"));
+                }
+            }
+            for part in option_parts {
+                if !options.contains(part) {
+                    failures.push(format!("{label}: options {options} lack {part:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// A user-written WITH list must be extended, not duplicated: two WITH
@@ -389,34 +422,40 @@ mod tests {
     /// MySQL `COMMENT =` spelling and ordinary views are never touched.
     #[test]
     fn already_parsing_sql_is_untouched() {
-        for sql in [
-            "CREATE VIEW v AS SELECT 1 AS x",
-            "CREATE VIEW v COMMENT = 'c' AS SELECT 1 AS x",
-            "SELECT 1",
-            "CREATE TABLE t (id INT)",
+        for (label, sql) in [
+            (
+                "already_parsing_sql_is_untouched/plain",
+                "CREATE VIEW v AS SELECT 1 AS x",
+            ),
+            (
+                "already_parsing_sql_is_untouched/mysql_comment",
+                "CREATE VIEW v COMMENT = 'c' AS SELECT 1 AS x",
+            ),
+            ("already_parsing_sql_is_untouched/select", "SELECT 1"),
+            (
+                "already_parsing_sql_is_untouched/create_table",
+                "CREATE TABLE t (id INT)",
+            ),
+            // A view broken for an unrelated reason must keep its own parser
+            // error rather than be masked by a rewrite that cannot help it.
+            (
+                "unrelated_syntax_error_is_left_alone",
+                "CREATE VIEW v AS SELECT FROM",
+            ),
+            // `SECURITY` without a mode is not Trino's clause. Leave it, so the
+            // parser reports the real problem.
+            (
+                "bare_security_word_is_not_treated_as_the_clause",
+                "CREATE VIEW v SECURITY AS SELECT 1 AS x",
+            ),
         ] {
             let got = rewrite_view_compat(sql);
-            assert_eq!(got.sql, sql, "rewrote SQL that already parsed: {sql}");
-            assert_eq!(got.security, None);
+            assert_eq!(
+                got.sql, sql,
+                "{label}: rewrote SQL that already parsed: {sql}"
+            );
+            assert_eq!(got.security, None, "{label}");
         }
-    }
-
-    /// A view broken for an unrelated reason must keep its own parser error
-    /// rather than be masked by a rewrite that cannot help it.
-    #[test]
-    fn unrelated_syntax_error_is_left_alone() {
-        let broken = "CREATE VIEW v AS SELECT FROM";
-        assert_eq!(rewrite_view_compat(broken).sql, broken);
-    }
-
-    /// `SECURITY` without a mode is not Trino's clause. Leave it, so the parser
-    /// reports the real problem.
-    #[test]
-    fn bare_security_word_is_not_treated_as_the_clause() {
-        let sql = "CREATE VIEW v SECURITY AS SELECT 1 AS x";
-        let got = rewrite_view_compat(sql);
-        assert_eq!(got.security, None);
-        assert_eq!(got.sql, sql);
     }
 
     /// A column named `security` in the body must not be mistaken for the

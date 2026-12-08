@@ -230,143 +230,136 @@ mod tests {
     }
 
     #[test]
-    fn wraps_single_bare_value_in_insert() {
-        let out = rewrite_paren_less_values("INSERT INTO t VALUES 1");
-        assert_eq!(out, "INSERT INTO t VALUES (1)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn wraps_multiple_bare_values() {
-        let out = rewrite_paren_less_values("VALUES 1, 2");
-        assert!(parses(&out), "got: {out}");
-        assert_eq!(out, "VALUES (1), (2)");
-    }
-
-    #[test]
-    fn wraps_bare_values_in_insert_multi_row() {
-        let out = rewrite_paren_less_values("INSERT INTO t VALUES 1, 2");
-        assert_eq!(out, "INSERT INTO t VALUES (1), (2)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn already_parenthesized_is_untouched() {
-        for sql in [
-            "INSERT INTO t VALUES (1)",
-            "VALUES (1), (2)",
-            "INSERT INTO t VALUES (1, 2), (3, 4)",
-        ] {
-            assert_eq!(rewrite_paren_less_values(sql), sql);
+    fn rewrite_paren_less_values_table() {
+        let cases = [
+            (
+                "wraps_single_bare_value_in_insert",
+                "INSERT INTO t VALUES 1",
+                "INSERT INTO t VALUES (1)",
+            ),
+            (
+                "wraps_multiple_bare_values",
+                "VALUES 1, 2",
+                "VALUES (1), (2)",
+            ),
+            (
+                "wraps_bare_values_in_insert_multi_row",
+                "INSERT INTO t VALUES 1, 2",
+                "INSERT INTO t VALUES (1), (2)",
+            ),
+            // Second row is already a parenthesized single-column row; only the
+            // first needs wrapping.
+            (
+                "mixed_bare_and_parenthesized_rows",
+                "INSERT INTO t VALUES 1, (2)",
+                "INSERT INTO t VALUES (1), (2)",
+            ),
+            // The inner comma is inside parens, so it is one row, not two.
+            (
+                "bare_function_call_is_one_row_not_split_on_inner_comma",
+                "VALUES coalesce(1, 2)",
+                "VALUES (coalesce(1, 2))",
+            ),
+            (
+                "string_literal_with_comma_is_one_value",
+                "INSERT INTO t VALUES 'a,b'",
+                "INSERT INTO t VALUES ('a,b')",
+            ),
+            (
+                "bare_values_in_subquery",
+                "SELECT * FROM (VALUES 1, 2) AS x(a)",
+                "SELECT * FROM (VALUES (1), (2)) AS x(a)",
+            ),
+            (
+                "bare_values_with_order_by_terminator",
+                "VALUES 1, 2 ORDER BY 1",
+                "VALUES (1), (2) ORDER BY 1",
+            ),
+            // Adversarial inputs: comments, quoted identifiers, literals (#630)
+            (
+                "leading_line_comment_is_preserved",
+                "-- one row\nINSERT INTO t VALUES 1",
+                "-- one row\nINSERT INTO t VALUES (1)",
+            ),
+            (
+                "leading_block_comment_is_preserved",
+                "/* values ) */ VALUES 1, 2",
+                "/* values ) */ VALUES (1), (2)",
+            ),
+            (
+                "close_paren_inside_literal_is_one_value",
+                "VALUES 'a)b', 2",
+                "VALUES ('a)b'), (2)",
+            ),
+            (
+                "close_paren_inside_comment_between_rows_is_ignored",
+                "INSERT INTO t VALUES 1 /* ) */, 2",
+                "INSERT INTO t VALUES (1) /* ) */, (2)",
+            ),
+            (
+                "quoted_table_named_values_is_the_target",
+                "INSERT INTO \"values\" VALUES 1",
+                "INSERT INTO \"values\" VALUES (1)",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = rewrite_paren_less_values(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if !parses(&got) {
+                failures.push(format!("{label}: output does not parse: {got:?}"));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn mixed_bare_and_parenthesized_rows() {
-        // Second row is already a parenthesized single-column row; only the
-        // first needs wrapping.
-        let out = rewrite_paren_less_values("INSERT INTO t VALUES 1, (2)");
-        assert!(parses(&out), "got: {out}");
-        assert_eq!(out, "INSERT INTO t VALUES (1), (2)");
-    }
-
-    #[test]
-    fn bare_function_call_is_one_row_not_split_on_inner_comma() {
-        let out = rewrite_paren_less_values("VALUES coalesce(1, 2)");
-        assert!(parses(&out), "got: {out}");
-        // The inner comma is inside parens, so it is one row, not two.
-        assert_eq!(out, "VALUES (coalesce(1, 2))");
-    }
-
-    #[test]
-    fn string_literal_with_comma_is_one_value() {
-        let out = rewrite_paren_less_values("INSERT INTO t VALUES 'a,b'");
-        assert!(parses(&out), "got: {out}");
-        assert_eq!(out, "INSERT INTO t VALUES ('a,b')");
-    }
-
-    #[test]
-    fn bare_values_in_subquery() {
-        let out = rewrite_paren_less_values("SELECT * FROM (VALUES 1, 2) AS x(a)");
-        assert!(parses(&out), "got: {out}");
-        assert_eq!(out, "SELECT * FROM (VALUES (1), (2)) AS x(a)");
-    }
-
-    #[test]
-    fn column_named_values_is_untouched() {
-        // Parses fine as-is (a column reference), so it is never rewritten.
-        let sql = "SELECT values FROM t";
-        assert_eq!(rewrite_paren_less_values(sql), sql);
-    }
-
-    #[test]
-    fn no_values_keyword_is_untouched() {
-        let sql = "SELECT a, b FROM t WHERE a = 1";
-        assert_eq!(rewrite_paren_less_values(sql), sql);
-    }
-
-    #[test]
-    fn unrelated_parse_error_keeps_original() {
-        // No bare-VALUES rewrite makes this parse, so the original is returned
-        // and the downstream planner surfaces its own error.
-        let sql = "INSERT INTO t VALUES";
-        assert_eq!(rewrite_paren_less_values(sql), sql);
-    }
-
-    #[test]
-    fn bare_values_with_order_by_terminator() {
-        let out = rewrite_paren_less_values("VALUES 1, 2 ORDER BY 1");
-        assert!(parses(&out), "got: {out}");
-        assert_eq!(out, "VALUES (1), (2) ORDER BY 1");
-    }
-
-    // ── Adversarial inputs: comments, quoted identifiers, literals (#630) ──
-
-    #[test]
-    fn leading_line_comment_is_preserved() {
-        let out = rewrite_paren_less_values("-- one row\nINSERT INTO t VALUES 1");
-        assert_eq!(out, "-- one row\nINSERT INTO t VALUES (1)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn leading_block_comment_is_preserved() {
-        let out = rewrite_paren_less_values("/* values ) */ VALUES 1, 2");
-        assert_eq!(out, "/* values ) */ VALUES (1), (2)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn close_paren_inside_literal_is_one_value() {
-        let out = rewrite_paren_less_values("VALUES 'a)b', 2");
-        assert_eq!(out, "VALUES ('a)b'), (2)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn close_paren_inside_comment_between_rows_is_ignored() {
-        let out = rewrite_paren_less_values("INSERT INTO t VALUES 1 /* ) */, 2");
-        assert_eq!(out, "INSERT INTO t VALUES (1) /* ) */, (2)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn quoted_table_named_values_is_the_target() {
-        let out = rewrite_paren_less_values("INSERT INTO \"values\" VALUES 1");
-        assert_eq!(out, "INSERT INTO \"values\" VALUES (1)");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn quoted_column_named_values_is_untouched() {
-        let sql = "SELECT \"values\" FROM t";
-        assert_eq!(rewrite_paren_less_values(sql), sql);
-    }
-
-    #[test]
-    fn values_keyword_inside_literal_is_untouched() {
-        let sql = "SELECT 'values 1, 2' AS s";
-        assert_eq!(rewrite_paren_less_values(sql), sql);
+    fn paren_less_values_unchanged_table() {
+        let cases = [
+            (
+                "already_parenthesized_is_untouched/single",
+                "INSERT INTO t VALUES (1)",
+            ),
+            (
+                "already_parenthesized_is_untouched/two_rows",
+                "VALUES (1), (2)",
+            ),
+            (
+                "already_parenthesized_is_untouched/wide_rows",
+                "INSERT INTO t VALUES (1, 2), (3, 4)",
+            ),
+            // Parses fine as-is (a column reference), so it is never rewritten.
+            ("column_named_values_is_untouched", "SELECT values FROM t"),
+            (
+                "no_values_keyword_is_untouched",
+                "SELECT a, b FROM t WHERE a = 1",
+            ),
+            // No bare-VALUES rewrite makes this parse, so the original is
+            // returned and the downstream planner surfaces its own error.
+            (
+                "unrelated_parse_error_keeps_original",
+                "INSERT INTO t VALUES",
+            ),
+            // (#630)
+            (
+                "quoted_column_named_values_is_untouched",
+                "SELECT \"values\" FROM t",
+            ),
+            (
+                "values_keyword_inside_literal_is_untouched",
+                "SELECT 'values 1, 2' AS s",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let got = rewrite_paren_less_values(sql);
+            if got != sql {
+                failures.push(format!("{label}: got {got:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     mod props {

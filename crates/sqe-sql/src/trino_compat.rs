@@ -2137,417 +2137,753 @@ fn int_literal_expr(n: u64) -> Expr {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cast_as_json_rewritten_to_to_json() {
-        let out = rewrite_trino_compat("SELECT CAST(123 AS JSON)");
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("to_json"),
-            "expected to_json in rewritten SQL, got: {out}"
-        );
-        assert!(
-            !lower.contains("as json"),
-            "expected `AS JSON` to be removed, got: {out}"
-        );
+    /// One row of an "output contains / lacks" table. Unset fields are not
+    /// checked.
+    #[derive(Default)]
+    struct Out<'a> {
+        label: &'a str,
+        sql: &'a str,
+        /// Case-sensitive substrings the output must contain / must not.
+        has: &'a [&'a str],
+        lacks: &'a [&'a str],
+        /// The lower-cased output must contain / must not (needles lower-case).
+        has_ci: &'a [&'a str],
+        lacks_ci: &'a [&'a str],
+        /// The upper-cased output must contain / must not (needles upper-case).
+        has_up: &'a [&'a str],
+        lacks_up: &'a [&'a str],
+        /// At least one of these must appear in the lower-cased output.
+        any_ci: &'a [&'a str],
+        /// (needle, occurrences) in the output; an empty needle is unchecked.
+        count: (&'a str, usize),
+        /// The output must equal the input.
+        same: bool,
+        /// The output must equal this text.
+        exact: Option<&'a str>,
     }
 
-    #[test]
-    fn cast_as_json_with_complex_expr() {
-        // The expression inside the CAST should round-trip intact.
-        let out = rewrite_trino_compat("SELECT CAST(a + b * 2 AS JSON) FROM t");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("to_json"));
-        assert!(out.contains("a + b * 2"), "operands should survive: {out}");
-    }
-
-    #[test]
-    fn nested_cast_as_json() {
-        // Nested CASTs: outer is AS JSON, inner is AS BIGINT.
-        let out = rewrite_trino_compat("SELECT CAST(CAST(x AS BIGINT) AS JSON) FROM t");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("to_json"), "outer cast missing: {out}");
-        assert!(lower.contains("cast"), "inner cast removed: {out}");
-        assert!(lower.contains("bigint"), "BIGINT type removed: {out}");
-    }
-
-    #[test]
-    fn cast_of_json_value_is_the_identity() {
-        let out = rewrite_trino_compat("SELECT CAST(json_parse(s) AS JSON) FROM t");
-        assert_eq!(out, "SELECT json_parse(s) FROM t");
-        let out = rewrite_trino_compat("SELECT CAST(json_extract(s, '$.a') AS JSON) FROM t");
-        assert_eq!(out, "SELECT json_extract(s, '$.a') FROM t");
-        let out = rewrite_trino_compat("SELECT CAST(CAST(x AS JSON) AS JSON) FROM t");
-        assert_eq!(out, "SELECT to_json(x) FROM t");
-    }
-
-    /// An array literal of JSON values goes to the function that embeds the
-    /// elements (#848); any other element keeps `to_json`.
-    #[test]
-    fn cast_of_array_of_json_embeds_the_elements() {
-        let out =
-            rewrite_trino_compat(r#"SELECT CAST(ARRAY[json_parse('{"a":1}'), NULL] AS JSON)"#);
-        assert_eq!(
-            out,
-            r#"SELECT __sqe_json_array_of_json(ARRAY[json_parse('{"a":1}'), NULL])"#
-        );
-        let out = rewrite_trino_compat(
-            "SELECT CAST(ARRAY[CAST(ARRAY[json_parse(s)] AS JSON)] AS JSON) FROM t",
-        );
-        assert_eq!(
-            out,
-            "SELECT __sqe_json_array_of_json(ARRAY[__sqe_json_array_of_json(ARRAY[json_parse(s)])]) FROM t"
-        );
-        let out = rewrite_trino_compat("SELECT CAST(ARRAY[json_parse(s), s] AS JSON) FROM t");
-        assert_eq!(out, "SELECT to_json(ARRAY[json_parse(s), s]) FROM t");
-        let out = rewrite_trino_compat("SELECT CAST(ARRAY[NULL] AS JSON)");
-        assert_eq!(out, "SELECT to_json(ARRAY[NULL])");
-    }
-
-    #[test]
-    fn no_cast_returns_input_unchanged() {
-        let sql = "SELECT a, b FROM t WHERE c > 5";
-        let out = rewrite_trino_compat(sql);
-        assert_eq!(out, sql);
-    }
-
-    #[test]
-    fn unparseable_input_returns_input_unchanged() {
-        // Not even valid SQL; the rewriter must not panic and should
-        // return the input verbatim so DataFusion produces its own error.
-        let sql = "this is not SQL { @ }";
-        let out = rewrite_trino_compat(sql);
-        assert_eq!(out, sql);
-    }
-
-    #[test]
-    fn other_cast_types_unchanged() {
-        // Only AS JSON is rewritten. CAST AS BIGINT etc. must stay intact.
-        let out = rewrite_trino_compat("SELECT CAST('123' AS BIGINT)");
-        assert!(
-            out.to_ascii_lowercase().contains("cast")
-                && out.to_ascii_lowercase().contains("bigint"),
-            "non-JSON CAST should be preserved: {out}"
-        );
-    }
-
-    #[test]
-    fn cast_as_json_in_where_clause() {
-        let out = rewrite_trino_compat("SELECT 1 FROM t WHERE CAST(payload AS JSON) IS NOT NULL");
-        assert!(
-            out.to_ascii_lowercase().contains("to_json"),
-            "WHERE-clause CAST should be rewritten: {out}"
-        );
-    }
-
-    // ─── max(x, n) / min(x, n) -> max_n / min_n ────────────────────────────
-
-    #[test]
-    fn two_argument_max_min_become_max_n_min_n() {
-        let out = rewrite_trino_compat("SELECT max(x, 2), min(y, 3) FROM t");
-        assert!(out.contains("max_n(x, 2)"), "{out}");
-        assert!(out.contains("min_n(y, 3)"), "{out}");
-    }
-
-    #[test]
-    fn one_argument_max_min_are_untouched() {
-        let out = rewrite_trino_compat("SELECT max(x), min(y) FROM t");
-        assert!(out.contains("max(x)") && out.contains("min(y)"), "{out}");
-        assert!(!out.contains("max_n") && !out.contains("min_n"), "{out}");
-    }
-
-    #[test]
-    fn windowed_two_argument_max_is_untouched() {
-        let out = rewrite_trino_compat("SELECT max(x, 2) OVER (PARTITION BY g) FROM t");
-        assert!(!out.contains("max_n"), "{out}");
-        assert!(out.contains("max(x, 2) OVER"), "{out}");
-    }
-
-    // ─── CAST AS VARBINARY -> BYTEA (#339) ─────────────────────────────────
-
-    #[test]
-    fn cast_as_varbinary_rewritten_to_bytea() {
-        let out = rewrite_trino_compat("SELECT CAST('abc' AS VARBINARY)");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("bytea"), "expected BYTEA target: {out}");
-        assert!(
-            !lower.contains("varbinary"),
-            "VARBINARY should be gone: {out}"
-        );
-    }
-
-    #[test]
-    fn cast_as_binary_rewritten_to_bytea() {
-        let out = rewrite_trino_compat("SELECT CAST(x AS BINARY) FROM t");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("bytea"), "expected BYTEA target: {out}");
-    }
-
-    #[test]
-    fn cast_as_varbinary_preserves_inner_expr() {
-        let out = rewrite_trino_compat("SELECT CAST(from_hex(h) AS VARBINARY) FROM t");
-        assert!(
-            out.contains("from_hex(h)"),
-            "inner expr should survive: {out}"
-        );
-        assert!(out.to_ascii_lowercase().contains("bytea"));
-    }
-
-    // ─── listagg WITHIN GROUP -> string_agg (#340) ─────────────────────────
-
-    #[test]
-    fn listagg_within_group_rewritten_to_string_agg() {
-        let out = rewrite_trino_compat(
-            "SELECT listagg(name, ',') WITHIN GROUP (ORDER BY name) FROM nation",
-        );
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("string_agg"), "expected string_agg: {out}");
-        assert!(
-            !lower.contains("within group"),
-            "WITHIN GROUP should be gone: {out}"
-        );
-        assert!(
-            lower.contains("order by name"),
-            "ordering should move inline: {out}"
-        );
-    }
-
-    #[test]
-    fn try_division_guards_divisor_with_nullif() {
-        let out = rewrite_trino_compat("SELECT try(1/0)");
-        let lower = out.to_ascii_lowercase();
-        assert!(!lower.contains("try("), "try wrapper should be gone: {out}");
-        assert!(
-            lower.contains("nullif(0, 0)"),
-            "divisor guard missing: {out}"
-        );
-    }
-
-    #[test]
-    fn try_cast_becomes_try_cast() {
-        let out = rewrite_trino_compat("SELECT try(CAST('x' AS integer))");
-        let lower = out.to_ascii_lowercase();
-        assert!(!lower.contains("try("), "try wrapper should be gone: {out}");
-        assert!(
-            lower.contains("try_cast('x' as int"),
-            "cast not made safe: {out}"
-        );
-    }
-
-    #[test]
-    fn try_of_safe_expression_unwraps() {
-        let out = rewrite_trino_compat("SELECT try(1+1)");
-        assert!(!out.to_ascii_lowercase().contains("try"), "{out}");
-        assert!(out.contains("1 + 1"), "{out}");
-    }
-
-    #[test]
-    fn try_nested_operations_all_guarded() {
-        let out = rewrite_trino_compat("SELECT try(CAST(a AS bigint) / b % c) FROM t");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("try_cast(a as bigint"), "{out}");
-        assert!(lower.contains("nullif(b, 0)"), "{out}");
-        assert!(lower.contains("nullif(c, 0)"), "{out}");
-    }
-
-    #[test]
-    fn try_cast_function_untouched() {
-        // `try_cast(...)` already works; the rewriter must not touch it.
-        let sql = "SELECT try_cast('x' AS integer)";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn quoted_try_column_function_untouched() {
-        // A quoted "try" is a genuine user function/column, not the wrapper.
-        let sql = "SELECT \"try\"(x) FROM t";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    /// DataFusion 55 applies a `WITH RECURSIVE t(n)` column list itself
-    /// (#348), so the SQL reaches it unchanged. Semantics: sqe-catalog
-    /// `native_trino_syntax`.
-    #[test]
-    fn recursive_cte_passes_through_unchanged() {
-        let sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) \
-                   SELECT count(*) FROM t";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn unnest_with_ordinality_becomes_row_number_derived_table() {
-        let out =
-            rewrite_trino_compat("SELECT * FROM UNNEST(ARRAY[1,2]) WITH ORDINALITY AS t(x, n)");
-        let lower = out.to_ascii_lowercase();
-        assert!(!lower.contains("ordinality"), "{out}");
-        assert!(lower.contains("row_number() over () as n"), "{out}");
-        assert!(
-            lower.contains("unnest(array[1, 2]) as __sqe_unnest (x)"),
-            "{out}"
-        );
-        assert!(lower.contains(") as t"), "{out}");
-    }
-
-    #[test]
-    fn unnest_ordinality_correlated_left_alone() {
-        // A column reference in the array expr means the factor is
-        // correlated; a global row number would be wrong, so no rewrite.
-        let sql = "SELECT * FROM tbl, UNNEST(tbl.arr) WITH ORDINALITY AS t(x, n)";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn unnest_ordinality_without_alias_columns_left_alone() {
-        let sql = "SELECT * FROM UNNEST(ARRAY[1,2]) WITH ORDINALITY AS t";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn unnest_without_ordinality_untouched() {
-        let sql = "SELECT * FROM UNNEST(ARRAY[1,2]) AS t(x)";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn posexplode_becomes_pos_and_col_unnests() {
-        let out = rewrite_trino_compat("SELECT id, posexplode(a) FROM t");
-        assert_eq!(
-            out,
-            "SELECT id, unnest(range(0, CAST(array_length(a) AS BIGINT))) AS pos, \
-             unnest(a) AS col FROM t"
-        );
-    }
-
-    #[test]
-    fn posexplode_keeps_a_two_name_alias() {
-        let out = rewrite_trino_compat("SELECT posexplode(a) AS (p, v) FROM t");
-        assert!(out.contains(") AS p, unnest(a) AS v FROM t"), "{out}");
-    }
-
-    #[test]
-    fn explode_becomes_unnest_named_col() {
-        assert_eq!(
-            rewrite_trino_compat("SELECT explode(a) FROM t"),
-            "SELECT unnest(a) AS col FROM t"
-        );
-        assert_eq!(
-            rewrite_trino_compat("SELECT explode(a) AS x FROM t"),
-            "SELECT unnest(a) AS x FROM t"
-        );
-    }
-
-    #[test]
-    fn explode_in_subquery_and_union_branch_rewritten() {
-        let out = rewrite_trino_compat(
-            "SELECT * FROM (SELECT explode(a) FROM t) UNION ALL SELECT explode(b) FROM u",
-        );
-        assert!(!out.contains("explode"), "{out}");
-        assert_eq!(out.matches("unnest(").count(), 2, "{out}");
-    }
-
-    #[test]
-    fn explode_inside_an_expression_or_quoted_untouched() {
-        for sql in [
-            "SELECT explode(a) + 1 FROM t",
-            "SELECT \"explode\"(a) FROM t",
-            "SELECT posexplode(a) AS p FROM t",
-            "SELECT explode_count FROM t",
-        ] {
-            assert_eq!(rewrite_trino_compat(sql), sql);
+    fn check_out(rows: &[Out], rewrite: impl Fn(&str) -> String) -> Vec<String> {
+        let mut failures = Vec::new();
+        for r in rows {
+            let out = rewrite(r.sql);
+            let lower = out.to_ascii_lowercase();
+            let upper = out.to_uppercase();
+            let mut bad = |what: String| failures.push(format!("{}: {what}: {out}", r.label));
+            for n in r.has {
+                if !out.contains(n) {
+                    bad(format!("lacks {n:?}"));
+                }
+            }
+            for n in r.lacks {
+                if out.contains(n) {
+                    bad(format!("contains {n:?}"));
+                }
+            }
+            for n in r.has_ci {
+                if !lower.contains(n) {
+                    bad(format!("lacks (ci) {n:?}"));
+                }
+            }
+            for n in r.lacks_ci {
+                if lower.contains(n) {
+                    bad(format!("contains (ci) {n:?}"));
+                }
+            }
+            for n in r.has_up {
+                if !upper.contains(n) {
+                    bad(format!("lacks (up) {n:?}"));
+                }
+            }
+            for n in r.lacks_up {
+                if upper.contains(n) {
+                    bad(format!("contains (up) {n:?}"));
+                }
+            }
+            if !r.any_ci.is_empty() && !r.any_ci.iter().any(|n| lower.contains(n)) {
+                bad(format!("has none of {:?}", r.any_ci));
+            }
+            if !r.count.0.is_empty() && out.matches(r.count.0).count() != r.count.1 {
+                bad(format!("{:?} count != {}", r.count.0, r.count.1));
+            }
+            if r.same && out != r.sql {
+                bad("changed the input".to_string());
+            }
+            if let Some(e) = r.exact {
+                if out != e {
+                    bad(format!("want {e:?}"));
+                }
+            }
         }
+        failures
     }
 
     #[test]
-    fn listagg_without_within_group_untouched_by_this_rewrite() {
-        // No WITHIN GROUP -> this rewrite must not fire (listagg is a UDF alias
-        // that already works). The text should be unchanged.
-        let sql = "SELECT listagg(name, ',') FROM nation";
-        let out = rewrite_trino_compat(sql);
-        assert_eq!(out, sql, "bare listagg should be left alone: {out}");
+    fn rewrite_trino_compat_contains_table() {
+        let rows = [
+            Out {
+                label: "cast_as_json_rewritten_to_to_json",
+                sql: "SELECT CAST(123 AS JSON)",
+                has_ci: &["to_json"],
+                lacks_ci: &["as json"],
+                ..Default::default()
+            },
+            // The expression inside the CAST should round-trip intact.
+            Out {
+                label: "cast_as_json_with_complex_expr",
+                sql: "SELECT CAST(a + b * 2 AS JSON) FROM t",
+                has: &["a + b * 2"],
+                has_ci: &["to_json"],
+                ..Default::default()
+            },
+            // Nested CASTs: outer is AS JSON, inner is AS BIGINT.
+            Out {
+                label: "nested_cast_as_json",
+                sql: "SELECT CAST(CAST(x AS BIGINT) AS JSON) FROM t",
+                has_ci: &["to_json", "cast", "bigint"],
+                ..Default::default()
+            },
+            // Only AS JSON is rewritten. CAST AS BIGINT etc. must stay intact.
+            Out {
+                label: "other_cast_types_unchanged",
+                sql: "SELECT CAST('123' AS BIGINT)",
+                has_ci: &["cast", "bigint"],
+                ..Default::default()
+            },
+            Out {
+                label: "cast_as_json_in_where_clause",
+                sql: "SELECT 1 FROM t WHERE CAST(payload AS JSON) IS NOT NULL",
+                has_ci: &["to_json"],
+                ..Default::default()
+            },
+            // max(x, n) / min(x, n) -> max_n / min_n
+            Out {
+                label: "two_argument_max_min_become_max_n_min_n",
+                sql: "SELECT max(x, 2), min(y, 3) FROM t",
+                has: &["max_n(x, 2)", "min_n(y, 3)"],
+                ..Default::default()
+            },
+            Out {
+                label: "one_argument_max_min_are_untouched",
+                sql: "SELECT max(x), min(y) FROM t",
+                has: &["max(x)", "min(y)"],
+                lacks: &["max_n", "min_n"],
+                ..Default::default()
+            },
+            Out {
+                label: "windowed_two_argument_max_is_untouched",
+                sql: "SELECT max(x, 2) OVER (PARTITION BY g) FROM t",
+                has: &["max(x, 2) OVER"],
+                lacks: &["max_n"],
+                ..Default::default()
+            },
+            // CAST AS VARBINARY -> BYTEA (#339)
+            Out {
+                label: "cast_as_varbinary_rewritten_to_bytea",
+                sql: "SELECT CAST('abc' AS VARBINARY)",
+                has_ci: &["bytea"],
+                lacks_ci: &["varbinary"],
+                ..Default::default()
+            },
+            Out {
+                label: "cast_as_binary_rewritten_to_bytea",
+                sql: "SELECT CAST(x AS BINARY) FROM t",
+                has_ci: &["bytea"],
+                ..Default::default()
+            },
+            Out {
+                label: "cast_as_varbinary_preserves_inner_expr",
+                sql: "SELECT CAST(from_hex(h) AS VARBINARY) FROM t",
+                has: &["from_hex(h)"],
+                has_ci: &["bytea"],
+                ..Default::default()
+            },
+            // listagg WITHIN GROUP -> string_agg (#340)
+            Out {
+                label: "listagg_within_group_rewritten_to_string_agg",
+                sql: "SELECT listagg(name, ',') WITHIN GROUP (ORDER BY name) FROM nation",
+                has_ci: &["string_agg", "order by name"],
+                lacks_ci: &["within group"],
+                ..Default::default()
+            },
+            Out {
+                label: "try_division_guards_divisor_with_nullif",
+                sql: "SELECT try(1/0)",
+                has_ci: &["nullif(0, 0)"],
+                lacks_ci: &["try("],
+                ..Default::default()
+            },
+            Out {
+                label: "try_cast_becomes_try_cast",
+                sql: "SELECT try(CAST('x' AS integer))",
+                has_ci: &["try_cast('x' as int"],
+                lacks_ci: &["try("],
+                ..Default::default()
+            },
+            Out {
+                label: "try_of_safe_expression_unwraps",
+                sql: "SELECT try(1+1)",
+                has: &["1 + 1"],
+                lacks_ci: &["try"],
+                ..Default::default()
+            },
+            Out {
+                label: "try_nested_operations_all_guarded",
+                sql: "SELECT try(CAST(a AS bigint) / b % c) FROM t",
+                has_ci: &["try_cast(a as bigint", "nullif(b, 0)", "nullif(c, 0)"],
+                ..Default::default()
+            },
+            Out {
+                label: "unnest_with_ordinality_becomes_row_number_derived_table",
+                sql: "SELECT * FROM UNNEST(ARRAY[1,2]) WITH ORDINALITY AS t(x, n)",
+                has_ci: &[
+                    "row_number() over () as n",
+                    "unnest(array[1, 2]) as __sqe_unnest (x)",
+                    ") as t",
+                ],
+                lacks_ci: &["ordinality"],
+                ..Default::default()
+            },
+            Out {
+                label: "posexplode_keeps_a_two_name_alias",
+                sql: "SELECT posexplode(a) AS (p, v) FROM t",
+                has: &[") AS p, unnest(a) AS v FROM t"],
+                ..Default::default()
+            },
+            Out {
+                label: "explode_in_subquery_and_union_branch_rewritten",
+                sql: "SELECT * FROM (SELECT explode(a) FROM t) UNION ALL SELECT explode(b) FROM u",
+                lacks: &["explode"],
+                count: ("unnest(", 2),
+                ..Default::default()
+            },
+            // Genuine ordered-set aggregates keep their WITHIN GROUP clause.
+            Out {
+                label: "percentile_cont_within_group_not_rewritten",
+                sql: "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t",
+                has_ci: &["within group"],
+                lacks_ci: &["string_agg"],
+                ..Default::default()
+            },
+            // Metadata $-syntax rewriter
+            Out {
+                label: "dollar_snapshots_single_quoted_full_name",
+                sql: r#"SELECT * FROM "ns.t$snapshots""#,
+                has_ci: &["table_snapshots('ns', 't')"],
+                lacks_ci: &["$snapshots"],
+                ..Default::default()
+            },
+            Out {
+                label: "dollar_snapshots_split_quoted_idents",
+                sql: r#"SELECT * FROM "ns"."t$snapshots""#,
+                has_ci: &["table_snapshots('ns', 't')"],
+                ..Default::default()
+            },
+            Out {
+                label: "dollar_suffix_case_insensitive",
+                sql: r#"SELECT * FROM "ns.t$SNAPSHOTS""#,
+                has_ci: &["table_snapshots('ns', 't')"],
+                ..Default::default()
+            },
+            // `$wat` is not a known metadata table; the rewriter must not fire.
+            Out {
+                label: "unknown_dollar_suffix_left_alone",
+                sql: r#"SELECT * FROM "ns.t$wat""#,
+                lacks_ci: &["table_wat("],
+                ..Default::default()
+            },
+            // `t$snapshots_archive` does not match the suffix list.
+            Out {
+                label: "dollar_in_normal_table_name_left_alone",
+                sql: r#"SELECT * FROM "ns.t$snapshots_archive""#,
+                lacks_ci: &["table_snapshots("],
+                ..Default::default()
+            },
+            // Single-segment `"t$snapshots"` cannot become a TVF call (no ns).
+            Out {
+                label: "no_namespace_dollar_table_left_alone",
+                sql: r#"SELECT * FROM "t$snapshots""#,
+                lacks_ci: &["table_snapshots("],
+                ..Default::default()
+            },
+            Out {
+                label: "fetch_first_only_becomes_limit",
+                sql: "SELECT x FROM t FETCH FIRST 5 ROWS ONLY",
+                has_ci: &["limit 5"],
+                lacks_ci: &["fetch"],
+                ..Default::default()
+            },
+            Out {
+                label: "fetch_first_only_no_count_is_limit_one",
+                sql: "SELECT x FROM t FETCH FIRST ROW ONLY",
+                has_ci: &["limit 1"],
+                ..Default::default()
+            },
+            Out {
+                label: "fetch_only_preserves_offset",
+                sql: "SELECT x FROM t OFFSET 5 ROWS FETCH FIRST 2 ROWS ONLY",
+                has_ci: &["limit 2", "offset 5"],
+                lacks_ci: &["fetch"],
+                ..Default::default()
+            },
+            // WITH TIES has no meaning without ORDER BY; leave it for the planner.
+            Out {
+                label: "fetch_with_ties_without_order_by_left_alone",
+                sql: "SELECT x FROM t FETCH FIRST 1 ROW WITH TIES",
+                has_ci: &["fetch"],
+                ..Default::default()
+            },
+            // `SELECT *` cannot be re-projected in the outer query without
+            // leaking the synthetic rank column, so the rewrite declines.
+            Out {
+                label: "fetch_with_ties_wildcard_left_alone",
+                sql: "SELECT * FROM t ORDER BY x FETCH FIRST 1 ROW WITH TIES",
+                has_ci: &["fetch"],
+                ..Default::default()
+            },
+            Out {
+                label: "fetch_percent_left_alone",
+                sql: "SELECT x FROM t ORDER BY x FETCH FIRST 10 PERCENT ROWS ONLY",
+                has_ci: &["fetch"],
+                ..Default::default()
+            },
+            // Aliasing the metadata table should be preserved through rewrite.
+            Out {
+                label: "dollar_table_with_alias",
+                sql: r#"SELECT s.committed_at FROM "ns.t$snapshots" AS s"#,
+                has_ci: &["table_snapshots('ns', 't')"],
+                any_ci: &[" s", "as s"],
+                ..Default::default()
+            },
+            // Both rewriters should fire in one query.
+            Out {
+                label: "dollar_table_combined_with_cast_as_json",
+                sql: r#"SELECT CAST(snapshot_id AS JSON) FROM "ns.t$snapshots""#,
+                has_ci: &["to_json", "table_snapshots('ns', 't')"],
+                ..Default::default()
+            },
+            // catalog.schema.table: Polaris wants the bare schema as the
+            // namespace, so the catalog moves to a third argument (#317).
+            Out {
+                label: "dollar_table_three_segment_namespace",
+                sql: r#"SELECT * FROM "cat"."schema"."t$snapshots""#,
+                has_ci: &["table_snapshots('schema', 't', 'cat')"],
+                ..Default::default()
+            },
+            // The single-identifier dotted form splits the same way.
+            Out {
+                label: "dollar_table_three_segment_single_ident",
+                sql: r#"SELECT * FROM "cat.schema.t$snapshots""#,
+                has_ci: &["table_snapshots('schema', 't', 'cat')"],
+                ..Default::default()
+            },
+            // sqlparser parses bare `current_schema` as a column identifier, so
+            // it must be rewritten to `current_schema()` for the session UDF. (#1)
+            Out {
+                label: "rewrites_bare_current_schema_to_call_form",
+                sql: "SELECT current_schema",
+                has_ci: &["current_schema()"],
+                ..Default::default()
+            },
+            // A quoted identifier is a real column reference, not the keyword.
+            Out {
+                label: "quoted_current_schema_column_is_left_untouched",
+                sql: r#"SELECT "current_schema" FROM t"#,
+                lacks: &["current_schema()"],
+                ..Default::default()
+            },
+            // Under the DuckDB dialect (the coordinator session's parser
+            // dialect) bare `current_catalog` parses as a column identifier.
+            Out {
+                label: "rewrites_bare_current_catalog_to_call_form",
+                sql: "SELECT current_catalog",
+                has_ci: &["current_catalog()"],
+                ..Default::default()
+            },
+            Out {
+                label: "quoted_current_catalog_column_is_left_untouched",
+                sql: r#"SELECT "current_catalog" FROM t"#,
+                lacks: &["current_catalog()"],
+                ..Default::default()
+            },
+            // Trino UUID / IPADDRESS casts have no DataFusion equivalent; map to
+            // VARCHAR so the read path succeeds. (#6)
+            Out {
+                label: "rewrites_cast_uuid_and_ipaddress_to_varchar/uuid",
+                sql: "SELECT CAST(id AS UUID) FROM t",
+                has_up: &["CAST(ID AS VARCHAR)"],
+                lacks_up: &["AS UUID"],
+                ..Default::default()
+            },
+            Out {
+                label: "rewrites_cast_uuid_and_ipaddress_to_varchar/ipaddress",
+                sql: "SELECT CAST(addr AS ipaddress) FROM t",
+                has_up: &["CAST(ADDR AS VARCHAR)"],
+                lacks_up: &["IPADDRESS"],
+                ..Default::default()
+            },
+            // Trino `UUID '<text>'` -> a plain string literal (#326).
+            Out {
+                label: "rewrites_uuid_literal_to_string",
+                sql: "SELECT UUID 'bdeb4567-89ab-cdef-0123-456789abcdef' AS u",
+                has: &["'bdeb4567-89ab-cdef-0123-456789abcdef'"],
+                lacks_up: &["UUID '"],
+                ..Default::default()
+            },
+            // CAST(ROW(...) AS ROW(name type, ...)) -> named_struct with
+            // per-field CAST. Trino's named-row semantics. (#7)
+            Out {
+                label: "cast_row_to_named_row_uses_named_struct",
+                sql: "SELECT CAST(ROW(1, 'a') AS ROW(x int, y varchar))",
+                has_ci: &[
+                    "named_struct(",
+                    "'x'",
+                    "'y'",
+                    "cast(1 as int)",
+                    "cast('a' as varchar)",
+                ],
+                lacks_ci: &["as row("],
+                ..Default::default()
+            },
+            // The inner expr is not a ROW/struct constructor, so named_struct
+            // must not fire.
+            Out {
+                label: "cast_struct_column_to_row_is_left_alone",
+                sql: "SELECT CAST(c AS ROW(x int, y varchar)) FROM t",
+                lacks_ci: &["named_struct("],
+                ..Default::default()
+            },
+            // Field count != constructor arg count: no half-built named_struct.
+            Out {
+                label: "cast_row_arg_count_mismatch_left_alone",
+                sql: "SELECT CAST(ROW(1) AS ROW(x int, y varchar))",
+                lacks_ci: &["named_struct("],
+                ..Default::default()
+            },
+            // A non-UUID/ipaddress custom type must not be rewritten to VARCHAR.
+            Out {
+                label: "leaves_other_custom_casts_untouched",
+                sql: "SELECT CAST(x AS BIGINT) FROM t",
+                lacks_up: &["VARCHAR"],
+                ..Default::default()
+            },
+        ];
+        let failures = check_out(&rows, rewrite_trino_compat);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn percentile_cont_within_group_not_rewritten() {
-        // Genuine ordered-set aggregates keep their WITHIN GROUP clause.
-        let out =
-            rewrite_trino_compat("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t");
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("within group"),
-            "WITHIN GROUP must survive: {out}"
-        );
-        assert!(
-            !lower.contains("string_agg"),
-            "must not become string_agg: {out}"
-        );
+    fn alias_anonymous_select_columns_table() {
+        let rows = [
+            Out {
+                label: "anonymous_expression_gets_col0",
+                sql: "SELECT 1 + 1",
+                has: &["AS _col0"],
+                ..Default::default()
+            },
+            Out {
+                label: "insert_source_columns_get_names_so_equal_literals_plan",
+                sql: "INSERT INTO t (a, b) SELECT 15, 15",
+                has: &["15 AS _col0, 15 AS _col1"],
+                ..Default::default()
+            },
+            Out {
+                label: "insert_source_columns_get_names_so_equal_literals_plan/values",
+                sql: "INSERT INTO t VALUES (1, 1)",
+                same: true,
+                ..Default::default()
+            },
+            // Trino numbers by absolute position: plain `a` keeps its name, the
+            // expression at position 1 becomes _col1, the literal at 2 _col2.
+            Out {
+                label: "col_index_is_absolute_select_position",
+                sql: "SELECT a, 2 + 2, 'h' FROM t",
+                has: &["'h' AS _col2"],
+                has_ci: &["2 + 2 as _col1"],
+                lacks: &["a AS _col0"],
+                ..Default::default()
+            },
+            // The canonical Trino case: SELECT a, count(*) -> a, _col1.
+            Out {
+                label: "aggregate_after_plain_column_is_col1",
+                sql: "SELECT a, count(*) FROM t GROUP BY a",
+                has_ci: &["count(*) as _col1"],
+                ..Default::default()
+            },
+            Out {
+                label: "explicit_alias_is_preserved",
+                sql: "SELECT 1 + 1 AS total, 2 * 2",
+                has: &["AS total", "AS _col1"],
+                lacks_ci: &["as _col0"],
+                ..Default::default()
+            },
+            // No rename fired -> input returned verbatim.
+            Out {
+                label: "qualified_column_reference_is_not_aliased",
+                sql: "SELECT t.a, t.b FROM t",
+                lacks_ci: &["_col"],
+                exact: Some("SELECT t.a, t.b FROM t"),
+                ..Default::default()
+            },
+            // A wildcard makes following positions uncomputable, so the whole
+            // projection is left alone.
+            Out {
+                label: "projection_with_wildcard_is_skipped",
+                sql: "SELECT *, 1 + 1 FROM t",
+                same: true,
+                ..Default::default()
+            },
+            // Output column names come from the first branch of a UNION.
+            Out {
+                label: "union_aliases_leftmost_select",
+                sql: "SELECT 1 + 1 UNION SELECT 2 + 2",
+                has: &["AS _col0"],
+                ..Default::default()
+            },
+        ];
+        let failures = check_out(&rows, alias_anonymous_select_columns);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    // ─── information_schema tag views ──────────────────────────────────────
-
     #[test]
-    fn tag_views_rewrite_to_the_function() {
-        let cases = [
+    fn rewrite_trino_compat_unchanged_table() {
+        let rows = [
             (
+                "no_cast_returns_input_unchanged",
+                "SELECT a, b FROM t WHERE c > 5",
+            ),
+            // Not even valid SQL; the rewriter must not panic and should
+            // return the input verbatim so DataFusion produces its own error.
+            (
+                "unparseable_input_returns_input_unchanged",
+                "this is not SQL { @ }",
+            ),
+            // `try_cast(...)` already works; the rewriter must not touch it.
+            (
+                "try_cast_function_untouched",
+                "SELECT try_cast('x' AS integer)",
+            ),
+            // A quoted "try" is a genuine user function/column, not the wrapper.
+            (
+                "quoted_try_column_function_untouched",
+                "SELECT \"try\"(x) FROM t",
+            ),
+            // DataFusion 55 applies a `WITH RECURSIVE t(n)` column list itself
+            // (#348). Semantics: sqe-catalog `native_trino_syntax`.
+            (
+                "recursive_cte_passes_through_unchanged",
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) \
+                 SELECT count(*) FROM t",
+            ),
+            // A column reference in the array expr means the factor is
+            // correlated; a global row number would be wrong, so no rewrite.
+            (
+                "unnest_ordinality_correlated_left_alone",
+                "SELECT * FROM tbl, UNNEST(tbl.arr) WITH ORDINALITY AS t(x, n)",
+            ),
+            (
+                "unnest_ordinality_without_alias_columns_left_alone",
+                "SELECT * FROM UNNEST(ARRAY[1,2]) WITH ORDINALITY AS t",
+            ),
+            (
+                "unnest_without_ordinality_untouched",
+                "SELECT * FROM UNNEST(ARRAY[1,2]) AS t(x)",
+            ),
+            (
+                "explode_inside_an_expression_or_quoted_untouched/plus",
+                "SELECT explode(a) + 1 FROM t",
+            ),
+            (
+                "explode_inside_an_expression_or_quoted_untouched/quoted",
+                "SELECT \"explode\"(a) FROM t",
+            ),
+            (
+                "explode_inside_an_expression_or_quoted_untouched/posexplode_alias",
+                "SELECT posexplode(a) AS p FROM t",
+            ),
+            (
+                "explode_inside_an_expression_or_quoted_untouched/column",
+                "SELECT explode_count FROM t",
+            ),
+            // No WITHIN GROUP -> this rewrite must not fire (listagg is a UDF
+            // alias that already works).
+            (
+                "listagg_without_within_group_untouched_by_this_rewrite",
+                "SELECT listagg(name, ',') FROM nation",
+            ),
+            (
+                "other_tables_are_not_tag_views/columns",
+                "SELECT * FROM cat.information_schema.columns",
+            ),
+            (
+                "other_tables_are_not_tag_views/sales_column_tags",
+                "SELECT * FROM cat.sales.column_tags",
+            ),
+            (
+                "other_tables_are_not_tag_views/bare_column_tags",
+                "SELECT * FROM column_tags",
+            ),
+            (
+                "other_tables_are_not_tag_views/four_part",
+                "SELECT * FROM a.b.information_schema.column_tags",
+            ),
+            // Table and column qualifiers, and a struct field reached by plain
+            // dots, are a compound identifier DataFusion resolves itself.
+            (
+                "a_leading_dot_run_is_left_to_the_planner/t_s_a",
+                "SELECT t.s.a FROM t",
+            ),
+            (
+                "a_leading_dot_run_is_left_to_the_planner/s_a",
+                "SELECT s.a FROM t",
+            ),
+            (
+                "a_leading_dot_run_is_left_to_the_planner/subscript",
+                "SELECT l[1] FROM t",
+            ),
+            // Column types in DDL are not rewritten: `timestamp` stays the
+            // microsecond column Iceberg stores.
+            (
+                "ddl_timestamp_columns_are_not_rewritten",
+                "CREATE TABLE t (ts timestamp, tz timestamp with time zone, p timestamp(3))",
+            ),
+            (
+                "timestamp_literal_that_is_not_a_timestamp_is_left_alone",
+                "SELECT TIMESTAMP 'not a time', TIMESTAMP '2024-01-01 10:00:00.'",
+            ),
+            // A bare ROW(...) is DataFusion 55's own row() and reaches it
+            // unchanged. Semantics: sqe-catalog `native_trino_syntax`.
+            (
+                "row_constructor_passes_through_unchanged",
+                "SELECT ROW(1, 'a', true)",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in rows {
+            let out = rewrite_trino_compat(sql);
+            if out != sql {
+                failures.push(format!("{label}: changed to {out}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn rewrite_trino_compat_exact_table() {
+        let rows = [
+            ("cast_of_json_value_is_the_identity/json_parse", "SELECT CAST(json_parse(s) AS JSON) FROM t", "SELECT json_parse(s) FROM t"),
+            (
+                "cast_of_json_value_is_the_identity/json_extract",
+                "SELECT CAST(json_extract(s, '$.a') AS JSON) FROM t",
+                "SELECT json_extract(s, '$.a') FROM t",
+            ),
+            (
+                "cast_of_json_value_is_the_identity/double_cast",
+                "SELECT CAST(CAST(x AS JSON) AS JSON) FROM t",
+                "SELECT to_json(x) FROM t",
+            ),
+            // An array literal of JSON values goes to the function that embeds
+            // the elements (#848); any other element keeps `to_json`.
+            (
+                "cast_of_array_of_json_embeds_the_elements/literal",
+                r#"SELECT CAST(ARRAY[json_parse('{"a":1}'), NULL] AS JSON)"#,
+                r#"SELECT __sqe_json_array_of_json(ARRAY[json_parse('{"a":1}'), NULL])"#,
+            ),
+            (
+                "cast_of_array_of_json_embeds_the_elements/nested",
+                "SELECT CAST(ARRAY[CAST(ARRAY[json_parse(s)] AS JSON)] AS JSON) FROM t",
+                "SELECT __sqe_json_array_of_json(ARRAY[__sqe_json_array_of_json(ARRAY[json_parse(s)])]) FROM t",
+            ),
+            (
+                "cast_of_array_of_json_embeds_the_elements/mixed",
+                "SELECT CAST(ARRAY[json_parse(s), s] AS JSON) FROM t",
+                "SELECT to_json(ARRAY[json_parse(s), s]) FROM t",
+            ),
+            (
+                "cast_of_array_of_json_embeds_the_elements/null_only",
+                "SELECT CAST(ARRAY[NULL] AS JSON)",
+                "SELECT to_json(ARRAY[NULL])",
+            ),
+            (
+                "posexplode_becomes_pos_and_col_unnests",
+                "SELECT id, posexplode(a) FROM t",
+                "SELECT id, unnest(range(0, CAST(array_length(a) AS BIGINT))) AS pos, \
+                 unnest(a) AS col FROM t",
+            ),
+            (
+                "explode_becomes_unnest_named_col/bare",
+                "SELECT explode(a) FROM t",
+                "SELECT unnest(a) AS col FROM t",
+            ),
+            (
+                "explode_becomes_unnest_named_col/aliased",
+                "SELECT explode(a) AS x FROM t",
+                "SELECT unnest(a) AS x FROM t",
+            ),
+            // information_schema tag views
+            (
+                "tag_views_rewrite_to_the_function/column_tags",
                 "SELECT * FROM cat.information_schema.column_tags",
                 "SELECT * FROM sqe_information_schema_tags('column_tags', 'cat') AS column_tags",
             ),
             (
+                "tag_views_rewrite_to_the_function/schema_tags",
                 "SELECT * FROM information_schema.schema_tags",
                 "SELECT * FROM sqe_information_schema_tags('schema_tags') AS schema_tags",
             ),
             (
+                "tag_views_rewrite_to_the_function/catalog_tags_alias",
                 "SELECT c.tag_value FROM \"Cat\".information_schema.CATALOG_TAGS AS c",
                 "SELECT c.tag_value FROM sqe_information_schema_tags('catalog_tags', 'Cat') AS c",
             ),
             (
+                "tag_views_rewrite_to_the_function/where_clause",
                 "SELECT column_tags.tag_name FROM cat.information_schema.column_tags \
                  WHERE column_tags.schema_name = 's'",
                 "SELECT column_tags.tag_name FROM sqe_information_schema_tags('column_tags', 'cat') \
                  AS column_tags WHERE column_tags.schema_name = 's'",
             ),
+            // dot after a subscript becomes a named subscript
+            ("dot_after_a_subscript_becomes_a_named_subscript/1", "SELECT l[1].b FROM t", "SELECT l[1]['b'] FROM t"),
+            ("dot_after_a_subscript_becomes_a_named_subscript/2", "SELECT l[1].b.c FROM t", "SELECT l[1]['b']['c'] FROM t"),
+            ("dot_after_a_subscript_becomes_a_named_subscript/3", "SELECT t.l[1].b FROM t", "SELECT t.l[1]['b'] FROM t"),
+            ("dot_after_a_subscript_becomes_a_named_subscript/4", r#"SELECT s.a[1]."B" FROM t"#, "SELECT s.a[1]['B'] FROM t"),
+            ("dot_after_a_subscript_becomes_a_named_subscript/5", "SELECT m['k'].B FROM t", "SELECT m['k']['b'] FROM t"),
+            ("dot_after_a_subscript_becomes_a_named_subscript/6", "SELECT (s).a FROM t", "SELECT (s)['a'] FROM t"),
+            (
+                "dot_after_a_subscript_becomes_a_named_subscript/7",
+                "SELECT l[1].b[2].c FROM t",
+                "SELECT l[1]['b'][2]['c'] FROM t",
+            ),
+            // The Trino JDBC driver's getUserName() runs exactly this.
+            ("rewrites_bare_current_user_to_quoted_call/lower", "SELECT current_user", r#"SELECT "current_user"()"#),
+            ("rewrites_bare_current_user_to_quoted_call/upper", "SELECT CURRENT_USER", r#"SELECT "current_user"()"#),
+            (
+                "rewrites_bare_current_user_to_quoted_call/quoted_column",
+                r#"SELECT "current_user" FROM t"#,
+                r#"SELECT "current_user" FROM t"#,
+            ),
+            // Trino `JSON '<text>'` -> `json_parse('<text>')` (SQE stores JSON
+            // as Utf8); DataFusion rejects the JSON typed string. (#7)
+            (
+                "rewrites_json_literal_to_json_parse/literal",
+                r#"SELECT JSON '{"a": 1}' AS j"#,
+                r#"SELECT json_parse('{"a": 1}') AS j"#,
+            ),
+            // A cast of the literal is then the identity.
+            (
+                "rewrites_json_literal_to_json_parse/cast_is_identity",
+                r#"SELECT CAST(JSON '[1]' AS JSON)"#,
+                "SELECT json_parse('[1]')",
+            ),
         ];
-        for (sql, want) in cases {
-            assert_eq!(rewrite_trino_compat(sql), want, "{sql}");
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            let out = rewrite_trino_compat(sql);
+            if out != want {
+                failures.push(format!("{label}: got {out:?}, want {want:?}"));
+            }
         }
-    }
-
-    #[test]
-    fn other_tables_are_not_tag_views() {
-        for sql in [
-            "SELECT * FROM cat.information_schema.columns",
-            "SELECT * FROM cat.sales.column_tags",
-            "SELECT * FROM column_tags",
-            "SELECT * FROM a.b.information_schema.column_tags",
-        ] {
-            assert_eq!(rewrite_trino_compat(sql), sql);
-        }
-    }
-
-    // ─── Metadata $-syntax rewriter ────────────────────────────────────────
-
-    #[test]
-    fn dollar_snapshots_single_quoted_full_name() {
-        // Full name in one quoted ident: "ns.t$snapshots"
-        let out = rewrite_trino_compat(r#"SELECT * FROM "ns.t$snapshots""#);
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("table_snapshots('ns', 't')"),
-            "expected TVF call, got: {out}"
-        );
-        assert!(
-            !lower.contains("$snapshots"),
-            "$snapshots literal should be gone: {out}"
-        );
-    }
-
-    #[test]
-    fn dollar_snapshots_split_quoted_idents() {
-        // Two quoted parts: "ns"."t$snapshots"
-        let out = rewrite_trino_compat(r#"SELECT * FROM "ns"."t$snapshots""#);
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("table_snapshots('ns', 't')"),
-            "expected TVF call, got: {out}"
-        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -2569,78 +2905,6 @@ mod tests {
                 "expected {tvf}('ns', 't') for ${suffix}, got: {out}"
             );
         }
-    }
-
-    #[test]
-    fn dollar_suffix_case_insensitive() {
-        // Uppercase suffix should still match.
-        let out = rewrite_trino_compat(r#"SELECT * FROM "ns.t$SNAPSHOTS""#);
-        assert!(
-            out.to_ascii_lowercase()
-                .contains("table_snapshots('ns', 't')"),
-            "uppercase suffix should match, got: {out}"
-        );
-    }
-
-    #[test]
-    fn unknown_dollar_suffix_left_alone() {
-        // `$wat` is not a known metadata table; the rewriter must not fire.
-        // sqlparser may or may not parse this; either way the result must
-        // not contain a TVF call.
-        let out = rewrite_trino_compat(r#"SELECT * FROM "ns.t$wat""#);
-        assert!(
-            !out.to_ascii_lowercase().contains("table_wat("),
-            "unknown $suffix should be left alone, got: {out}"
-        );
-    }
-
-    #[test]
-    fn dollar_in_normal_table_name_left_alone() {
-        // No $<known_kind> suffix means no rewrite. `t$snapshots_archive`
-        // does not match the suffix list and must be preserved.
-        let out = rewrite_trino_compat(r#"SELECT * FROM "ns.t$snapshots_archive""#);
-        assert!(
-            !out.to_ascii_lowercase().contains("table_snapshots("),
-            "non-suffix dollar should not trigger rewrite: {out}"
-        );
-    }
-
-    #[test]
-    fn no_namespace_dollar_table_left_alone() {
-        // Single-segment `"t$snapshots"` cannot become a TVF call (no ns).
-        // Leave it alone so DataFusion produces a table-not-found error.
-        let out = rewrite_trino_compat(r#"SELECT * FROM "t$snapshots""#);
-        assert!(
-            !out.to_ascii_lowercase().contains("table_snapshots("),
-            "single-segment $-table should not be rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn fetch_first_only_becomes_limit() {
-        let out = rewrite_trino_compat("SELECT x FROM t FETCH FIRST 5 ROWS ONLY");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("limit 5"), "ONLY should map to LIMIT: {out}");
-        assert!(!lower.contains("fetch"), "FETCH should be gone: {out}");
-    }
-
-    #[test]
-    fn fetch_first_only_no_count_is_limit_one() {
-        let out = rewrite_trino_compat("SELECT x FROM t FETCH FIRST ROW ONLY");
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("limit 1"),
-            "count-less ONLY is LIMIT 1: {out}"
-        );
-    }
-
-    #[test]
-    fn fetch_only_preserves_offset() {
-        let out = rewrite_trino_compat("SELECT x FROM t OFFSET 5 ROWS FETCH FIRST 2 ROWS ONLY");
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("limit 2"), "ONLY -> LIMIT: {out}");
-        assert!(lower.contains("offset 5"), "OFFSET must survive: {out}");
-        assert!(!lower.contains("fetch"), "FETCH gone: {out}");
     }
 
     #[test]
@@ -2672,93 +2936,6 @@ mod tests {
             lower.matches("committed_at").count(),
             1,
             "committed_at appears only inside RANK's OVER, not the outer ORDER BY: {out}"
-        );
-    }
-
-    #[test]
-    fn fetch_with_ties_without_order_by_left_alone() {
-        // WITH TIES has no meaning without ORDER BY; leave it for the planner.
-        let sql = "SELECT x FROM t FETCH FIRST 1 ROW WITH TIES";
-        let out = rewrite_trino_compat(sql);
-        assert!(
-            out.to_ascii_lowercase().contains("fetch"),
-            "no ORDER BY -> not rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn fetch_with_ties_wildcard_left_alone() {
-        // `SELECT *` cannot be re-projected in the outer query without leaking
-        // the synthetic rank column, so the rewrite declines.
-        let sql = "SELECT * FROM t ORDER BY x FETCH FIRST 1 ROW WITH TIES";
-        let out = rewrite_trino_compat(sql);
-        assert!(
-            out.to_ascii_lowercase().contains("fetch"),
-            "wildcard projection -> not rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn fetch_percent_left_alone() {
-        let sql = "SELECT x FROM t ORDER BY x FETCH FIRST 10 PERCENT ROWS ONLY";
-        let out = rewrite_trino_compat(sql);
-        assert!(
-            out.to_ascii_lowercase().contains("fetch"),
-            "PERCENT is unsupported -> not rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn dollar_table_with_alias() {
-        // Aliasing the metadata table should be preserved through rewrite.
-        let out = rewrite_trino_compat(r#"SELECT s.committed_at FROM "ns.t$snapshots" AS s"#);
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("table_snapshots('ns', 't')"),
-            "expected TVF call, got: {out}"
-        );
-        // sqlparser preserves the AS alias through the rewrite.
-        assert!(
-            lower.contains(" s") || lower.contains("as s"),
-            "alias should survive: {out}"
-        );
-    }
-
-    #[test]
-    fn dollar_table_combined_with_cast_as_json() {
-        // Both rewriters should fire in one query.
-        let out = rewrite_trino_compat(r#"SELECT CAST(snapshot_id AS JSON) FROM "ns.t$snapshots""#);
-        let lower = out.to_ascii_lowercase();
-        assert!(lower.contains("to_json"), "JSON cast missing: {out}");
-        assert!(
-            lower.contains("table_snapshots('ns', 't')"),
-            "TVF call missing: {out}"
-        );
-    }
-
-    #[test]
-    fn dollar_table_three_segment_namespace() {
-        // catalog.schema.table format: three quoted parts. Iceberg/Polaris
-        // wants the bare schema as the namespace, not `catalog.schema`
-        // (passing the catalog-qualified namespace made Polaris fail with
-        // "table does not exist", #317), so the catalog moves to a third
-        // argument.
-        let out = rewrite_trino_compat(r#"SELECT * FROM "cat"."schema"."t$snapshots""#);
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("table_snapshots('schema', 't', 'cat')"),
-            "catalog should be the third argument, got: {out}"
-        );
-    }
-
-    #[test]
-    fn dollar_table_three_segment_single_ident() {
-        // The single-identifier dotted form splits the same way.
-        let out = rewrite_trino_compat(r#"SELECT * FROM "cat.schema.t$snapshots""#);
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("table_snapshots('schema', 't', 'cat')"),
-            "catalog should be the third argument in the single-ident form, got: {out}"
         );
     }
 
@@ -2796,215 +2973,6 @@ mod tests {
         let out = rewrite_trino_compat(&sql);
         // No panic/abort; the deep input is returned untouched.
         assert_eq!(out, sql);
-    }
-
-    #[test]
-    fn dot_after_a_subscript_becomes_a_named_subscript() {
-        for (sql, want) in [
-            ("SELECT l[1].b FROM t", "SELECT l[1]['b'] FROM t"),
-            ("SELECT l[1].b.c FROM t", "SELECT l[1]['b']['c'] FROM t"),
-            ("SELECT t.l[1].b FROM t", "SELECT t.l[1]['b'] FROM t"),
-            (r#"SELECT s.a[1]."B" FROM t"#, "SELECT s.a[1]['B'] FROM t"),
-            ("SELECT m['k'].B FROM t", "SELECT m['k']['b'] FROM t"),
-            ("SELECT (s).a FROM t", "SELECT (s)['a'] FROM t"),
-            (
-                "SELECT l[1].b[2].c FROM t",
-                "SELECT l[1]['b'][2]['c'] FROM t",
-            ),
-        ] {
-            assert_eq!(rewrite_trino_compat(sql), want, "{sql}");
-        }
-    }
-
-    #[test]
-    fn a_leading_dot_run_is_left_to_the_planner() {
-        // Table and column qualifiers, and a struct field reached by plain
-        // dots, are a compound identifier DataFusion resolves itself.
-        for sql in [
-            "SELECT t.s.a FROM t",
-            "SELECT s.a FROM t",
-            "SELECT l[1] FROM t",
-        ] {
-            assert_eq!(rewrite_trino_compat(sql), sql);
-        }
-    }
-
-    #[test]
-    fn rewrites_bare_current_schema_to_call_form() {
-        // sqlparser parses bare `current_schema` as a column identifier, so it
-        // must be rewritten to `current_schema()` for the session UDF. (#1)
-        let out = rewrite_trino_compat("SELECT current_schema");
-        assert!(
-            out.to_lowercase().contains("current_schema()"),
-            "bare current_schema must become a call: {out}"
-        );
-    }
-
-    #[test]
-    fn quoted_current_schema_column_is_left_untouched() {
-        // A quoted identifier is a real column reference, not the keyword.
-        let out = rewrite_trino_compat(r#"SELECT "current_schema" FROM t"#);
-        assert!(
-            !out.contains("current_schema()"),
-            "quoted column must not be rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn rewrites_bare_current_catalog_to_call_form() {
-        // Under the DuckDB dialect (the coordinator session's parser
-        // dialect) bare `current_catalog` parses as a column identifier, so
-        // it must be rewritten to `current_catalog()` for the session UDF.
-        let out = rewrite_trino_compat("SELECT current_catalog");
-        assert!(
-            out.to_lowercase().contains("current_catalog()"),
-            "bare current_catalog must become a call: {out}"
-        );
-    }
-
-    #[test]
-    fn rewrites_bare_current_user_to_quoted_call() {
-        // The Trino JDBC driver's getUserName() runs exactly this.
-        for sql in ["SELECT current_user", "SELECT CURRENT_USER"] {
-            let out = rewrite_trino_compat(sql);
-            assert_eq!(out, r#"SELECT "current_user"()"#, "{sql}");
-        }
-        let out = rewrite_trino_compat(r#"SELECT "current_user" FROM t"#);
-        assert_eq!(out, r#"SELECT "current_user" FROM t"#);
-    }
-
-    #[test]
-    fn quoted_current_catalog_column_is_left_untouched() {
-        // A quoted identifier is a real column reference, not the keyword.
-        let out = rewrite_trino_compat(r#"SELECT "current_catalog" FROM t"#);
-        assert!(
-            !out.contains("current_catalog()"),
-            "quoted column must not be rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn rewrites_cast_uuid_and_ipaddress_to_varchar() {
-        // Trino UUID / IPADDRESS casts have no DataFusion equivalent; map to
-        // VARCHAR so the read path succeeds. (#6)
-        let out = rewrite_trino_compat("SELECT CAST(id AS UUID) FROM t").to_uppercase();
-        assert!(out.contains("CAST(ID AS VARCHAR)"), "got: {out}");
-        assert!(!out.contains("AS UUID"), "got: {out}");
-
-        let out = rewrite_trino_compat("SELECT CAST(addr AS ipaddress) FROM t").to_uppercase();
-        assert!(out.contains("CAST(ADDR AS VARCHAR)"), "got: {out}");
-        assert!(!out.contains("IPADDRESS"), "got: {out}");
-    }
-
-    // ── _colN aliasing of unaliased expression columns (#8) ────────────
-
-    #[test]
-    fn anonymous_expression_gets_col0() {
-        let out = alias_anonymous_select_columns("SELECT 1 + 1");
-        assert!(out.contains("AS _col0"), "expected _col0 alias: {out}");
-    }
-
-    #[test]
-    fn insert_source_columns_get_names_so_equal_literals_plan() {
-        let out = alias_anonymous_select_columns("INSERT INTO t (a, b) SELECT 15, 15");
-        assert!(out.contains("15 AS _col0, 15 AS _col1"), "{out}");
-        let values = "INSERT INTO t VALUES (1, 1)";
-        assert_eq!(alias_anonymous_select_columns(values), values);
-    }
-
-    #[test]
-    fn col_index_is_absolute_select_position() {
-        // Trino numbers by absolute position: plain `a` keeps its name, the
-        // expression at position 1 becomes _col1, the literal at 2 becomes
-        // _col2.
-        let out = alias_anonymous_select_columns("SELECT a, 2 + 2, 'h' FROM t");
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("2 + 2 as _col1"),
-            "expr should be _col1: {out}"
-        );
-        assert!(
-            out.contains("'h' AS _col2"),
-            "literal should be _col2: {out}"
-        );
-        // The plain column `a` is not aliased.
-        assert!(
-            !out.contains("a AS _col0"),
-            "plain column must keep its name: {out}"
-        );
-    }
-
-    #[test]
-    fn aggregate_after_plain_column_is_col1() {
-        // The canonical Trino case: SELECT a, count(*) -> a, _col1.
-        let out = alias_anonymous_select_columns("SELECT a, count(*) FROM t GROUP BY a");
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("count(*) as _col1"),
-            "count(*) should be _col1: {out}"
-        );
-    }
-
-    #[test]
-    fn explicit_alias_is_preserved() {
-        let out = alias_anonymous_select_columns("SELECT 1 + 1 AS total, 2 * 2");
-        assert!(
-            out.contains("AS total"),
-            "explicit alias must survive: {out}"
-        );
-        assert!(
-            out.contains("AS _col1"),
-            "second expr should be _col1: {out}"
-        );
-        assert!(
-            !out.to_ascii_lowercase().contains("as _col0"),
-            "aliased item keeps name: {out}"
-        );
-    }
-
-    #[test]
-    fn qualified_column_reference_is_not_aliased() {
-        let out = alias_anonymous_select_columns("SELECT t.a, t.b FROM t");
-        assert!(
-            !out.to_ascii_lowercase().contains("_col"),
-            "plain qualified columns must not be aliased: {out}"
-        );
-        // No rename fired -> input returned verbatim.
-        assert_eq!(out, "SELECT t.a, t.b FROM t");
-    }
-
-    #[test]
-    fn projection_with_wildcard_is_skipped() {
-        // A wildcard makes following positions uncomputable, so the whole
-        // projection is left alone.
-        let sql = "SELECT *, 1 + 1 FROM t";
-        let out = alias_anonymous_select_columns(sql);
-        assert_eq!(
-            out, sql,
-            "wildcard projection must be left untouched: {out}"
-        );
-    }
-
-    #[test]
-    fn union_aliases_leftmost_select() {
-        // Output column names come from the first branch of a UNION.
-        let out = alias_anonymous_select_columns("SELECT 1 + 1 UNION SELECT 2 + 2");
-        assert!(
-            out.contains("AS _col0"),
-            "leftmost select should be aliased: {out}"
-        );
-    }
-
-    #[test]
-    fn rewrites_json_literal_to_json_parse() {
-        // Trino `JSON '<text>'` -> `json_parse('<text>')` (SQE stores JSON as
-        // Utf8, and json_parse canonicalizes as Trino does); DataFusion
-        // rejects the JSON typed string. (#7)
-        let out = rewrite_trino_compat(r#"SELECT JSON '{"a": 1}' AS j"#);
-        assert_eq!(out, r#"SELECT json_parse('{"a": 1}') AS j"#);
-        // A cast of the literal is then the identity.
-        let out = rewrite_trino_compat(r#"SELECT CAST(JSON '[1]' AS JSON)"#);
-        assert_eq!(out, "SELECT json_parse('[1]')");
     }
 
     #[test]
@@ -3086,12 +3054,6 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_literal_that_is_not_a_timestamp_is_left_alone() {
-        let sql = "SELECT TIMESTAMP 'not a time', TIMESTAMP '2024-01-01 10:00:00.'";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
     fn bare_timestamp_cast_is_milliseconds_and_other_precisions_round_up() {
         let out = rewrite_trino_compat(
             "SELECT CAST(a AS TIMESTAMP), TRY_CAST(a AS TIMESTAMP WITH TIME ZONE), \
@@ -3108,14 +3070,6 @@ mod tests {
              CAST(a AS TIMESTAMP(6)), CAST(a AS TIMESTAMP(6)), CAST(a AS TIMESTAMP(9)), \
              CAST(a AS TIMESTAMP(9)), CAST(a AS TIMESTAMP(9))"
         );
-    }
-
-    /// Column types in DDL are not rewritten: `timestamp` stays the
-    /// microsecond column Iceberg stores.
-    #[test]
-    fn ddl_timestamp_columns_are_not_rewritten() {
-        let sql = "CREATE TABLE t (ts timestamp, tz timestamp with time zone, p timestamp(3))";
-        assert_eq!(rewrite_trino_compat(sql), sql);
     }
 
     #[test]
@@ -3176,88 +3130,5 @@ mod tests {
         // A plain literal is left alone.
         let sql = "SELECT 'plain' AS t";
         assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn rewrites_uuid_literal_to_string() {
-        // Trino `UUID '<text>'` -> a plain string literal (SQE stores UUID as
-        // Utf8); DataFusion rejects the UUID typed string. (#326)
-        let out = rewrite_trino_compat("SELECT UUID 'bdeb4567-89ab-cdef-0123-456789abcdef' AS u");
-        assert!(
-            !out.to_uppercase().contains("UUID '"),
-            "UUID literal kept: {out}"
-        );
-        assert!(
-            out.contains("'bdeb4567-89ab-cdef-0123-456789abcdef'"),
-            "string value lost: {out}"
-        );
-    }
-
-    /// A bare ROW(...) is DataFusion 55's own row() and reaches it unchanged.
-    /// Semantics: sqe-catalog `native_trino_syntax`.
-    #[test]
-    fn row_constructor_passes_through_unchanged() {
-        let sql = "SELECT ROW(1, 'a', true)";
-        assert_eq!(rewrite_trino_compat(sql), sql);
-    }
-
-    #[test]
-    fn cast_row_to_named_row_uses_named_struct() {
-        // CAST(ROW(...) AS ROW(name type, ...)) -> named_struct with per-field
-        // CAST. Trino's named-row semantics. (#7)
-        let out = rewrite_trino_compat("SELECT CAST(ROW(1, 'a') AS ROW(x int, y varchar))");
-        let lower = out.to_ascii_lowercase();
-        assert!(
-            lower.contains("named_struct("),
-            "expected named_struct: {out}"
-        );
-        assert!(
-            lower.contains("'x'") && lower.contains("'y'"),
-            "field names: {out}"
-        );
-        assert!(
-            lower.contains("cast(1 as int)"),
-            "first field cast missing: {out}"
-        );
-        assert!(
-            lower.contains("cast('a' as varchar)"),
-            "second field cast missing: {out}"
-        );
-        // The outer ROW custom type must be gone (DataFusion rejects it).
-        assert!(
-            !lower.contains("as row("),
-            "ROW cast type should be gone: {out}"
-        );
-    }
-
-    #[test]
-    fn cast_struct_column_to_row_is_left_alone() {
-        // CAST(<column> AS ROW(...)) is the fragile case we deliberately do
-        // not reconstruct: the inner expr is not a ROW/struct constructor, so
-        // named_struct must not fire.
-        let out = rewrite_trino_compat("SELECT CAST(c AS ROW(x int, y varchar)) FROM t");
-        assert!(
-            !out.to_ascii_lowercase().contains("named_struct("),
-            "column cast must not become named_struct: {out}"
-        );
-    }
-
-    #[test]
-    fn cast_row_arg_count_mismatch_left_alone() {
-        // Field count != constructor arg count: do not produce a half-built
-        // named_struct. The inner ROW still becomes struct() (harmless).
-        let out = rewrite_trino_compat("SELECT CAST(ROW(1) AS ROW(x int, y varchar))");
-        assert!(
-            !out.to_ascii_lowercase().contains("named_struct("),
-            "arg/field mismatch must not build named_struct: {out}"
-        );
-    }
-
-    #[test]
-    fn leaves_other_custom_casts_untouched() {
-        // A non-UUID/ipaddress custom type (e.g. a v3 TIMESTAMP_NS) must not be
-        // rewritten to VARCHAR.
-        let out = rewrite_trino_compat("SELECT CAST(x AS BIGINT) FROM t");
-        assert!(!out.to_uppercase().contains("VARCHAR"), "got: {out}");
     }
 }

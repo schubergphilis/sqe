@@ -54,13 +54,119 @@ fn attach_glue_with_region_and_secret() {
     );
 }
 
+/// One row per statement: (label, sql, `StatementKind::name()`). The
+/// semicolon rows also pin the parsed name where the original did.
 #[test]
-fn attach_classifier_name_is_attach() {
-    let kind = parse_and_classify(
-        "ATTACH 'sqlite:///tmp/local.db' AS local (TYPE sqlite, WAREHOUSE '/tmp/wh')",
-    )
-    .expect("parses");
-    assert_eq!(kind.name(), "attach");
+fn attach_family_classifier_name_table() {
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            "attach_classifier_name_is_attach",
+            "ATTACH 'sqlite:///tmp/local.db' AS local (TYPE sqlite, WAREHOUSE '/tmp/wh')",
+            "attach",
+        ),
+        (
+            "attach_trailing_semicolon_is_accepted",
+            "ATTACH 'https://polaris/api' AS polaris (TYPE iceberg_rest, WAREHOUSE 'wh');",
+            "attach",
+        ),
+        (
+            "detach_classifier_name_is_detach",
+            "DETACH polaris",
+            "detach",
+        ),
+        (
+            "detach_trailing_semicolon_is_accepted",
+            "DETACH polaris;",
+            "detach",
+        ),
+        (
+            "create_secret_classifier_name_is_create_secret",
+            "CREATE SECRET t (TYPE bearer, TOKEN 'x')",
+            "create_secret",
+        ),
+        (
+            "drop_secret_classifier_name_is_drop_secret",
+            "DROP SECRET aws_prod",
+            "drop_secret",
+        ),
+        (
+            "drop_secret_trailing_semicolon_is_accepted",
+            "DROP SECRET aws_prod;",
+            "drop_secret",
+        ),
+        ("show_secrets_classifies", "SHOW SECRETS", "show_secrets"),
+        (
+            "show_secrets_classifier_name_is_show_secrets",
+            "SHOW SECRETS",
+            "show_secrets",
+        ),
+        (
+            "show_secrets_case_insensitive",
+            "show secrets",
+            "show_secrets",
+        ),
+        (
+            "show_secrets_trailing_semicolon_is_accepted",
+            "SHOW SECRETS;",
+            "show_secrets",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, want) in rows {
+        match parse_and_classify(sql) {
+            Ok(kind) if kind.name() == *want => {
+                if *label == "detach_trailing_semicolon_is_accepted" {
+                    match kind {
+                        StatementKind::Detach(d) if d.name == "polaris" => {}
+                        other => failures.push(format!("{label}: wrong payload: {other:?}")),
+                    }
+                }
+            }
+            other => failures.push(format!("{label}: {sql}: want {want}, got {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// One row per refused statement: (label, sql, words the error must hold,
+/// any one of which is enough).
+#[test]
+fn attach_family_rejects_table() {
+    let rows: &[(&str, &str, &[&str])] = &[
+        (
+            "attach_with_unknown_type_is_rejected",
+            "ATTACH 'arn:aws:glue:us-east-1:123:catalog/x' AS x (TYPE not_a_real_backend)",
+            &["type"],
+        ),
+        (
+            "attach_without_type_option_is_rejected",
+            "ATTACH 'https://polaris/api' AS polaris (WAREHOUSE 'my_wh')",
+            &["type"],
+        ),
+        (
+            "create_secret_unknown_type_is_rejected",
+            "CREATE SECRET t (TYPE oauth, TOKEN 'x')",
+            &["type", "oauth"],
+        ),
+        (
+            "create_secret_missing_type_is_rejected",
+            "CREATE SECRET t (TOKEN 'x')",
+            &[],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, words) in rows {
+        match parse_and_classify(sql) {
+            Ok(kind) => failures.push(format!("{label}: {sql}: accepted as {kind:?}")),
+            Err(e) => {
+                let err = e.to_string().to_ascii_lowercase();
+                if !words.is_empty() && !words.iter().any(|w| err.contains(w)) {
+                    failures.push(format!("{label}: error should mention {words:?}: {err}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -88,30 +194,6 @@ fn attach_option_keys_are_case_insensitive() {
 }
 
 #[test]
-fn attach_with_unknown_type_is_rejected() {
-    let result = parse_and_classify(
-        "ATTACH 'arn:aws:glue:us-east-1:123:catalog/x' AS x (TYPE not_a_real_backend)",
-    );
-    assert!(result.is_err(), "expected error for unknown TYPE");
-    let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.to_ascii_lowercase().contains("type"),
-        "error should mention TYPE: {err}"
-    );
-}
-
-#[test]
-fn attach_without_type_option_is_rejected() {
-    let result = parse_and_classify("ATTACH 'https://polaris/api' AS polaris (WAREHOUSE 'my_wh')");
-    assert!(result.is_err(), "expected error for missing TYPE");
-    let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.to_ascii_lowercase().contains("type"),
-        "error should mention TYPE: {err}"
-    );
-}
-
-#[test]
 fn attach_legacy_sqlite_form_does_not_classify_as_attach() {
     // Plain SQLite-style `ATTACH '<file>' AS <name>` (no SQE option list)
     // must not be hijacked by our pre-scan. It should fall through to the
@@ -123,15 +205,6 @@ fn attach_legacy_sqlite_form_does_not_classify_as_attach() {
     if let Ok(StatementKind::Attach(_)) = result {
         panic!("legacy ATTACH must not be classified as the SQE Attach variant");
     }
-}
-
-#[test]
-fn attach_trailing_semicolon_is_accepted() {
-    let kind = parse_and_classify(
-        "ATTACH 'https://polaris/api' AS polaris (TYPE iceberg_rest, WAREHOUSE 'wh');",
-    )
-    .expect("trailing semicolon parses");
-    assert!(matches!(kind, StatementKind::Attach(_)));
 }
 
 // ---------------------------------------------------------------------------
@@ -146,22 +219,6 @@ fn detach_extracts_name() {
         other => panic!("expected Detach, got {other:?}"),
     };
     assert_eq!(detach.name, "polaris");
-}
-
-#[test]
-fn detach_classifier_name_is_detach() {
-    let kind = parse_and_classify("DETACH polaris").expect("parses");
-    assert_eq!(kind.name(), "detach");
-}
-
-#[test]
-fn detach_trailing_semicolon_is_accepted() {
-    let kind = parse_and_classify("DETACH polaris;").expect("parses");
-    if let StatementKind::Detach(d) = kind {
-        assert_eq!(d.name, "polaris");
-    } else {
-        panic!("expected Detach");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -234,29 +291,6 @@ fn create_secret_basic_with_username_password() {
 }
 
 #[test]
-fn create_secret_classifier_name_is_create_secret() {
-    let kind = parse_and_classify("CREATE SECRET t (TYPE bearer, TOKEN 'x')").expect("parses");
-    assert_eq!(kind.name(), "create_secret");
-}
-
-#[test]
-fn create_secret_unknown_type_is_rejected() {
-    let result = parse_and_classify("CREATE SECRET t (TYPE oauth, TOKEN 'x')");
-    assert!(result.is_err(), "unknown secret kind should error");
-    let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.to_ascii_lowercase().contains("type") || err.to_ascii_lowercase().contains("oauth"),
-        "error should mention TYPE/oauth: {err}"
-    );
-}
-
-#[test]
-fn create_secret_missing_type_is_rejected() {
-    let result = parse_and_classify("CREATE SECRET t (TOKEN 'x')");
-    assert!(result.is_err(), "missing TYPE should error");
-}
-
-#[test]
 fn create_secret_string_value_with_single_quotes() {
     // Confirm the value extractor strips outer quotes and keeps inner content verbatim.
     let kind = parse_and_classify("CREATE SECRET t (TYPE bearer, TOKEN 'a/b/c=')").expect("parses");
@@ -282,44 +316,4 @@ fn drop_secret_extracts_name() {
         other => panic!("expected DropSecret, got {other:?}"),
     };
     assert_eq!(stmt.name, "aws_prod");
-}
-
-#[test]
-fn drop_secret_classifier_name_is_drop_secret() {
-    let kind = parse_and_classify("DROP SECRET aws_prod").expect("parses");
-    assert_eq!(kind.name(), "drop_secret");
-}
-
-#[test]
-fn drop_secret_trailing_semicolon_is_accepted() {
-    let kind = parse_and_classify("DROP SECRET aws_prod;").expect("parses");
-    assert!(matches!(kind, StatementKind::DropSecret(_)));
-}
-
-// ---------------------------------------------------------------------------
-// SHOW SECRETS
-// ---------------------------------------------------------------------------
-
-#[test]
-fn show_secrets_classifies() {
-    let kind = parse_and_classify("SHOW SECRETS").expect("parses");
-    assert!(matches!(kind, StatementKind::ShowSecrets));
-}
-
-#[test]
-fn show_secrets_classifier_name_is_show_secrets() {
-    let kind = parse_and_classify("SHOW SECRETS").expect("parses");
-    assert_eq!(kind.name(), "show_secrets");
-}
-
-#[test]
-fn show_secrets_case_insensitive() {
-    let kind = parse_and_classify("show secrets").expect("parses");
-    assert!(matches!(kind, StatementKind::ShowSecrets));
-}
-
-#[test]
-fn show_secrets_trailing_semicolon_is_accepted() {
-    let kind = parse_and_classify("SHOW SECRETS;").expect("parses");
-    assert!(matches!(kind, StatementKind::ShowSecrets));
 }

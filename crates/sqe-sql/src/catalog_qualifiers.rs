@@ -734,33 +734,75 @@ mod tests {
     }
 
     #[test]
-    fn unqualified_table_returns_empty() {
-        let stmt = parse("SELECT * FROM foo");
-        assert!(extract_catalog_qualifiers(&stmt).is_empty());
-    }
-
-    #[test]
-    fn two_part_identifier_returns_empty() {
-        let stmt = parse("SELECT * FROM ns.t");
-        assert!(extract_catalog_qualifiers(&stmt).is_empty());
-    }
-
-    #[test]
-    fn three_part_identifier_extracts_catalog() {
-        let stmt = parse("SELECT * FROM cat.ns.t");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn quoted_three_part_identifier_extracts_catalog() {
-        // sqlparser stores the unquoted value in `Ident::value`,
-        // so the collector reports the bare name regardless of
-        // how the user spelled it.
-        let stmt = parse("SELECT * FROM \"tf_main_warehouse\".ns.t");
-        assert_eq!(
-            extract_catalog_qualifiers(&stmt),
-            vec!["tf_main_warehouse".to_string()]
-        );
+    fn extract_catalog_qualifiers_table() {
+        // The collector sorts nothing and deduplicates; the join row sorts its
+        // result before comparing, as the original did.
+        let cases: [(&str, &str, &[&str]); 11] = [
+            ("unqualified_table_returns_empty", "SELECT * FROM foo", &[]),
+            (
+                "two_part_identifier_returns_empty",
+                "SELECT * FROM ns.t",
+                &[],
+            ),
+            (
+                "three_part_identifier_extracts_catalog",
+                "SELECT * FROM cat.ns.t",
+                &["cat"],
+            ),
+            // sqlparser stores the unquoted value in `Ident::value`, so the
+            // collector reports the bare name regardless of how the user
+            // spelled it.
+            (
+                "quoted_three_part_identifier_extracts_catalog",
+                "SELECT * FROM \"tf_main_warehouse\".ns.t",
+                &["tf_main_warehouse"],
+            ),
+            (
+                "join_with_two_three_part_identifiers_extracts_both",
+                "SELECT * FROM cat_a.ns.t1 JOIN cat_b.ns.t2 ON t1.id = t2.id",
+                &["cat_a", "cat_b"],
+            ),
+            (
+                "duplicate_qualifiers_are_deduplicated",
+                "SELECT * FROM cat.ns.t1 JOIN cat.ns.t2 ON t1.id = t2.id",
+                &["cat"],
+            ),
+            (
+                "insert_into_three_part_target_extracts_catalog",
+                "INSERT INTO cat.ns.t SELECT 1",
+                &["cat"],
+            ),
+            (
+                "ctas_three_part_target_extracts_catalog",
+                "CREATE TABLE cat.ns.t AS SELECT 1",
+                &["cat"],
+            ),
+            (
+                "delete_three_part_target_extracts_catalog",
+                "DELETE FROM cat.ns.t WHERE id = 1",
+                &["cat"],
+            ),
+            (
+                "update_three_part_target_extracts_catalog",
+                "UPDATE cat.ns.t SET v = 1 WHERE id = 1",
+                &["cat"],
+            ),
+            (
+                "cte_with_three_part_table_extracts_catalog",
+                "WITH x AS (SELECT * FROM cat.ns.t) SELECT * FROM x",
+                &["cat"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let mut got = extract_catalog_qualifiers(&parse(sql));
+            got.sort();
+            let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Review 806: the pre-plan refresh needs the schema of every qualified
@@ -782,61 +824,29 @@ mod tests {
     }
 
     #[test]
-    fn join_with_two_three_part_identifiers_extracts_both() {
-        let stmt = parse("SELECT * FROM cat_a.ns.t1 JOIN cat_b.ns.t2 ON t1.id = t2.id");
-        let mut got = extract_catalog_qualifiers(&stmt);
-        got.sort();
-        assert_eq!(got, vec!["cat_a".to_string(), "cat_b".to_string()]);
-    }
-
-    #[test]
-    fn duplicate_qualifiers_are_deduplicated() {
-        let stmt = parse("SELECT * FROM cat.ns.t1 JOIN cat.ns.t2 ON t1.id = t2.id");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn insert_into_three_part_target_extracts_catalog() {
-        let stmt = parse("INSERT INTO cat.ns.t SELECT 1");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn ctas_three_part_target_extracts_catalog() {
-        let stmt = parse("CREATE TABLE cat.ns.t AS SELECT 1");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn delete_three_part_target_extracts_catalog() {
-        let stmt = parse("DELETE FROM cat.ns.t WHERE id = 1");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn update_three_part_target_extracts_catalog() {
-        let stmt = parse("UPDATE cat.ns.t SET v = 1 WHERE id = 1");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn cte_with_three_part_table_extracts_catalog() {
-        let stmt = parse("WITH x AS (SELECT * FROM cat.ns.t) SELECT * FROM x");
-        assert_eq!(extract_catalog_qualifiers(&stmt), vec!["cat".to_string()]);
-    }
-
-    #[test]
-    fn from_sql_extracts_catalogs_from_raw_text() {
-        // The view-planner path: raw stored view SQL, possibly referencing a
-        // catalog other than the one the view lives in.
-        let got = extract_catalog_qualifiers_from_sql(
-            "SELECT src.id AS event_id FROM team_a_data.public.events src",
-        );
-        assert_eq!(got, vec!["team_a_data".to_string()]);
-    }
-
-    #[test]
-    fn from_sql_unparseable_returns_empty() {
-        assert!(extract_catalog_qualifiers_from_sql("THIS IS NOT SQL ???").is_empty());
+    fn extract_catalog_qualifiers_from_sql_table() {
+        let cases: [(&str, &str, &[&str]); 2] = [
+            // The view-planner path: raw stored view SQL, possibly referencing
+            // a catalog other than the one the view lives in.
+            (
+                "from_sql_extracts_catalogs_from_raw_text",
+                "SELECT src.id AS event_id FROM team_a_data.public.events src",
+                &["team_a_data"],
+            ),
+            (
+                "from_sql_unparseable_returns_empty",
+                "THIS IS NOT SQL ???",
+                &[],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = extract_catalog_qualifiers_from_sql(sql);
+            let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

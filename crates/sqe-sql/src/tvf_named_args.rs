@@ -210,109 +210,125 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rewrites_named_arrow_args() {
-        let out = rewrite_named_tvf_args(
-            "SELECT * FROM read_parquet('s3://b/x.parquet', access_key => 'AKIA', region => 'eu')",
-        );
-        assert!(out.contains("'access_key=AKIA'"), "got: {out}");
-        assert!(out.contains("'region=eu'"), "got: {out}");
-        assert!(!out.contains("=>"), "no named args remain: {out}");
-        assert!(out.contains("'s3://b/x.parquet'"), "path preserved: {out}");
-    }
-
-    #[test]
-    fn rewrites_eq_binary_args() {
-        let out = rewrite_named_tvf_args("SELECT * FROM read_csv('/x.csv', delimiter = ';')");
-        assert!(out.contains("'delimiter=;'"), "got: {out}");
-    }
-
-    #[test]
-    fn covers_ctas_inner_select() {
-        let out = rewrite_named_tvf_args(
-            "CREATE TABLE t AS SELECT * FROM read_parquet('s3://b/p.parquet', access_key => 'k')",
-        );
-        assert!(
-            out.contains("'access_key=k'"),
-            "CTAS inner TVF rewritten: {out}"
-        );
-    }
-
-    #[test]
-    fn leaves_non_tvf_calls_untouched() {
-        // A non-file-TVF function call must not be rewritten.
-        let out = rewrite_named_tvf_args("SELECT * FROM generate_series(1, 10)");
-        assert!(
-            out.to_lowercase().contains("generate_series(1, 10)"),
-            "got: {out}"
-        );
-    }
-
-    #[test]
-    fn unparseable_returned_unchanged() {
-        assert_eq!(rewrite_named_tvf_args("NOT SQL ;;;"), "NOT SQL ;;;");
-    }
-
-    // Additional coverage
-
-    #[test]
-    fn read_json_and_read_delta_rewritten() {
-        let cases = [
-            "SELECT * FROM read_json('s3://b/f.json', access_key => 'K')",
-            "SELECT * FROM read_delta('s3://b/d/', access_key => 'K')",
+    fn rewrite_named_tvf_args_contains_table() {
+        // (label, input, output must contain, output must not contain)
+        let cases: [(&str, &str, &[&str], &[&str]); 9] = [
+            (
+                "rewrites_named_arrow_args",
+                "SELECT * FROM read_parquet('s3://b/x.parquet', access_key => 'AKIA', region => 'eu')",
+                // 's3://b/x.parquet': path preserved
+                &["'access_key=AKIA'", "'region=eu'", "'s3://b/x.parquet'"],
+                &["=>"],
+            ),
+            (
+                "rewrites_eq_binary_args",
+                "SELECT * FROM read_csv('/x.csv', delimiter = ';')",
+                &["'delimiter=;'"],
+                &[],
+            ),
+            (
+                // CTAS inner TVF rewritten
+                "covers_ctas_inner_select",
+                "CREATE TABLE t AS SELECT * FROM read_parquet('s3://b/p.parquet', access_key => 'k')",
+                &["'access_key=k'"],
+                &[],
+            ),
+            (
+                "read_json_and_read_delta_rewritten/read_json",
+                "SELECT * FROM read_json('s3://b/f.json', access_key => 'K')",
+                &["'access_key=K'"],
+                &[],
+            ),
+            (
+                "read_json_and_read_delta_rewritten/read_delta",
+                "SELECT * FROM read_delta('s3://b/d/', access_key => 'K')",
+                &["'access_key=K'"],
+                &[],
+            ),
+            (
+                "multiple_named_args_all_rewritten",
+                "SELECT * FROM read_parquet('s3://b/x.parquet', access_key => 'AK', secret_key => 'SK', region => 'us-east-1')",
+                &["'access_key=AK'", "'secret_key=SK'", "'region=us-east-1'"],
+                &["=>"],
+            ),
+            (
+                // The first positional path arg must not be mangled.
+                "path_arg_unnamed_is_preserved",
+                "SELECT * FROM read_parquet('s3://bucket/file.parquet', region => 'eu-west-1')",
+                &["'s3://bucket/file.parquet'", "'region=eu-west-1'"],
+                &[],
+            ),
+            (
+                // A numeric arg value is rendered as a bare number inside the
+                // combined string literal, not double-quoted.
+                "numeric_value_rendered_without_quotes",
+                "SELECT * FROM read_csv('/x.csv', skip_rows => 2)",
+                &["'skip_rows=2'"],
+                &[],
+            ),
+            (
+                // TVF names are compared case-insensitively.
+                "case_insensitive_tvf_name",
+                "SELECT * FROM READ_PARQUET('s3://b/x.parquet', region => 'eu')",
+                &["'region=eu'"],
+                &[],
+            ),
         ];
-        for sql in cases {
-            let out = rewrite_named_tvf_args(sql);
-            assert!(
-                out.contains("'access_key=K'"),
-                "expected rewrite for: {sql}\ngot: {out}"
-            );
+        let mut failures = Vec::new();
+        for (label, input, contains, not_contains) in cases {
+            let out = rewrite_named_tvf_args(input);
+            for want in contains {
+                if !out.contains(want) {
+                    failures.push(format!("{label}: {out} lacks {want:?}"));
+                }
+            }
+            for bad in not_contains {
+                if out.contains(bad) {
+                    failures.push(format!("{label}: {out} still contains {bad:?}"));
+                }
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn multiple_named_args_all_rewritten() {
-        let out = rewrite_named_tvf_args(
-            "SELECT * FROM read_parquet('s3://b/x.parquet', access_key => 'AK', secret_key => 'SK', region => 'us-east-1')",
-        );
-        assert!(out.contains("'access_key=AK'"), "got: {out}");
-        assert!(out.contains("'secret_key=SK'"), "got: {out}");
-        assert!(out.contains("'region=us-east-1'"), "got: {out}");
-        assert!(!out.contains("=>"), "no named args remain: {out}");
-    }
-
-    #[test]
-    fn path_arg_unnamed_is_preserved() {
-        // The first positional path arg must not be mangled.
-        let out = rewrite_named_tvf_args(
-            "SELECT * FROM read_parquet('s3://bucket/file.parquet', region => 'eu-west-1')",
-        );
-        assert!(out.contains("'s3://bucket/file.parquet'"), "got: {out}");
-        assert!(out.contains("'region=eu-west-1'"), "got: {out}");
-    }
-
-    #[test]
-    fn numeric_value_rendered_without_quotes() {
-        // A numeric arg value should be rendered as a bare number inside the
-        // combined string literal, not double-quoted.
-        let out = rewrite_named_tvf_args("SELECT * FROM read_csv('/x.csv', skip_rows => 2)");
-        assert!(out.contains("'skip_rows=2'"), "got: {out}");
-    }
-
-    #[test]
-    fn case_insensitive_tvf_name() {
-        // TVF names are compared case-insensitively.
-        let out = rewrite_named_tvf_args(
-            "SELECT * FROM READ_PARQUET('s3://b/x.parquet', region => 'eu')",
-        );
-        assert!(
-            out.contains("'region=eu'"),
-            "case-insensitive tvf match: {out}"
-        );
-    }
-
-    #[test]
-    fn no_rewrite_for_plain_select_no_tvf() {
-        let sql = "SELECT a, b FROM t WHERE c > 5";
-        assert_eq!(rewrite_named_tvf_args(sql), sql);
+    fn rewrite_named_tvf_args_unchanged_table() {
+        // (label, input, exact output, or lowercased output must contain)
+        let cases: [(&str, &str, Option<&str>, Option<&str>); 3] = [
+            // A non-file-TVF function call must not be rewritten.
+            (
+                "leaves_non_tvf_calls_untouched",
+                "SELECT * FROM generate_series(1, 10)",
+                None,
+                Some("generate_series(1, 10)"),
+            ),
+            (
+                "unparseable_returned_unchanged",
+                "NOT SQL ;;;",
+                Some("NOT SQL ;;;"),
+                None,
+            ),
+            (
+                "no_rewrite_for_plain_select_no_tvf",
+                "SELECT a, b FROM t WHERE c > 5",
+                Some("SELECT a, b FROM t WHERE c > 5"),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, exact, lower_contains) in cases {
+            let out = rewrite_named_tvf_args(input);
+            if let Some(want) = exact {
+                if out != want {
+                    failures.push(format!("{label}: got {out:?}, want {want:?}"));
+                }
+            }
+            if let Some(want) = lower_contains {
+                if !out.to_lowercase().contains(want) {
+                    failures.push(format!("{label}: {out} lacks {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

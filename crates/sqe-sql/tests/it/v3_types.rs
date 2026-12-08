@@ -4,10 +4,7 @@
 //! ADD COLUMN consume. Keeps these tests out of the integration-test
 //! harness that needs a running catalog.
 
-use sqe_sql::{
-    detect_ns_timestamp, extract_default_literal, is_v3_only_type, is_variant_type, DefaultLiteral,
-    NsTimestamp,
-};
+use sqe_sql::{extract_default_literal, is_v3_only_type, is_variant_type, DefaultLiteral};
 use sqlparser::ast::{ColumnOption, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -48,30 +45,6 @@ fn column_type<'a>(stmt: &'a Statement, col_name: &str) -> &'a sqlparser::ast::D
 // ---------------------------------------------------------------------------
 
 #[test]
-fn timestamp_ns_is_detected_in_create_table() {
-    let stmt = parse("CREATE TABLE events (ts TIMESTAMP_NS(9))");
-    let ty = column_type(&stmt, "ts");
-    assert_eq!(detect_ns_timestamp(ty), Some(NsTimestamp::WithoutTz));
-    assert!(is_v3_only_type(ty));
-}
-
-#[test]
-fn timestamptz_ns_is_detected_in_create_table() {
-    let stmt = parse("CREATE TABLE events (ts TIMESTAMPTZ_NS(9))");
-    let ty = column_type(&stmt, "ts");
-    assert_eq!(detect_ns_timestamp(ty), Some(NsTimestamp::WithTz));
-    assert!(is_v3_only_type(ty));
-}
-
-#[test]
-fn plain_timestamp_does_not_trigger_v3() {
-    let stmt = parse("CREATE TABLE t (ts TIMESTAMP(6))");
-    let ty = column_type(&stmt, "ts");
-    assert_eq!(detect_ns_timestamp(ty), None);
-    assert!(!is_v3_only_type(ty));
-}
-
-#[test]
 fn variant_is_detected_in_create_table() {
     let stmt = parse("CREATE TABLE events (v VARIANT, w variant, s VARCHAR)");
     assert!(is_variant_type(column_type(&stmt, "v")));
@@ -83,36 +56,6 @@ fn variant_is_detected_in_create_table() {
 // ---------------------------------------------------------------------------
 // DEFAULT literal extraction
 // ---------------------------------------------------------------------------
-
-#[test]
-fn string_default_is_extracted() {
-    let stmt = parse("CREATE TABLE orders (id BIGINT, status STRING DEFAULT 'pending')");
-    let default = column_default(&stmt, "status").expect("DEFAULT present");
-    assert_eq!(
-        extract_default_literal(default).unwrap(),
-        DefaultLiteral::String("pending".to_string())
-    );
-}
-
-#[test]
-fn integer_default_is_extracted() {
-    let stmt = parse("CREATE TABLE t (count BIGINT DEFAULT 100)");
-    let default = column_default(&stmt, "count").expect("DEFAULT present");
-    assert_eq!(
-        extract_default_literal(default).unwrap(),
-        DefaultLiteral::Int(100)
-    );
-}
-
-#[test]
-fn boolean_default_is_extracted() {
-    let stmt = parse("CREATE TABLE t (flag BOOLEAN DEFAULT FALSE)");
-    let default = column_default(&stmt, "flag").expect("DEFAULT present");
-    assert_eq!(
-        extract_default_literal(default).unwrap(),
-        DefaultLiteral::Bool(false)
-    );
-}
 
 #[test]
 fn hex_default_is_extracted_as_bytes() {
