@@ -644,40 +644,82 @@ mod tests {
     }
 
     #[test]
-    fn test_arrow_value_to_json_int() {
-        let arr = arrow_array::Int64Array::from(vec![42]);
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::json!(42));
-    }
-
-    #[test]
-    fn test_arrow_value_to_json_string() {
-        let arr = arrow_array::StringArray::from(vec!["hello"]);
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::Value::String("hello".to_string()));
-    }
-
-    #[test]
-    fn test_arrow_value_to_json_null() {
-        let arr = arrow_array::Int64Array::from(vec![Some(1), None]);
-        let val = arrow_value_to_json(&arr, 1);
-        assert_eq!(val, serde_json::Value::Null);
-    }
-
-    #[test]
-    fn test_arrow_value_to_json_utf8view() {
-        let arr = arrow_array::StringViewArray::from(vec!["hello"]);
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::Value::String("hello".to_string()));
-    }
-
-    #[test]
-    fn test_arrow_value_to_json_decimal128() {
-        let arr = arrow_array::Decimal128Array::from(vec![12345])
-            .with_precision_and_scale(10, 2)
-            .unwrap();
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::Value::String("123.45".to_string()));
+    fn arrow_value_to_json_scalar_table() {
+        use arrow_array::ArrayRef;
+        use std::sync::Arc;
+        let s = |v: &str| serde_json::Value::String(v.to_string());
+        let fixed_size_data: Vec<&[u8]> = vec![&[0u8, 1, 2, 3]];
+        // (label, array, row, want)
+        let cases: Vec<(&str, ArrayRef, usize, serde_json::Value)> = vec![
+            (
+                "test_arrow_value_to_json_int",
+                Arc::new(arrow_array::Int64Array::from(vec![42])),
+                0,
+                serde_json::json!(42),
+            ),
+            (
+                "test_arrow_value_to_json_string",
+                Arc::new(arrow_array::StringArray::from(vec!["hello"])),
+                0,
+                s("hello"),
+            ),
+            (
+                "test_arrow_value_to_json_null",
+                Arc::new(arrow_array::Int64Array::from(vec![Some(1), None])),
+                1,
+                serde_json::Value::Null,
+            ),
+            (
+                "test_arrow_value_to_json_utf8view",
+                Arc::new(arrow_array::StringViewArray::from(vec!["hello"])),
+                0,
+                s("hello"),
+            ),
+            (
+                "test_arrow_value_to_json_decimal128",
+                Arc::new(
+                    arrow_array::Decimal128Array::from(vec![12345])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                0,
+                s("123.45"),
+            ),
+            // u64 must render as a JSON number, not a string
+            (
+                "test_uint64_value_rendered_as_number",
+                Arc::new(arrow_array::UInt64Array::from(vec![42u64])),
+                0,
+                serde_json::json!(42u64),
+            ),
+            // #129
+            (
+                "test_binary_rendered_as_base64",
+                Arc::new(arrow_array::BinaryArray::from_iter_values([
+                    b"Hello".as_slice()
+                ])),
+                0,
+                s("SGVsbG8="),
+            ),
+            // #129
+            (
+                "test_fixed_size_binary_rendered_as_base64",
+                Arc::new(
+                    arrow_array::FixedSizeBinaryArray::try_from_iter(fixed_size_data.into_iter())
+                        .unwrap(),
+                ),
+                0,
+                s("AAECAw=="),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, arr, row, want) in cases {
+            let got = arrow_value_to_json(&*arr, row);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -687,32 +729,6 @@ mod tests {
         let arr = arrow_array::PrimitiveArray::<Time64MicrosecondType>::from(vec![micros]);
         let val = arrow_value_to_json(&arr, 0);
         assert!(val.as_str().unwrap().starts_with("10:30:00"));
-    }
-
-    #[test]
-    fn test_uint64_value_rendered_as_number() {
-        let arr = arrow_array::UInt64Array::from(vec![42u64]);
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::json!(42u64));
-        assert!(
-            val.is_number(),
-            "u64 must render as a JSON number, not a string"
-        );
-    }
-
-    #[test]
-    fn test_binary_rendered_as_base64() {
-        let arr = arrow_array::BinaryArray::from_iter_values([b"Hello".as_slice()]);
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::Value::String("SGVsbG8=".to_string()));
-    }
-
-    #[test]
-    fn test_fixed_size_binary_rendered_as_base64() {
-        let vec_data: Vec<&[u8]> = vec![&[0u8, 1, 2, 3]];
-        let arr = arrow_array::FixedSizeBinaryArray::try_from_iter(vec_data.into_iter()).unwrap();
-        let val = arrow_value_to_json(&arr, 0);
-        assert_eq!(val, serde_json::Value::String("AAECAw==".to_string()));
     }
 
     #[test]
