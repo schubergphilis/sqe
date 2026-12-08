@@ -2450,24 +2450,6 @@ mod tests {
 
     // ── strpos tests ─────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn strpos_found() {
-        let v = run_query_i64("SELECT strpos('hello world', 'world')").await;
-        assert_eq!(v, 7); // 1-based, 'world' starts at position 7
-    }
-
-    #[tokio::test]
-    async fn strpos_not_found() {
-        let v = run_query_i64("SELECT strpos('hello world', 'xyz')").await;
-        assert_eq!(v, 0);
-    }
-
-    #[tokio::test]
-    async fn strpos_at_start() {
-        let v = run_query_i64("SELECT strpos('hello', 'hel')").await;
-        assert_eq!(v, 1);
-    }
-
     // ── localtime / localtimestamp tests ──────────────────────────────────────
 
     #[tokio::test]

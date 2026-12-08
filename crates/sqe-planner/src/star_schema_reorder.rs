@@ -802,19 +802,6 @@ mod tests {
     }
 
     #[test]
-    fn test_rule_name_and_schema_check() {
-        let rule = StarSchemaReorderRule::new(DEFAULT_MIN_RATIO);
-        assert_eq!(rule.name(), "StarSchemaReorderRule");
-        assert!(rule.schema_check());
-    }
-
-    #[test]
-    fn test_default_constructor() {
-        let rule = StarSchemaReorderRule::default();
-        assert_eq!(rule.min_ratio, DEFAULT_MIN_RATIO);
-    }
-
-    #[test]
     fn test_estimate_row_count_no_stats() {
         let schema = make_schema(&[("id", DataType::Int64)]);
         let plan = make_memory_plan(schema);

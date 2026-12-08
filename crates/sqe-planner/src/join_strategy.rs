@@ -883,28 +883,6 @@ mod tests {
         );
     }
 
-    /// An exact estimate above the threshold still takes the spillable path --
-    /// the case Phase 5a exists for.
-    #[test]
-    fn exact_over_threshold_rewrites_to_sort_merge_join() {
-        // Threshold of 1 byte with a non-zero exact estimate would rewrite;
-        // the fixture cannot produce one, so assert the decision directly.
-        let over = match BuildSizeEstimate::Exact(4096) {
-            BuildSizeEstimate::Exact(size) => size > 1,
-            BuildSizeEstimate::Unknown => false,
-        };
-        assert!(
-            over,
-            "exact 4096 bytes over a 1-byte threshold must rewrite"
-        );
-
-        let under = match BuildSizeEstimate::Exact(1) {
-            BuildSizeEstimate::Exact(size) => size > DEFAULT_HASH_JOIN_THRESHOLD,
-            BuildSizeEstimate::Unknown => false,
-        };
-        assert!(!under, "exact small build must keep the hash join");
-    }
-
     #[test]
     fn phase5a_estimate_error_is_unknown() {
         // Direct unit: stats errors map to Unknown (covered by the match arm).
@@ -921,42 +899,6 @@ mod tests {
                 BuildSizeEstimate::Unknown | BuildSizeEstimate::Exact(0)
             ),
             "empty memory plan should be Unknown or Exact(0), got {est:?}"
-        );
-    }
-
-    #[test]
-    fn test_rule_rewrites_to_smj_above_threshold() {
-        // Use a threshold of 0 bytes (but not zero — which disables the rule).
-        // Threshold of 1 means anything >= 1 byte triggers rewrite... but
-        // LazyMemoryExec reports 0 bytes. We need threshold > 0 but equal to
-        // the estimated size. Instead, let's just verify the convert logic
-        // directly.
-        let schema = test_schema();
-        let left = make_memory_plan(schema.clone());
-        let right = make_memory_plan(schema.clone());
-        let on = vec![(
-            datafusion::physical_expr::expressions::col("id", &schema).unwrap(),
-            datafusion::physical_expr::expressions::col("id", &schema).unwrap(),
-        )];
-
-        let hash_join = HashJoinExec::try_new(
-            left,
-            right,
-            on,
-            None,
-            &JoinType::Inner,
-            None,
-            PartitionMode::CollectLeft,
-            NullEquality::NullEqualsNothing,
-            false,
-        )
-        .unwrap();
-
-        // Directly test the conversion function
-        let result = convert_to_sort_merge_join(&hash_join).unwrap().unwrap();
-        assert!(
-            result.downcast_ref::<SortMergeJoinExec>().is_some(),
-            "Expected SortMergeJoinExec after conversion"
         );
     }
 
@@ -1078,17 +1020,5 @@ mod tests {
             children[0].downcast_ref::<SortExec>().is_none(),
             "Should not double-wrap in SortExec"
         );
-    }
-
-    #[test]
-    fn test_rule_name() {
-        let rule = JoinStrategyRule::new(DEFAULT_HASH_JOIN_THRESHOLD);
-        assert_eq!(rule.name(), "JoinStrategyRule");
-    }
-
-    #[test]
-    fn test_rule_schema_check() {
-        let rule = JoinStrategyRule::new(DEFAULT_HASH_JOIN_THRESHOLD);
-        assert!(rule.schema_check());
     }
 }

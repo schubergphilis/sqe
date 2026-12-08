@@ -6,41 +6,16 @@
 //! collection is currently a no-op. A missing table still errors, like a
 //! SELECT would.
 //!
-//! The classifier-contract tests run on every `cargo test`. The end-to-end
-//! tests are `#[ignore]` because they need the full docker-compose.test.yml
-//! stack (Polaris REST catalog + RustFS). Run after boot:
+//! The classifier contract is covered by the `test_analyze_*` unit tests in
+//! `sqe-sql/src/classifier.rs`. The end-to-end tests here are `#[ignore]`
+//! because they need the full docker-compose.test.yml stack (Polaris REST
+//! catalog + RustFS). Run after boot:
 //!
 //! ```text
 //! docker compose -f docker-compose.test.yml up -d
 //! ./scripts/bootstrap-test.sh
 //! cargo test --package sqe-coordinator --test it analyze -- --ignored
 //! ```
-
-use sqe_sql::{parse_and_classify, StatementKind};
-
-// ---------------------------------------------------------------------------
-// Classifier contract tests: run without docker
-// ---------------------------------------------------------------------------
-
-#[test]
-fn analyze_bare_table_classifies_as_analyze() {
-    let result = parse_and_classify("ANALYZE orders").expect("parse ok");
-    match result {
-        StatementKind::Analyze(table) => assert_eq!(table, "orders"),
-        other => panic!("expected Analyze, got {other:?}"),
-    }
-}
-
-#[test]
-fn analyze_qualified_with_properties_classifies_as_analyze() {
-    // sqlparser cannot parse the trailing WITH (...); the pre-scan must.
-    let result = parse_and_classify("ANALYZE iceberg.default.t WITH (partitioning = ARRAY['x'])")
-        .expect("parse ok");
-    match result {
-        StatementKind::Analyze(table) => assert_eq!(table, "iceberg.default.t"),
-        other => panic!("expected Analyze, got {other:?}"),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // End-to-end live-catalog tests: require docker-compose.test.yml

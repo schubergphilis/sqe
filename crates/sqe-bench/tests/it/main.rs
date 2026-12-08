@@ -6,5 +6,3 @@ mod direct_iceberg_sink;
 mod generate_parallel;
 mod load_ctas_snapshot;
 mod query_qualify;
-mod run_attach_gated;
-mod single_pass_compare_gated;

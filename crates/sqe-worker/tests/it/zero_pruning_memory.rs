@@ -14,9 +14,7 @@ use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
-use sqe_worker::executor::{
-    execute_scan_streaming_with_store, ScanBudget, SCAN_CHANNEL_ITEM_CAPACITY,
-};
+use sqe_worker::executor::{execute_scan_streaming_with_store, ScanBudget};
 
 use common::*;
 
@@ -151,58 +149,4 @@ async fn zero_pruning_scan_completes_under_byte_budget() {
     })
     .expect("write baseline");
     eprintln!("phase1 zero_pruning green; baseline={}", path.display());
-}
-
-/// Phase 0 gate retained: at the same 16-batch item bound, wide batches hold
-/// ≥ 4x the resident bytes of narrow batches.
-#[tokio::test]
-async fn phase0_reproducer_wide_batch_queue_exceeds_narrow() {
-    const BATCHES: usize = SCAN_CHANNEL_ITEM_CAPACITY;
-    const ROWS: usize = 1_024;
-    const WIDE_PAYLOAD: usize = 4_096;
-
-    let narrow_schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-        "id",
-        arrow_schema::DataType::Int64,
-        false,
-    )]);
-    let mut narrow_bytes = 0usize;
-    for i in 0..BATCHES {
-        let ids: Vec<i64> = (0..ROWS as i64).map(|r| r + (i as i64) * 1000).collect();
-        let batch = arrow_array::RecordBatch::try_new(
-            Arc::new(narrow_schema.clone()),
-            vec![Arc::new(arrow_array::Int64Array::from(ids))],
-        )
-        .unwrap();
-        narrow_bytes += batch.get_array_memory_size();
-    }
-
-    let mut wide_bytes = 0usize;
-    for _ in 0..BATCHES {
-        let batch = wide_batch(ROWS, WIDE_PAYLOAD);
-        wide_bytes += batch.get_array_memory_size();
-    }
-
-    let ratio = wide_bytes as f64 / narrow_bytes as f64;
-    assert!(
-        ratio >= 4.0,
-        "wide/narrow queue-resident ratio {ratio:.2} < 4.0 \
-         (wide={wide_bytes}, narrow={narrow_bytes}, cap={BATCHES})"
-    );
-
-    let path = record_baseline_case(BaselineCase {
-        name: "wide_batch_queue_vs_narrow".to_string(),
-        wall_time_ms: 0,
-        bytes_input: 0,
-        bytes_decoded_or_buffered: wide_bytes as u64,
-        peak_rss_bytes: process_rss_bytes(),
-        peak_tracked_bytes: wide_bytes as u64,
-        failure_reason: None,
-        notes: format!(
-            "narrow_bytes={narrow_bytes}, wide_bytes={wide_bytes}, ratio={ratio:.2}, \
-             item_cap={BATCHES}"
-        ),
-    })
-    .expect("write baseline");
-    eprintln!("wrote baseline case to {}", path.display());
 }

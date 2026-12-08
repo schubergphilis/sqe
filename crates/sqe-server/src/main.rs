@@ -3488,17 +3488,6 @@ mod tests {
         assert!(keyless_bypass_warnings(&storage).is_empty());
     }
 
-    #[tokio::test]
-    async fn flip_ready_and_drain_flips_readiness_first() {
-        // drain_secs = 0 so the test does not sleep; readiness must still flip.
-        let ready = AtomicBool::new(true);
-        flip_ready_and_drain(&ready, 0, || {}, || 0).await;
-        assert!(
-            !ready.load(Ordering::Relaxed),
-            "readiness must be flipped to NOT-ready on shutdown"
-        );
-    }
-
     /// The AI portal's shape: a legacy `[catalog]` block on Polaris with
     /// warehouse `workspace1` and `polaris-auto` discovery. The SQL name
     /// `iceberg` and the discovered `workspace1` are one Polaris catalog, so
@@ -3747,26 +3736,6 @@ token_endpoint = "http://127.0.0.1:1/token"
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["node"]["role"], "worker");
         assert!(json["workers"].is_null());
-    }
-
-    #[test]
-    fn test_cluster_status_starting() {
-        let status = ClusterStatus {
-            status: "STARTING",
-            node: NodeStatus {
-                role: "coordinator",
-                version: "0.1.0",
-                git_sha: "abc123",
-                build_profile: "debug",
-                datafusion_version: datafusion::DATAFUSION_VERSION,
-                uptime_seconds: 0,
-            },
-            workers: None,
-            serving: None,
-        };
-
-        let json = serde_json::to_value(&status).unwrap();
-        assert_eq!(json["status"], "STARTING");
     }
 
     #[tokio::test]

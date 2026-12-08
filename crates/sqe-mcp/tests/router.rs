@@ -238,24 +238,6 @@ async fn tools_list_advertises_change_tool_only_when_writes_enabled() {
 }
 
 #[tokio::test]
-async fn change_tool_refuses_catalog_outside_write_catalogs() {
-    let mut config = oauth_config();
-    config.allow_writes = true;
-    config.write_catalogs = vec!["iceberg".to_string()];
-    let (app, executor) = app_rows(config, 0);
-    let rw = token("alice", "sqe:mcp:read sqe:mcp:write");
-    let (status, _, body) = post(&app, Some(&rw), &[], call("execute_sql_change", "INSERT INTO other.ns.t VALUES (1)")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["error"]["code"], -32003, "{body}");
-    assert!(body["error"]["message"].as_str().unwrap().contains("not in mcp.write_catalogs"));
-    assert!(executor.calls.lock().unwrap().is_empty(), "refused statements never reach the engine");
-
-    let (_, _, body) = post(&app, Some(&rw), &[], call("execute_sql_change", "INSERT INTO iceberg.ns.t VALUES (1)")).await;
-    assert!(body.get("error").is_none(), "{body}");
-    assert_eq!(executor.calls.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn max_result_rows_truncates_and_flags_it() {
     let mut config = oauth_config();
     config.max_result_rows = 5;

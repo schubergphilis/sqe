@@ -16,7 +16,7 @@
 - [x] 2.3 Implement `ProcedureRegistry` with `default()` constructor that populates the four v1 procedures -- done differently: static name dispatch in `try_parse_call` (`procedures.rs`); no registry type
 - [x] 2.4 Wire `ProcedureRegistry` onto `SessionContext` via the existing dependency injection; one shared registry across sessions (immutable after startup) -- done differently: one `MaintenanceHandler` built at startup and held by `QueryHandler` (`crates/sqe-coordinator/src/query_handler.rs`, `maintenance_handler` field)
 - [ ] 2.5 Unit test: bind_args accepts the matching schema, rejects too-few / too-many args, rejects wrong types -- not done (2026-10-12 check): too-few and too-many/unknown args are tested (`register_table_requires_metadata_location`, `register_table_rejects_unknown_arg`, `unknown_option_is_error` in `procedures.rs`); no wrong-type rejection test
-- [x] 2.6 Unit test: unknown `system.foo` dispatch returns a typed error -- done differently: unknown procedures fall through to `StatementKind::Call` and the generic "not supported" error; `unknown_procedure_returns_none` (`procedures.rs`), `unknown_procedure_falls_through_to_call_error` (`crates/sqe-coordinator/tests/it/maintenance_procedures_test.rs`)
+- [x] 2.6 Unit test: unknown `system.foo` dispatch returns a typed error -- done differently: unknown procedures fall through to `StatementKind::Call` and the generic "not supported" error; `unknown_procedure_returns_none` (`procedures.rs`), `test_call_system_unknown_is_plain_call` (`crates/sqe-sql/src/classifier.rs`)
 
 ## 3. `system.register_table`
 

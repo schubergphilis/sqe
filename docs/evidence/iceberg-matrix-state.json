@@ -375,7 +375,7 @@
     "sqe:nanosecond-timestamps:v3": {
       "level": "full",
       "notes": "TIMESTAMP_NS(N) / TIMESTAMPTZ_NS(N) map to Iceberg timestamp_ns / timestamptz_ns and to Arrow nanosecond timestamps; CREATE, INSERT and SELECT round-trip through Polaris.",
-      "evidence": "crates/sqe-sql/src/v3_types.rs, crates/sqe-coordinator/tests/it/v3_e2e.rs::create_v3_table_with_nanosec_timestamp_round_trips_through_polaris, crates/sqe-coordinator/tests/it/v3_types_integration.rs::nanosec_timestamp_round_trip_through_parser_to_iceberg_type",
+      "evidence": "crates/sqe-sql/src/v3_types.rs, crates/sqe-coordinator/tests/it/v3_e2e.rs::create_v3_table_with_nanosec_timestamp_round_trips_through_polaris, crates/sqe-write/src/write_handler.rs::tests::test_sql_type_to_arrow_ns_via_parser, crates/sqe-write/src/write_handler.rs::tests::test_arrow_to_iceberg_preserves_nanosec",
       "caveats": []
     },
     "sqe:unknown-type:v3": {

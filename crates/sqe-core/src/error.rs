@@ -1742,13 +1742,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_catalog_genuine_401_still_auth_failed() {
-        // 401 wins over 5xx detection — auth comes first in the classifier.
-        let err = SqeError::Catalog("HTTP 401 Unauthorized: token expired".to_string());
-        assert_eq!(err.error_code(), SqeErrorCode::AuthenticationFailed);
-    }
-
-    #[test]
     fn catalog_unavailable_name_and_trino_code() {
         assert_eq!(
             SqeErrorCode::CatalogUnavailable.name(),

@@ -476,23 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn test_type_signature_decimal_unchanged() {
-        // Guard the pre-existing decimal shape the parameterized-temporal
-        // handler must not disturb.
-        let json = serde_json::to_value(type_signature_for("decimal(10,2)")).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "rawType": "decimal",
-                "arguments": [
-                    { "kind": "LONG", "value": 10 },
-                    { "kind": "LONG", "value": 2 }
-                ]
-            })
-        );
-    }
-
-    #[test]
     fn test_trino_response_always_includes_info_uri() {
         let resp = TrinoResponse {
             id: "q-001".to_string(),

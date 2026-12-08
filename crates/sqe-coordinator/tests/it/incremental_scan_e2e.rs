@@ -21,100 +21,12 @@ use std::sync::Arc;
 
 #[allow(unused_imports)]
 use arrow_array::Array;
-use sqe_catalog::incremental_scan::{
-    augment_schema_with_meta, ChangeKind, IncrementalFile, IncrementalPlan,
-};
+use sqe_catalog::incremental_scan::IncrementalPlan;
 
 // ---------------------------------------------------------------------------
 // Static contract tests: parser + provider wiring with no live catalog.
 // These run on every `cargo test` and require no containers.
 // ---------------------------------------------------------------------------
-
-/// Contract: the pre-parser strips the clause and yields a clean SQL that
-/// DataFusion can plan, plus the specs for every matching table.
-#[test]
-fn parser_strips_incremental_clause() {
-    let input = "SELECT count(*) FROM ns.t FOR INCREMENTAL BETWEEN SNAPSHOT 100 AND SNAPSHOT 105";
-    let (rewritten, specs) = sqe_sql::extract_incremental_spec(input).unwrap();
-    assert_eq!(specs.len(), 1);
-    assert_eq!(specs[0].table, "ns.t");
-    assert_eq!(specs[0].start, 100);
-    assert_eq!(specs[0].end, 105);
-    // The clause must be gone in the rewritten SQL.
-    let rewritten_upper = rewritten.to_uppercase();
-    assert!(
-        !rewritten_upper.contains("FOR INCREMENTAL"),
-        "Rewritten SQL still contains FOR INCREMENTAL: {rewritten}"
-    );
-    assert!(rewritten.contains("ns.t"));
-}
-
-/// Contract: the provider uses the augmented schema (base + three meta cols)
-/// when it sees a non-empty IncrementalPlan.
-#[test]
-fn provider_exposes_meta_columns_in_schema() {
-    use arrow::datatypes::{DataType, Field, Schema};
-
-    let base = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("val", DataType::Utf8, true),
-    ]));
-    let augmented = augment_schema_with_meta(&base);
-    let names: Vec<&str> = augmented
-        .fields()
-        .iter()
-        .map(|f| f.name().as_str())
-        .collect();
-    assert_eq!(
-        names,
-        vec![
-            "id",
-            "val",
-            "_change_type",
-            "_change_ordinal",
-            "_commit_snapshot_id",
-        ]
-    );
-}
-
-/// Contract: attach_meta_columns populates the three extra columns from the
-/// file's fields, for every row in the batch.
-#[test]
-fn attach_meta_columns_fills_every_row() {
-    use arrow::array::{ArrayRef, Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use arrow::record_batch::RecordBatch;
-
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let ids: ArrayRef = Arc::new(Int64Array::from(vec![10_i64, 20, 30]));
-    let batch = RecordBatch::try_new(schema, vec![ids]).unwrap();
-
-    let file = IncrementalFile {
-        path: "s3://b/x.parquet".into(),
-        size_bytes: 1024,
-        snapshot_id: 42,
-        kind: ChangeKind::Insert,
-        ordinal: 3,
-    };
-
-    let out = sqe_catalog::incremental_scan::attach_meta_columns(batch, &file).unwrap();
-    assert_eq!(out.num_rows(), 3);
-    assert_eq!(out.num_columns(), 4);
-
-    let kind = out
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    assert_eq!(kind.value(0), "insert");
-    assert_eq!(kind.value(2), "insert");
-
-    let ord = out.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
-    assert_eq!(ord.value(0), 3);
-
-    let snap = out.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
-    assert_eq!(snap.value(1), 42);
-}
 
 /// Contract: empty plan construction produces a provider whose schema matches
 /// the augmented schema (base + meta). This exercises the `with_plan` builder

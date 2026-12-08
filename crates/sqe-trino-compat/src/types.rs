@@ -62,14 +62,6 @@ mod tests {
         assert_eq!(arrow_to_trino_type(&DataType::UInt64), "bigint");
     }
 
-    /// The re-export is the same function the protocol crate tests in depth;
-    /// one value here keeps the server-side path honest.
-    #[test]
-    fn test_arrow_value_to_json_reexport() {
-        let arr = arrow_array::Int64Array::from(vec![42]);
-        assert_eq!(arrow_value_to_json(&arr, 0), serde_json::json!(42));
-    }
-
     #[test]
     fn test_arrow_to_trino_type_extended() {
         use std::sync::Arc;

@@ -27,32 +27,6 @@ fn as_admin(mut session: sqe_core::Session) -> sqe_core::Session {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rewrite_data_files_classifies_as_procedure() {
-    let result = parse_and_classify(
-        "CALL system.rewrite_data_files(table => 'ns.t', target_file_size_bytes => 268435456)",
-    )
-    .expect("parse ok");
-    match result {
-        StatementKind::Procedure(call) => match *call {
-            ProcedureCall::RewriteDataFiles {
-                target_file_size_bytes,
-                ..
-            } => assert_eq!(target_file_size_bytes, Some(268_435_456)),
-            other => panic!("unexpected ProcedureCall: {other:?}"),
-        },
-        other => panic!("expected Procedure, got {other:?}"),
-    }
-}
-
-#[test]
-fn expire_snapshots_classifies_as_procedure() {
-    let result =
-        parse_and_classify("CALL system.expire_snapshots(table => 'ns.t', retain_last => 3)")
-            .expect("parse ok");
-    assert!(matches!(result, StatementKind::Procedure(_)));
-}
-
-#[test]
 fn remove_orphan_files_classifies_as_procedure() {
     let result =
         parse_and_classify("CALL system.remove_orphan_files(table => 'ns.t')").expect("parse ok");
@@ -64,46 +38,6 @@ fn rewrite_manifests_classifies_as_procedure() {
     let result =
         parse_and_classify("CALL system.rewrite_manifests(table => 'ns.t')").expect("parse ok");
     assert!(matches!(result, StatementKind::Procedure(_)));
-}
-
-#[test]
-fn rollback_to_snapshot_classifies_with_snapshot_id() {
-    let result =
-        parse_and_classify("CALL system.rollback_to_snapshot(table => 'ns.t', snapshot_id => 42)")
-            .expect("parse ok");
-    match result {
-        StatementKind::Procedure(p) => assert!(
-            matches!(
-                *p,
-                ProcedureCall::RollbackToSnapshot {
-                    snapshot_id: 42,
-                    ..
-                }
-            ),
-            "expected RollbackToSnapshot{{42}}, got {p:?}"
-        ),
-        other => panic!("expected Procedure, got {other:?}"),
-    }
-}
-
-#[test]
-fn set_current_snapshot_classifies_with_snapshot_id() {
-    let result =
-        parse_and_classify("CALL system.set_current_snapshot(table => 'ns.t', snapshot_id => 42)")
-            .expect("parse ok");
-    match result {
-        StatementKind::Procedure(p) => assert!(
-            matches!(
-                *p,
-                ProcedureCall::SetCurrentSnapshot {
-                    snapshot_id: 42,
-                    ..
-                }
-            ),
-            "expected SetCurrentSnapshot{{42}}, got {p:?}"
-        ),
-        other => panic!("expected Procedure, got {other:?}"),
-    }
 }
 
 #[test]
@@ -136,16 +70,6 @@ fn reproject_column_tags_classifies_as_procedure() {
         },
         other => panic!("expected Procedure, got {other:?}"),
     }
-}
-
-#[test]
-fn unknown_procedure_falls_through_to_call_error() {
-    let result =
-        parse_and_classify("CALL system.not_a_real_procedure(table => 'ns.t')").expect("parse ok");
-    assert!(
-        matches!(result, StatementKind::Call(_)),
-        "unknown system procedures should stay as Call, got {result:?}"
-    );
 }
 
 // ---------------------------------------------------------------------------

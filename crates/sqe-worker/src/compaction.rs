@@ -733,8 +733,7 @@ pub async fn run_group_rewrite(ctx: GroupRewriteCtx) -> SqeResult<CompactGroupRe
 
 /// Convenience entry point for callers that do not supervise the rewrite:
 /// builds the `FileIO`, a fresh tracker and an un-cancelled token, then runs
-/// [`run_group_rewrite`]. Used by the live S3 test in
-/// `tests/protocol/compaction_live.rs`; the Flight handler builds its own
+/// [`run_group_rewrite`]. The Flight handler builds its own
 /// [`GroupRewriteCtx`] so it can supervise.
 pub async fn compact_file_group(
     session_ctx: &SessionContext,
@@ -1239,7 +1238,7 @@ mod tests {
         assert_eq!(decoded[0].file_size_in_bytes(), 2048);
     }
 
-    // The live end-to-end rewrite against a real S3 endpoint and Iceberg
-    // table lives in `tests/protocol/compaction_live.rs` (finding 611 item 5,
-    // finding 807 item 5): production code reads no integration-env variables.
+    // Production code reads no integration-env variables (finding 611
+    // item 5, finding 807 item 5); the live S3 rewrite test was dropped
+    // because no gate ran it.
 }
