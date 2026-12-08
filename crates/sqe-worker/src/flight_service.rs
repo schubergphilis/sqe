@@ -1962,29 +1962,73 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn do_get_rejects_missing_secret_header() {
-        let svc = make_service("expected-secret");
-        let ticket = Ticket {
-            ticket: bytes::Bytes::from_static(b"junk"),
-        };
-        let request = Request::new(ticket);
-        let err = unwrap_err(svc.do_get(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    /// A `do_get` request for `body`, carrying the secret and signature
+    /// headers only when given.
+    fn ticket_request(
+        body: Vec<u8>,
+        secret: Option<&str>,
+        signature: Option<String>,
+    ) -> Request<Ticket> {
+        let mut request = Request::new(Ticket {
+            ticket: bytes::Bytes::from(body),
+        });
+        if let Some(secret) = secret {
+            request
+                .metadata_mut()
+                .insert(WORKER_SECRET_HEADER, secret.parse().unwrap());
+        }
+        if let Some(signature) = signature {
+            request
+                .metadata_mut()
+                .insert(SCAN_SIGNATURE_HEADER, signature.parse().unwrap());
+        }
+        request
     }
 
     #[tokio::test]
-    async fn do_get_rejects_wrong_secret() {
-        let svc = make_service("expected-secret");
-        let ticket = Ticket {
-            ticket: bytes::Bytes::from_static(b"junk"),
-        };
-        let mut request = Request::new(ticket);
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "wrong".parse().unwrap());
-        let err = unwrap_err(svc.do_get(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    async fn do_get_auth_rejection_table() {
+        // A signature valid for the ORIGINAL bytes must fail once the ticket
+        // is mutated (e.g. a swapped file path): sign the original, then flip
+        // the last byte to simulate a swapped file path / stripped predicate.
+        let original = make_scan_task_bytes();
+        let signature = sign("expected-secret", &original);
+        let mut tampered = original.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+
+        // (label, request); every row must be Unauthenticated. #206
+        let cases: Vec<(&str, Request<Ticket>)> = vec![
+            (
+                "do_get_rejects_missing_secret_header",
+                ticket_request(b"junk".to_vec(), None, None),
+            ),
+            (
+                "do_get_rejects_wrong_secret",
+                ticket_request(b"junk".to_vec(), Some("wrong"), None),
+            ),
+            // Right secret, no signature header: the gate rejects before
+            // decode.
+            (
+                "do_get_rejects_missing_signature",
+                ticket_request(make_scan_task_bytes(), Some("expected-secret"), None),
+            ),
+            (
+                "do_get_rejects_tampered_ticket",
+                ticket_request(tampered, Some("expected-secret"), Some(signature)),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, request) in cases {
+            let svc = make_service("expected-secret");
+            match svc.do_get(request).await {
+                Ok(_) => failures.push(format!("{label}: got Ok, want Unauthenticated")),
+                Err(err) if err.code() != tonic::Code::Unauthenticated => {
+                    failures.push(format!("{label}: got {err}, want Unauthenticated"));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Sign `ticket` with the HMAC secret and run it through `do_get`.
@@ -2017,78 +2061,118 @@ mod tests {
         assert_eq!(svc.status().inflight_scans(), 0);
     }
 
-    fn assert_task_invalid(err: &Status, needle: &str) {
-        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
-        assert_eq!(
-            err.metadata()
+    /// Finding 109: every row is refused INVALID_ARGUMENT before the
+    /// auth-independent parts of setup run.
+    #[tokio::test]
+    async fn do_get_invalid_task_table() {
+        // A byte-range morsel that still declares `version: 1` would have made
+        // a pre-morsel worker scan the whole file once per morsel and
+        // duplicate every row. `to_bytes` would refuse this on the producer;
+        // serialise directly to model a coordinator that bypassed the builder.
+        let mut v1 = sqe_planner::ScanTask::from_bytes(&make_scan_task_bytes()).unwrap();
+        v1.version = sqe_planner::SCAN_TASK_VERSION_V1;
+        v1.start_byte = Some(0);
+        v1.end_byte = Some(512);
+
+        // A top-level key this build does not know means a newer coordinator
+        // filled a field that would be silently dropped. Refuse. #233
+        let mut unknown: serde_json::Value =
+            serde_json::from_slice(&make_scan_task_bytes()).unwrap();
+        unknown["delete_files"] = serde_json::json!(["s3://bucket/d.parquet"]);
+
+        // A version above what this worker implements is refused the same way.
+        let mut future = sqe_planner::ScanTask::from_bytes(&make_scan_task_bytes()).unwrap();
+        future.version = sqe_planner::SCAN_TASK_VERSION_CURRENT + 1;
+
+        // (label, ticket bytes, expected message fragment)
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            (
+                "do_get_rejects_v1_ticket_carrying_byte_range_fields",
+                serde_json::to_vec(&v1).unwrap(),
+                "start_byte",
+            ),
+            (
+                "do_get_rejects_ticket_with_unknown_top_level_keys",
+                serde_json::to_vec(&unknown).unwrap(),
+                "delete_files",
+            ),
+            (
+                "do_get_rejects_ticket_from_the_future",
+                serde_json::to_vec(&future).unwrap(),
+                "unsupported ScanTask version",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, bytes, needle) in cases {
+            let svc = make_service("expected-secret");
+            let err = do_get_hmac_signed(&svc, bytes).await;
+            let fault = err
+                .metadata()
                 .get(sqe_planner::FAULT_METADATA_KEY)
-                .and_then(|v| v.to_str().ok()),
-            Some(WorkerFault::TaskInvalid.metric_label()),
-            "{err}"
-        );
-        assert!(err.message().contains(needle), "{err}");
-    }
-
-    /// Finding 109: a byte-range morsel that still declares `version: 1` would
-    /// have made a pre-morsel worker scan the whole file once per morsel and
-    /// duplicate every row. The worker refuses it as INVALID_ARGUMENT before
-    /// the auth-independent parts of setup run.
-    #[tokio::test]
-    async fn do_get_rejects_v1_ticket_carrying_byte_range_fields() {
-        let svc = make_service("expected-secret");
-        let mut task = sqe_planner::ScanTask::from_bytes(&make_scan_task_bytes()).unwrap();
-        task.version = sqe_planner::SCAN_TASK_VERSION_V1;
-        task.start_byte = Some(0);
-        task.end_byte = Some(512);
-        // `to_bytes` would refuse this on the producer; serialise directly to
-        // model a coordinator that bypassed the builder.
-        let bytes = serde_json::to_vec(&task).unwrap();
-        let err = do_get_hmac_signed(&svc, bytes).await;
-        assert_task_invalid(&err, "start_byte");
-    }
-
-    /// Finding 109: a top-level key this build does not know means a newer
-    /// coordinator filled a field that would be silently dropped. Refuse.
-    #[tokio::test]
-    async fn do_get_rejects_ticket_with_unknown_top_level_keys() {
-        let svc = make_service("expected-secret");
-        let mut value: serde_json::Value = serde_json::from_slice(&make_scan_task_bytes()).unwrap();
-        value["delete_files"] = serde_json::json!(["s3://bucket/d.parquet"]);
-        let bytes = serde_json::to_vec(&value).unwrap();
-        let err = do_get_hmac_signed(&svc, bytes).await;
-        assert_task_invalid(&err, "delete_files");
-    }
-
-    /// And a version above what this worker implements is refused the same way.
-    #[tokio::test]
-    async fn do_get_rejects_ticket_from_the_future() {
-        let svc = make_service("expected-secret");
-        let mut task = sqe_planner::ScanTask::from_bytes(&make_scan_task_bytes()).unwrap();
-        task.version = sqe_planner::SCAN_TASK_VERSION_CURRENT + 1;
-        let bytes = serde_json::to_vec(&task).unwrap();
-        let err = do_get_hmac_signed(&svc, bytes).await;
-        assert_task_invalid(&err, "unsupported ScanTask version");
+                .and_then(|v| v.to_str().ok());
+            if err.code() != tonic::Code::InvalidArgument
+                || fault != Some(WorkerFault::TaskInvalid.metric_label())
+                || !err.message().contains(needle)
+            {
+                failures.push(format!("{label}: got {err}, want task-invalid {needle:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
-    async fn do_get_accepts_correct_secret_and_signature_then_fails_on_bad_ticket() {
-        // With the right secret AND a valid signature over the (junk) body, both
-        // auth gates pass; ticket decoding then fails. The error must NOT be
-        // Unauthenticated, proving both gates let the call through.
-        let svc = make_service("expected-secret");
-        let body = b"junk";
-        let mut request = Request::new(Ticket {
-            ticket: bytes::Bytes::from_static(body),
-        });
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        request.metadata_mut().insert(
-            SCAN_SIGNATURE_HEADER,
-            sign("expected-secret", body).parse().unwrap(),
-        );
-        let err = unwrap_err(svc.do_get(request).await);
-        assert_ne!(err.code(), tonic::Code::Unauthenticated);
+    async fn do_get_passes_auth_table() {
+        let good = make_scan_task_bytes();
+        // (label, worker secret, request, whether `do_get` must error)
+        // Every row must get past the auth gates: an error, if any, must NOT
+        // be Unauthenticated.
+        let cases: Vec<(&str, &str, Request<Ticket>, bool)> = vec![
+            // With the right secret AND a valid signature over the (junk)
+            // body, both auth gates pass; ticket decoding then fails. #206
+            (
+                "do_get_accepts_correct_secret_and_signature_then_fails_on_bad_ticket",
+                "expected-secret",
+                ticket_request(
+                    b"junk".to_vec(),
+                    Some("expected-secret"),
+                    Some(sign("expected-secret", b"junk")),
+                ),
+                true,
+            ),
+            // A correctly-signed, well-formed ScanTask passes both gates.
+            // Execution then fails downstream (no real S3), if at all. #206
+            (
+                "do_get_accepts_correctly_signed_ticket",
+                "expected-secret",
+                ticket_request(
+                    good.clone(),
+                    Some("expected-secret"),
+                    Some(sign("expected-secret", &good)),
+                ),
+                false,
+            ),
+            // Empty worker_secret means unauthenticated mode (opt-in via
+            // config). Auth gate disabled; failure comes from ticket decoding.
+            (
+                "do_get_empty_secret_accepts_anonymous",
+                "",
+                ticket_request(b"junk".to_vec(), None, None),
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, secret, request, must_err) in cases {
+            let svc = make_service(secret);
+            match svc.do_get(request).await {
+                Ok(_) if must_err => failures.push(format!("{label}: got Ok, want an error")),
+                Ok(_) => {}
+                Err(err) if err.code() == tonic::Code::Unauthenticated => {
+                    failures.push(format!("{label}: got {err}, want not Unauthenticated"));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ------------------------------------------------------------------
@@ -2151,69 +2235,80 @@ mod tests {
         assert_ne!(err.code(), tonic::Code::Unauthenticated, "{err}");
     }
 
-    /// 601 acceptance: a ticket signed for audience w1 presented to w2 is
-    /// UNAUTHENTICATED.
+    /// Every row is refused UNAUTHENTICATED; `Some(needle)` also pins the
+    /// message.
     #[tokio::test]
-    async fn do_get_rejects_ed25519_ticket_for_another_worker() {
+    async fn do_get_ed25519_rejection_table() {
         let signer = sqe_core::ticket_signing::TicketSigner::generate().unwrap();
+        let impostor = sqe_core::ticket_signing::TicketSigner::generate().unwrap();
         let svc = ed25519_service(Some(&signer));
-        let err = do_get_signed(
-            &svc,
-            &signer,
-            bound_ticket("http://w2.cluster:50052", future()),
-        )
-        .await;
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-        assert!(err.message().contains("audience"), "{err}");
-    }
 
-    /// #724: a worker that never learned its own URL (static `worker_urls`
-    /// deployment, no `with_advertise_url`) must still refuse a ticket
-    /// addressed to another worker instead of skipping the comparison.
-    #[tokio::test]
-    async fn do_get_rejects_foreign_audience_when_worker_has_no_advertise_url() {
-        let signer = sqe_core::ticket_signing::TicketSigner::generate().unwrap();
+        // #724: a worker that never learned its own URL (static `worker_urls`
+        // deployment, no `with_advertise_url`) must still refuse a ticket
+        // addressed to another worker instead of skipping the comparison.
         let pin = Arc::new(crate::ticket_pin::TicketKeyPin::floating());
         pin.pin_b64(signer.public_key_b64()).unwrap();
         let metrics = Arc::new(WorkerMetricsRegistry::new().unwrap());
-        let svc = WorkerFlightService::new(metrics, SessionContext::new())
+        let no_advertise = WorkerFlightService::new(metrics, SessionContext::new())
             .with_worker_secret("expected-secret".to_string())
             .with_ticket_pin(pin);
-        let err = do_get_signed(&svc, &signer, bound_ticket(W1, future())).await;
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-        assert!(err.message().contains("audience"), "{err}");
-    }
 
-    #[tokio::test]
-    async fn do_get_rejects_expired_or_unbound_ed25519_ticket() {
-        let signer = sqe_core::ticket_signing::TicketSigner::generate().unwrap();
-        let svc = ed25519_service(Some(&signer));
-        let expired =
-            do_get_signed(&svc, &signer, bound_ticket(W1, Utc::now().timestamp() - 1)).await;
-        assert_eq!(expired.code(), tonic::Code::Unauthenticated);
-        assert!(expired.message().contains("expired"), "{expired}");
-        let unbound = do_get_signed(&svc, &signer, bound_ticket("", 0)).await;
-        assert_eq!(unbound.code(), tonic::Code::Unauthenticated);
-        assert!(
-            unbound.message().contains("audience or expiry"),
-            "{unbound}"
-        );
-    }
-
-    /// 601: only the coordinator's key verifies. Another key pair (a worker
-    /// that generated its own) and a worker with nothing pinned yet both fail.
-    #[tokio::test]
-    async fn do_get_rejects_ed25519_ticket_from_other_key_or_before_pinning() {
-        let coordinator = sqe_core::ticket_signing::TicketSigner::generate().unwrap();
-        let impostor = sqe_core::ticket_signing::TicketSigner::generate().unwrap();
-        let svc = ed25519_service(Some(&coordinator));
-        let err = do_get_signed(&svc, &impostor, bound_ticket(W1, future())).await;
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-
+        // 601: only the coordinator's key verifies. Another key pair (a worker
+        // that generated its own) and a worker with nothing pinned yet both
+        // fail.
         let unpinned = ed25519_service(None);
-        let err = do_get_signed(&unpinned, &coordinator, bound_ticket(W1, future())).await;
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-        assert!(err.message().contains("not pinned"), "{err}");
+
+        // (label, status, expected message fragment)
+        let outcomes: Vec<(&str, Status, Option<&str>)> = vec![
+            // 601 acceptance: a ticket signed for audience w1 presented to w2
+            // is UNAUTHENTICATED. #724
+            (
+                "do_get_rejects_ed25519_ticket_for_another_worker",
+                do_get_signed(
+                    &svc,
+                    &signer,
+                    bound_ticket("http://w2.cluster:50052", future()),
+                )
+                .await,
+                Some("audience"),
+            ),
+            (
+                "do_get_rejects_foreign_audience_when_worker_has_no_advertise_url",
+                do_get_signed(&no_advertise, &signer, bound_ticket(W1, future())).await,
+                Some("audience"),
+            ),
+            (
+                "do_get_rejects_expired_or_unbound_ed25519_ticket/expired",
+                do_get_signed(&svc, &signer, bound_ticket(W1, Utc::now().timestamp() - 1)).await,
+                Some("expired"),
+            ),
+            (
+                "do_get_rejects_expired_or_unbound_ed25519_ticket/unbound",
+                do_get_signed(&svc, &signer, bound_ticket("", 0)).await,
+                Some("audience or expiry"),
+            ),
+            (
+                "do_get_rejects_ed25519_ticket_from_other_key_or_before_pinning/other_key",
+                do_get_signed(&svc, &impostor, bound_ticket(W1, future())).await,
+                None,
+            ),
+            (
+                "do_get_rejects_ed25519_ticket_from_other_key_or_before_pinning/unpinned",
+                do_get_signed(&unpinned, &signer, bound_ticket(W1, future())).await,
+                Some("not pinned"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, err, needle) in outcomes {
+            if err.code() != tonic::Code::Unauthenticated
+                || needle.is_some_and(|n| !err.message().contains(n))
+            {
+                failures.push(format!(
+                    "{label}: got {err}, want Unauthenticated containing {needle:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// 601: the legacy HMAC tag is refused unless the operator opts in.
@@ -2234,79 +2329,6 @@ mod tests {
         let err = unwrap_err(svc.do_get(request).await);
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
         assert!(err.message().contains("HMAC"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn do_get_rejects_missing_signature() {
-        // Right secret, no signature header: the #206 gate rejects before decode.
-        let svc = make_service("expected-secret");
-        let mut request = Request::new(Ticket {
-            ticket: bytes::Bytes::from(make_scan_task_bytes()),
-        });
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        let err = unwrap_err(svc.do_get(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[tokio::test]
-    async fn do_get_rejects_tampered_ticket() {
-        // A signature valid for the ORIGINAL bytes must fail once the ticket is
-        // mutated (e.g. a swapped file path). Sign the original, then tamper.
-        let svc = make_service("expected-secret");
-        let original = make_scan_task_bytes();
-        let signature = sign("expected-secret", &original);
-        let mut tampered = original.clone();
-        // Flip a byte to simulate a swapped file path / stripped predicate.
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0xff;
-        let mut request = Request::new(Ticket {
-            ticket: bytes::Bytes::from(tampered),
-        });
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        request
-            .metadata_mut()
-            .insert(SCAN_SIGNATURE_HEADER, signature.parse().unwrap());
-        let err = unwrap_err(svc.do_get(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[tokio::test]
-    async fn do_get_accepts_correctly_signed_ticket() {
-        // A correctly-signed, well-formed ScanTask passes both gates. Execution
-        // then fails downstream (no real S3), but NOT with Unauthenticated.
-        let svc = make_service("expected-secret");
-        let body = make_scan_task_bytes();
-        let signature = sign("expected-secret", &body);
-        let mut request = Request::new(Ticket {
-            ticket: bytes::Bytes::from(body),
-        });
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        request
-            .metadata_mut()
-            .insert(SCAN_SIGNATURE_HEADER, signature.parse().unwrap());
-        let result = svc.do_get(request).await;
-        if let Err(s) = result {
-            assert_ne!(s.code(), tonic::Code::Unauthenticated);
-        }
-    }
-
-    #[tokio::test]
-    async fn do_get_empty_secret_accepts_anonymous() {
-        // Empty worker_secret means unauthenticated mode (opt-in via
-        // config). Auth gate disabled; failure comes from ticket decoding.
-        let svc = make_service("");
-        let ticket = Ticket {
-            ticket: bytes::Bytes::from_static(b"junk"),
-        };
-        let request = Request::new(ticket);
-        let err = unwrap_err(svc.do_get(request).await);
-        assert_ne!(err.code(), tonic::Code::Unauthenticated);
     }
 
     // ── DoExchange is inert (no shuffle topology) ─────
@@ -2367,32 +2389,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_credentials_rejects_missing_secret() {
-        let svc = make_service("expected-secret");
-        let body = serde_json::to_vec(&make_refresh_creds()).unwrap();
-        let action = Action {
-            r#type: "refresh_credentials".to_string(),
-            body: bytes::Bytes::from(body),
-        };
-        let request = Request::new(action);
-        let err = unwrap_err(svc.do_action(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[tokio::test]
-    async fn refresh_credentials_rejects_wrong_secret() {
-        let svc = make_service("expected-secret");
-        let body = serde_json::to_vec(&make_refresh_creds()).unwrap();
-        let action = Action {
-            r#type: "refresh_credentials".to_string(),
-            body: bytes::Bytes::from(body),
-        };
-        let mut request = Request::new(action);
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "wrong".parse().unwrap());
-        let err = unwrap_err(svc.do_action(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    async fn refresh_credentials_secret_rejection_table() {
+        // (label, secret header); every row must be Unauthenticated.
+        let cases: [(&str, Option<&str>); 2] = [
+            ("refresh_credentials_rejects_missing_secret", None),
+            ("refresh_credentials_rejects_wrong_secret", Some("wrong")),
+        ];
+        let mut failures = Vec::new();
+        for (label, secret) in cases {
+            let svc = make_service("expected-secret");
+            let body = serde_json::to_vec(&make_refresh_creds()).unwrap();
+            let action = Action {
+                r#type: "refresh_credentials".to_string(),
+                body: bytes::Bytes::from(body),
+            };
+            let mut request = Request::new(action);
+            if let Some(secret) = secret {
+                request
+                    .metadata_mut()
+                    .insert(WORKER_SECRET_HEADER, secret.parse().unwrap());
+            }
+            match svc.do_action(request).await {
+                Ok(_) => failures.push(format!("{label}: got Ok, want Unauthenticated")),
+                Err(err) if err.code() != tonic::Code::Unauthenticated => {
+                    failures.push(format!("{label}: got {err}, want Unauthenticated"));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
@@ -2478,101 +2503,115 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn compact_file_group_rejects_missing_secret_header() {
-        let svc = make_service("expected-secret");
-        let action = Action {
+    /// A `compact_file_group` request for `body`, carrying the secret and
+    /// signature headers only when given.
+    fn compact_request(
+        body: Vec<u8>,
+        secret: Option<&str>,
+        signature: Option<String>,
+    ) -> Request<Action> {
+        let mut request = Request::new(Action {
             r#type: "compact_file_group".to_string(),
-            body: bytes::Bytes::from(make_compact_request_bytes()),
-        };
-        let request = Request::new(action);
-        let err = unwrap_err(svc.do_action(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[tokio::test]
-    async fn compact_file_group_rejects_wrong_secret() {
-        let svc = make_service("expected-secret");
-        let action = Action {
-            r#type: "compact_file_group".to_string(),
-            body: bytes::Bytes::from(make_compact_request_bytes()),
-        };
-        let mut request = Request::new(action);
+            body: bytes::Bytes::from(body),
+        });
+        if let Some(secret) = secret {
+            request
+                .metadata_mut()
+                .insert(WORKER_SECRET_HEADER, secret.parse().unwrap());
+        }
+        if let Some(signature) = signature {
+            request
+                .metadata_mut()
+                .insert(COMPACT_SIGNATURE_HEADER, signature.parse().unwrap());
+        }
         request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "wrong".parse().unwrap());
-        let err = unwrap_err(svc.do_action(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
     #[tokio::test]
-    async fn compact_file_group_rejects_missing_signature() {
-        // Right worker secret, no compaction signature header: the HMAC
-        // gate must reject before decoding the request.
-        let svc = make_service("expected-secret");
-        let action = Action {
-            r#type: "compact_file_group".to_string(),
-            body: bytes::Bytes::from(make_compact_request_bytes()),
-        };
-        let mut request = Request::new(action);
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        let err = unwrap_err(svc.do_action(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[tokio::test]
-    async fn compact_file_group_rejects_tampered_body() {
+    async fn compact_file_group_auth_rejection_table() {
         // A signature valid for the ORIGINAL bytes must fail once the body
         // is mutated (e.g. a swapped file path or forged S3 credential).
-        let svc = make_service("expected-secret");
         let original = make_compact_request_bytes();
         let signature = sqe_compaction::wire::sign(&original, "expected-secret");
         let mut tampered = original.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xff;
-        let action = Action {
-            r#type: "compact_file_group".to_string(),
-            body: bytes::Bytes::from(tampered),
-        };
-        let mut request = Request::new(action);
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        request
-            .metadata_mut()
-            .insert(COMPACT_SIGNATURE_HEADER, signature.parse().unwrap());
-        let err = unwrap_err(svc.do_action(request).await);
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // (label, request); every row must be Unauthenticated.
+        let cases: Vec<(&str, Request<Action>)> = vec![
+            (
+                "compact_file_group_rejects_missing_secret_header",
+                compact_request(make_compact_request_bytes(), None, None),
+            ),
+            (
+                "compact_file_group_rejects_wrong_secret",
+                compact_request(make_compact_request_bytes(), Some("wrong"), None),
+            ),
+            // Right worker secret, no compaction signature header: the HMAC
+            // gate must reject before decoding the request. #730
+            (
+                "compact_file_group_rejects_missing_signature",
+                compact_request(make_compact_request_bytes(), Some("expected-secret"), None),
+            ),
+            // #730
+            (
+                "compact_file_group_rejects_tampered_body",
+                compact_request(tampered, Some("expected-secret"), Some(signature)),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, request) in cases {
+            let svc = make_service("expected-secret");
+            match svc.do_action(request).await {
+                Ok(_) => failures.push(format!("{label}: got Ok, want Unauthenticated")),
+                Err(err) if err.code() != tonic::Code::Unauthenticated => {
+                    failures.push(format!("{label}: got {err}, want Unauthenticated"));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Both gates pass; execution then fails downstream (no real
+    /// S3/StaticTable in this environment), but NOT with Unauthenticated. The
+    /// failure surfaces as a stream item error (the rewrite runs concurrently
+    /// with the response stream, see the `do_action` handler), not as
+    /// `do_action`'s own `Err`, so `do_action` itself must return `Ok`.
     #[tokio::test]
-    async fn compact_file_group_accepts_correct_secret_and_signature_then_fails_downstream() {
-        // Both gates pass with a correctly-signed, well-formed request;
-        // execution then fails downstream (no real S3/StaticTable in this
-        // environment), but NOT with Unauthenticated, proving both gates
-        // let the call through. The failure now surfaces as a stream item
-        // error (the rewrite runs concurrently with the response stream,
-        // see the `do_action` handler), not as `do_action`'s own `Err`, so
-        // `do_action` itself must return `Ok` here.
-        let svc = make_service("expected-secret");
+    async fn compact_file_group_passes_auth_table() {
         let body = make_compact_request_bytes();
-        let signature = sqe_compaction::wire::sign(&body, "expected-secret");
-        let action = Action {
-            r#type: "compact_file_group".to_string(),
-            body: bytes::Bytes::from(body),
-        };
-        let mut request = Request::new(action);
-        request
-            .metadata_mut()
-            .insert(WORKER_SECRET_HEADER, "expected-secret".parse().unwrap());
-        request
-            .metadata_mut()
-            .insert(COMPACT_SIGNATURE_HEADER, signature.parse().unwrap());
-        let response = unwrap_ok(svc.do_action(request).await);
-        let err = drain_to_first_error(response).await;
-        assert_ne!(err.code(), tonic::Code::Unauthenticated);
+        let signed = sqe_compaction::wire::sign(&body, "expected-secret");
+        // (label, worker secret, request)
+        let cases: Vec<(&str, &str, Request<Action>)> = vec![
+            // A correctly-signed, well-formed request. #730
+            (
+                "compact_file_group_accepts_correct_secret_and_signature_then_fails_downstream",
+                "expected-secret",
+                compact_request(body.clone(), Some("expected-secret"), Some(signed)),
+            ),
+            // Empty worker_secret is dev mode (opt-in via
+            // worker.allow_unauthenticated): both gates are skipped. #730
+            (
+                "compact_file_group_empty_secret_skips_signature_check",
+                "",
+                compact_request(body, None, None),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, secret, request) in cases {
+            let svc = make_service(secret);
+            match svc.do_action(request).await {
+                Err(err) => failures.push(format!("{label}: do_action failed: {err}")),
+                Ok(response) => {
+                    let err = drain_to_first_error(response).await;
+                    if err.code() == tonic::Code::Unauthenticated {
+                        failures.push(format!("{label}: got {err}, want not Unauthenticated"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// #730: a correctly HMAC-signed request minted for another worker, or
@@ -2610,24 +2649,6 @@ mod tests {
             assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
             assert!(err.message().contains(needle), "{err}");
         }
-    }
-
-    #[tokio::test]
-    async fn compact_file_group_empty_secret_skips_signature_check() {
-        // Empty worker_secret is dev mode (opt-in via
-        // worker.allow_unauthenticated): both gates are skipped, and
-        // failure comes only from downstream execution (no real S3), not
-        // from Unauthenticated. As above, that failure now surfaces as a
-        // stream item error rather than `do_action`'s own `Err`.
-        let svc = make_service("");
-        let action = Action {
-            r#type: "compact_file_group".to_string(),
-            body: bytes::Bytes::from(make_compact_request_bytes()),
-        };
-        let request = Request::new(action);
-        let response = unwrap_ok(svc.do_action(request).await);
-        let err = drain_to_first_error(response).await;
-        assert_ne!(err.code(), tonic::Code::Unauthenticated);
     }
 
     #[tokio::test]

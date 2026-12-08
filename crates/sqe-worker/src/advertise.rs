@@ -244,166 +244,219 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    #[test]
-    fn explicit_url_wins_verbatim() {
-        let url = build_advertise_url(
-            "https://worker-3.svc.cluster.local:50052",
-            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
-            50052,
-            false,
-            false,
-        )
-        .unwrap();
-        assert_eq!(url, "https://worker-3.svc.cluster.local:50052");
+    /// How an `Ok` row's URL is checked.
+    enum UrlWant {
+        Exact(&'static str),
+        EndsWith(&'static str),
     }
 
     #[test]
-    fn explicit_unspecified_is_rejected() {
-        let err =
-            build_advertise_url("http://0.0.0.0:50052", None, 50052, false, false).unwrap_err();
-        assert!(err.contains("unspecified"), "got: {err}");
-        // Bare host form too.
-        let err = build_advertise_url("0.0.0.0:50052", None, 50052, false, false).unwrap_err();
-        assert!(err.contains("unspecified"), "got: {err}");
+    fn advertise_url_ok_table() {
+        let v4 = |a, b, c, d| Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        // (label, explicit, candidate, tls, allow_ip_advertise, expected). #220
+        let cases: Vec<(&str, &str, Option<IpAddr>, bool, bool, UrlWant)> = vec![
+            (
+                "explicit_url_wins_verbatim",
+                "https://worker-3.svc.cluster.local:50052",
+                v4(10, 0, 0, 5),
+                false,
+                false,
+                UrlWant::Exact("https://worker-3.svc.cluster.local:50052"),
+            ),
+            // #220
+            (
+                "derives_http_from_candidate_ip",
+                "",
+                v4(10, 1, 2, 3),
+                false,
+                false,
+                UrlWant::Exact("http://10.1.2.3:50052"),
+            ),
+            // A derived (IP) address under TLS is opt-in; see
+            // `advertise_url_error_table` (tls_rejects_a_bare_ip_advertise_url)
+            // for the default.
+            (
+                "derives_https_when_tls_enabled",
+                "",
+                v4(10, 1, 2, 3),
+                true,
+                true,
+                UrlWant::Exact("https://10.1.2.3:50052"),
+            ),
+            (
+                "derives_bracketed_ipv6",
+                "",
+                Some(v6),
+                false,
+                false,
+                UrlWant::Exact("http://[2001:db8::1]:50052"),
+            ),
+            // finding 603
+            (
+                "tls_accepts_a_hostname_advertise_url",
+                "https://sqe-worker-0.sqe-workers.sqe.svc.cluster.local:50052",
+                None,
+                true,
+                false,
+                UrlWant::EndsWith(":50052"),
+            ),
+            // finding 603
+            (
+                "tls_allows_an_ip_advertise_url_when_opted_in",
+                "https://10.1.2.3:50052",
+                None,
+                true,
+                true,
+                UrlWant::Exact("https://10.1.2.3:50052"),
+            ),
+            // The check is TLS-scoped: nothing verifies a certificate on http.
+            (
+                "plaintext_still_allows_an_ip_advertise_url",
+                "http://10.1.2.3:50052",
+                None,
+                false,
+                false,
+                UrlWant::Exact("http://10.1.2.3:50052"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, explicit, candidate, tls, allow_ip, want) in cases {
+            match build_advertise_url(explicit, candidate, 50052, tls, allow_ip) {
+                Err(e) => failures.push(format!("{label}: unexpected error: {e}")),
+                Ok(url) => {
+                    let ok = match want {
+                        UrlWant::Exact(w) => url == w,
+                        UrlWant::EndsWith(w) => url.ends_with(w),
+                    };
+                    if !ok {
+                        failures.push(format!("{label}: got {url}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn derives_http_from_candidate_ip() {
-        let url = build_advertise_url(
-            "",
-            Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
-            50052,
-            false,
-            false,
-        )
-        .unwrap();
-        assert_eq!(url, "http://10.1.2.3:50052");
-    }
-
-    #[test]
-    fn derives_https_when_tls_enabled() {
-        // A derived (IP) address under TLS is opt-in; see
-        // `tls_rejects_a_bare_ip_advertise_url` for the default.
-        let url = build_advertise_url(
-            "",
-            Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
-            50052,
-            true,
-            true,
-        )
-        .unwrap();
-        assert_eq!(url, "https://10.1.2.3:50052");
-    }
-
-    #[test]
-    fn derives_bracketed_ipv6() {
-        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        let url = build_advertise_url("", Some(ip), 50052, false, false).unwrap();
-        assert_eq!(url, "http://[2001:db8::1]:50052");
-    }
-
-    #[test]
-    fn rejects_loopback_candidate() {
-        let err = build_advertise_url(
-            "",
-            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
-            50052,
-            false,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("not routable"), "got: {err}");
-    }
-
-    #[test]
-    fn rejects_unspecified_candidate() {
-        let err = build_advertise_url(
-            "",
-            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            50052,
-            false,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("not routable"), "got: {err}");
-    }
-
-    #[test]
-    fn rejects_link_local_candidate() {
-        let err = build_advertise_url(
-            "",
-            Some(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))),
-            50052,
-            false,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("not routable"), "got: {err}");
-    }
-
-    #[test]
-    fn no_candidate_errors_loudly() {
-        let err = build_advertise_url("", None, 50052, false, false).unwrap_err();
-        assert!(err.contains("routable advertise address"), "got: {err}");
-    }
-
-    #[test]
-    fn tls_rejects_a_bare_ip_advertise_url() {
-        // Derived from POD_IP: the common Kubernetes case, and the one that
-        // silently produced an unverifiable https URL before finding 603.
-        let err = build_advertise_url(
-            "",
-            Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
-            50052,
-            true,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("bare IP"), "got: {err}");
-        assert!(err.contains("allow_ip_advertise"), "got: {err}");
-
-        // And explicitly configured, in URL and bare host:port form.
-        let err =
-            build_advertise_url("https://10.1.2.3:50052", None, 50052, true, false).unwrap_err();
-        assert!(err.contains("bare IP"), "got: {err}");
-        let err = build_advertise_url("10.1.2.3:50052", None, 50052, true, false).unwrap_err();
-        assert!(err.contains("bare IP"), "got: {err}");
-    }
-
-    #[test]
-    fn tls_rejects_a_bare_ipv6_advertise_url() {
-        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        let err = build_advertise_url("", Some(ip), 50052, true, false).unwrap_err();
-        assert!(err.contains("bare IP"), "got: {err}");
-        let err = build_advertise_url("https://[2001:db8::1]:50052", None, 50052, true, false)
-            .unwrap_err();
-        assert!(err.contains("bare IP"), "got: {err}");
-    }
-
-    #[test]
-    fn tls_accepts_a_hostname_advertise_url() {
-        let url = build_advertise_url(
-            "https://sqe-worker-0.sqe-workers.sqe.svc.cluster.local:50052",
-            None,
-            50052,
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(url.ends_with(":50052"));
-    }
-
-    #[test]
-    fn tls_allows_an_ip_advertise_url_when_opted_in() {
-        let url = build_advertise_url("https://10.1.2.3:50052", None, 50052, true, true).unwrap();
-        assert_eq!(url, "https://10.1.2.3:50052");
-    }
-
-    #[test]
-    fn plaintext_still_allows_an_ip_advertise_url() {
-        // The check is TLS-scoped: nothing verifies a certificate on http.
-        let url = build_advertise_url("http://10.1.2.3:50052", None, 50052, false, false).unwrap();
-        assert_eq!(url, "http://10.1.2.3:50052");
+    fn advertise_url_error_table() {
+        let v4 = |a, b, c, d| Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        // (label, explicit, candidate, tls, allow_ip_advertise, substrings the error must contain)
+        let cases: Vec<(&str, &str, Option<IpAddr>, bool, bool, &[&str])> = vec![
+            // #220
+            (
+                "explicit_unspecified_is_rejected/url",
+                "http://0.0.0.0:50052",
+                None,
+                false,
+                false,
+                &["unspecified"],
+            ),
+            // Bare host form too. #220
+            (
+                "explicit_unspecified_is_rejected/bare_host",
+                "0.0.0.0:50052",
+                None,
+                false,
+                false,
+                &["unspecified"],
+            ),
+            // #220
+            (
+                "rejects_loopback_candidate",
+                "",
+                v4(127, 0, 0, 1),
+                false,
+                false,
+                &["not routable"],
+            ),
+            // #220
+            (
+                "rejects_unspecified_candidate",
+                "",
+                Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                false,
+                false,
+                &["not routable"],
+            ),
+            // #220
+            (
+                "rejects_link_local_candidate",
+                "",
+                v4(169, 254, 1, 1),
+                false,
+                false,
+                &["not routable"],
+            ),
+            // #220
+            (
+                "no_candidate_errors_loudly",
+                "",
+                None,
+                false,
+                false,
+                &["routable advertise address"],
+            ),
+            // Derived from POD_IP: the common Kubernetes case, and the one that
+            // silently produced an unverifiable https URL before finding 603.
+            (
+                "tls_rejects_a_bare_ip_advertise_url/derived",
+                "",
+                v4(10, 1, 2, 3),
+                true,
+                false,
+                &["bare IP", "allow_ip_advertise"],
+            ),
+            // And explicitly configured, in URL and bare host:port form.
+            (
+                "tls_rejects_a_bare_ip_advertise_url/explicit_url",
+                "https://10.1.2.3:50052",
+                None,
+                true,
+                false,
+                &["bare IP"],
+            ),
+            (
+                "tls_rejects_a_bare_ip_advertise_url/explicit_bare",
+                "10.1.2.3:50052",
+                None,
+                true,
+                false,
+                &["bare IP"],
+            ),
+            // finding 603
+            (
+                "tls_rejects_a_bare_ipv6_advertise_url/derived",
+                "",
+                Some(v6),
+                true,
+                false,
+                &["bare IP"],
+            ),
+            (
+                "tls_rejects_a_bare_ipv6_advertise_url/explicit",
+                "https://[2001:db8::1]:50052",
+                None,
+                true,
+                false,
+                &["bare IP"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, explicit, candidate, tls, allow_ip, needles) in cases {
+            match build_advertise_url(explicit, candidate, 50052, tls, allow_ip) {
+                Ok(url) => failures.push(format!("{label}: expected an error, got {url}")),
+                Err(err) => {
+                    for n in needles {
+                        if !err.contains(n) {
+                            failures.push(format!("{label}: error {err:?} lacks {n:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

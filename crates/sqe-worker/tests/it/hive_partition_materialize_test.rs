@@ -83,43 +83,64 @@ fn a_typed_partition_key_keeps_its_declared_type() {
 }
 
 #[test]
-fn the_default_partition_sentinel_becomes_null_not_the_literal_string() {
-    // The first version of this test asserted the literal string, which is
-    // what `attach_partition_values` produces -- but that is an INTERMEDIATE.
-    // The coordinator then runs `nullify_default_partition_columns`, which
-    // rewrites a Utf8 partition column equal to the sentinel to NULL. Asserting
-    // the intermediate would have locked in a worker that returns
-    // "__HIVE_DEFAULT_PARTITION__" where the coordinator returns NULL: same
-    // type, same row count, different values.
-    let schema = full_schema(vec![Field::new("dt", DataType::Utf8, true)]);
-    let desc = descriptor(vec!["dt"], &[], &schema); // no value for dt
-    let parsed = full_schema_of(&desc).unwrap();
+fn partition_value_nullification_table() {
+    // The first version of the sentinel row asserted the literal string, which
+    // is what `attach_partition_values` produces -- but that is an
+    // INTERMEDIATE. The coordinator then runs
+    // `nullify_default_partition_columns`, which rewrites a Utf8 partition
+    // column equal to the sentinel to NULL. Asserting the intermediate would
+    // have locked in a worker that returns "__HIVE_DEFAULT_PARTITION__" where
+    // the coordinator returns NULL: same type, same row count, different
+    // values. The explicit-value row is the control: only the sentinel
+    // nullifies. If the worker nullified every partition value the sentinel
+    // row would still pass.
+    //
+    // (label, partition values, expected value: None = every row NULL)
+    let cases: [(&str, &[(&str, &str)], Option<&str>); 2] = [
+        (
+            "the_default_partition_sentinel_becomes_null_not_the_literal_string",
+            &[], // no value for dt
+            None,
+        ),
+        (
+            "an_explicit_value_is_not_nullified",
+            &[("dt", "2024-01-01")],
+            Some("2024-01-01"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, values, want) in cases {
+        let schema = full_schema(vec![Field::new("dt", DataType::Utf8, true)]);
+        let desc = descriptor(vec!["dt"], values, &schema);
+        let parsed = full_schema_of(&desc).unwrap();
 
-    let out = append_partition_columns(&file_batch(), &desc, &parsed).expect("materialize");
-    let dt = out.column_by_name("dt").unwrap();
-    assert_eq!(
-        dt.null_count(),
-        dt.len(),
-        "the sentinel must resolve to NULL, matching what coordinator-local \
-         execution returns after nullify_default_partition_columns"
-    );
-}
-
-#[test]
-fn an_explicit_value_is_not_nullified() {
-    // The control for the test above: only the sentinel nullifies. If the
-    // worker nullified every partition value the test above would still pass.
-    let schema = full_schema(vec![Field::new("dt", DataType::Utf8, true)]);
-    let desc = descriptor(vec!["dt"], &[("dt", "2024-01-01")], &schema);
-    let parsed = full_schema_of(&desc).unwrap();
-
-    let out = append_partition_columns(&file_batch(), &desc, &parsed).unwrap();
-    let dt = out.column_by_name("dt").unwrap();
-    assert_eq!(dt.null_count(), 0, "an explicit value must survive");
-    assert_eq!(
-        dt.as_any().downcast_ref::<StringArray>().unwrap().value(0),
-        "2024-01-01"
-    );
+        let out = append_partition_columns(&file_batch(), &desc, &parsed).expect("materialize");
+        let dt = out.column_by_name("dt").unwrap();
+        match want {
+            None => {
+                if dt.null_count() != dt.len() {
+                    failures.push(format!(
+                        "{label}: the sentinel must resolve to NULL, matching what \
+                         coordinator-local execution returns after \
+                         nullify_default_partition_columns; got {} nulls of {}",
+                        dt.null_count(),
+                        dt.len()
+                    ));
+                }
+            }
+            Some(value) => {
+                if dt.null_count() != 0 {
+                    failures.push(format!("{label}: an explicit value must survive"));
+                } else {
+                    let got = dt.as_any().downcast_ref::<StringArray>().unwrap().value(0);
+                    if got != value {
+                        failures.push(format!("{label}: got {got:?}, want {value:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -187,46 +208,64 @@ fn a_descriptor_claiming_more_partitions_than_the_schema_is_an_error() {
 /// integration depends on: materializing GROWS the batch, measurably. If this
 /// ever reported zero growth, the ordering constraint in `emit_batch` would be
 /// pointless and someone would rightly delete it.
+///
+/// The sentinel row covers the other path: it allocates too. A NULL array is
+/// not free, so the same ordering constraint applies to a default partition.
 #[test]
-fn materializing_partition_columns_grows_the_batch_measurably() {
-    let schema = full_schema(vec![
-        Field::new("region", DataType::Utf8, true),
-        Field::new("dt", DataType::Utf8, true),
-    ]);
-    let desc = descriptor(
-        vec!["region", "dt"],
-        &[("region", "europe-west-1"), ("dt", "2024-01-01")],
-        &schema,
-    );
-    let parsed = full_schema_of(&desc).unwrap();
+fn partition_append_memory_growth_table() {
+    // (label, partition columns, partition values, must grow strictly)
+    // #407
+    let cases: [(&str, &[&str], &[(&str, &str)], bool); 2] = [
+        (
+            "materializing_partition_columns_grows_the_batch_measurably",
+            &["region", "dt"],
+            &[("region", "europe-west-1"), ("dt", "2024-01-01")],
+            true,
+        ),
+        (
+            // sentinel -> NULL
+            "even_a_null_partition_column_adds_memory",
+            &["dt"],
+            &[],
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, columns, values, strict) in cases {
+        let schema = full_schema(
+            columns
+                .iter()
+                .map(|c| Field::new(*c, DataType::Utf8, true))
+                .collect(),
+        );
+        let desc = descriptor(columns.to_vec(), values, &schema);
+        let parsed = full_schema_of(&desc).unwrap();
 
-    let before = file_batch();
-    let after = append_partition_columns(&before, &desc, &parsed).unwrap();
+        let before = file_batch();
+        let after = append_partition_columns(&before, &desc, &parsed).unwrap();
 
-    let grew_by = after.get_array_memory_size() as i64 - before.get_array_memory_size() as i64;
-    assert!(
-        grew_by > 0,
-        "appending two string partition columns must grow the batch; if it does \
-         not, the permit-ordering constraint in emit_batch is unnecessary. \
-         before={} after={}",
-        before.get_array_memory_size(),
-        after.get_array_memory_size()
-    );
-}
-
-/// The sentinel path allocates too. A NULL array is not free, so the same
-/// ordering constraint applies to a default partition.
-#[test]
-fn even_a_null_partition_column_adds_memory() {
-    let schema = full_schema(vec![Field::new("dt", DataType::Utf8, true)]);
-    let desc = descriptor(vec!["dt"], &[], &schema); // sentinel -> NULL
-    let parsed = full_schema_of(&desc).unwrap();
-
-    let before = file_batch();
-    let after = append_partition_columns(&before, &desc, &parsed).unwrap();
-    assert!(
-        after.get_array_memory_size() >= before.get_array_memory_size(),
-        "a NULL partition column still allocates a validity buffer"
-    );
-    assert_eq!(after.num_columns(), before.num_columns() + 1);
+        let b = before.get_array_memory_size();
+        let a = after.get_array_memory_size();
+        if strict && a <= b {
+            failures.push(format!(
+                "{label}: appending string partition columns must grow the batch; \
+                 if it does not, the permit-ordering constraint in emit_batch is \
+                 unnecessary. before={b} after={a}"
+            ));
+        }
+        if !strict && a < b {
+            failures.push(format!(
+                "{label}: a NULL partition column still allocates a validity \
+                 buffer; before={b} after={a}"
+            ));
+        }
+        if after.num_columns() != before.num_columns() + columns.len() {
+            failures.push(format!(
+                "{label}: {} columns, want {}",
+                after.num_columns(),
+                before.num_columns() + columns.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
