@@ -20,6 +20,8 @@ The workspace has about 8,000 Rust tests (about 550 of them `#[ignore = "needs:<
 3. **Merge** near-copy families into table-driven tests (§ Merge). Each crate is a separate later MR, because each merge is a rewrite that needs its own review.
 4. **Map issues to tests.** Every GitLab issue referenced from a test keeps at least one surviving test (§ Issue coverage). About 100 closed bug or audit issues are referenced by no test at all. They are listed by number for a follow-up mapping pass. Most are probably covered under another name, but that has not been checked.
 
+**Round 2** (`refactor/test-suite-round2`, `inventory.md` § Round 2) took the stricter line: a test stays only if no survivor can be shown to assert the same thing. It adds the `subsumed-by` and `upstream-only` evidence classes, drops 184 more tests, folds same-shape families in every crate into table tests, and decides the Deferred rows. Test functions under `crates/` go from 7,862 to 5,987, with every gate green. Round 3 writes the 20 tests the issue mapping found missing, implements Spark skip visibility and merges the Docker-backed families.
+
 Out of scope: deleting dead production code a dropped test exercised (e.g. `sqe_compaction::place_groups_largest_first`), the Spark interop tests that pass vacuously when Spark is absent (design.md § Follow-ups), and the tempto harness (owner decision, design.md).
 
 ## Capabilities

@@ -1,0 +1,5 @@
+**STATUS 2026-12-08: test suite round 2, table merges and subsumed drops (`refactor/test-suite-round2`, stacked on `refactor/test-suite-minimal-set`; openspec test-suite-minimal-set tasks 3, 4.1, 5).**
+
+Test functions under `crates/` go from 7,862 to 5,987. 184 drops with read evidence (`subsumed-by`, `duplicate-of`, `trivial`, `upstream-only`), the rest table merges in every crate except the `#[ignore = "needs:..."]` integration tests. Gates per batch, all exit 0: `cargo check --workspace --all-targets`, `make test`, `make test-sqlite`, `cargo xtask test-groups --check`, `make check-test-layout`. Not run: `make test-integration`, `test-distributed`, `test-access-control` (no ignored test was changed). The Deferred rows are decided and the 103 uncited closed issues are mapped (20 missing tests), see `inventory.md` § Round 2.
+
+**NEXT:** round 3: write the 20 missing-issue tests, apply the Deferred drops and merges, implement Spark-interop skip visibility (`make test-spark-interop`), merge the ignored integration-test families under `make test-integration`.
