@@ -1963,22 +1963,139 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
     }
 
-    #[test]
-    fn int32_column_without_nulls_round_trips_bytes() {
-        let arr: Arc<dyn Array> = Arc::new(Int32Array::from(vec![1, 2, 3]));
-        let batch = batch_with(vec![("x", DataType::Int32, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.row_count, 3);
-        assert_eq!(chunk.columns.len(), 1);
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Integer);
-        assert!(chunk.columns[0].validity.is_none());
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [1i32, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
-                assert_eq!(bytes, &expected);
+    /// What the fixed-width payload of a single-column batch must be.
+    enum Data {
+        Bytes(Vec<u8>),
+        Len(usize),
+        Unchecked,
+    }
+
+    /// What a single-column batch must convert to. `None` fields are not asserted.
+    struct Want {
+        id: LogicalTypeId,
+        rows: Option<u32>,
+        extra: Option<ExtraTypeInfo>,
+        validity: Option<Option<Vec<bool>>>,
+        data: Data,
+    }
+
+    impl Want {
+        fn new(id: LogicalTypeId, data: Data) -> Self {
+            Self {
+                id,
+                rows: None,
+                extra: None,
+                validity: None,
+                data,
             }
-            other => panic!("unexpected variant {other:?}"),
         }
+    }
+
+    fn check_column(label: &str, arr: Arc<dyn Array>, want: Want, failures: &mut Vec<String>) {
+        let dt = arr.data_type().clone();
+        let batch = batch_with(vec![("c", dt, arr)]);
+        let chunk = match record_batch_to_data_chunk(&batch) {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                failures.push(format!("{label}: conversion failed: {e:?}"));
+                return;
+            }
+        };
+        if chunk.columns.len() != 1 {
+            failures.push(format!("{label}: {} columns", chunk.columns.len()));
+            return;
+        }
+        let col = &chunk.columns[0];
+        if let Some(rows) = want.rows {
+            if chunk.row_count != rows {
+                failures.push(format!("{label}: row_count {}", chunk.row_count));
+            }
+        }
+        if col.logical_type.id != want.id {
+            failures.push(format!("{label}: type {:?}", col.logical_type.id));
+        }
+        if let Some(extra) = &want.extra {
+            if col.logical_type.extra.as_ref() != Some(extra) {
+                failures.push(format!("{label}: extra {:?}", col.logical_type.extra));
+            }
+        }
+        if let Some(validity) = &want.validity {
+            if &col.validity != validity {
+                failures.push(format!("{label}: validity {:?}", col.validity));
+            }
+        }
+        match (&col.data, &want.data) {
+            (VectorData::Fixed(bytes), Data::Bytes(expected)) => {
+                if bytes != expected {
+                    failures.push(format!("{label}: bytes {bytes:?}, want {expected:?}"));
+                }
+            }
+            (VectorData::Fixed(bytes), Data::Len(len)) => {
+                if bytes.len() != *len {
+                    failures.push(format!("{label}: {} bytes, want {len}", bytes.len()));
+                }
+            }
+            (_, Data::Unchecked) => {}
+            (other, _) => failures.push(format!("{label}: expected Fixed, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn arrow_fixed_width_scalar_table() {
+        use arrow_array::{Date32Array, TimestampMicrosecondArray};
+        let mut failures = Vec::new();
+        check_column(
+            "int32_column_without_nulls_round_trips_bytes",
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Want {
+                rows: Some(3),
+                validity: Some(None),
+                ..Want::new(
+                    LogicalTypeId::Integer,
+                    Data::Bytes([1i32, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect()),
+                )
+            },
+            &mut failures,
+        );
+        check_column(
+            "float64_column_round_trips",
+            Arc::new(Float64Array::from(vec![1.5, 2.25, 3.0])),
+            Want::new(
+                LogicalTypeId::Double,
+                Data::Bytes(
+                    [1.5f64, 2.25, 3.0]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ),
+            ),
+            &mut failures,
+        );
+        check_column(
+            "date32_column_maps_to_logical_date",
+            Arc::new(Date32Array::from(vec![100, 200, 300])),
+            Want::new(
+                LogicalTypeId::Date,
+                Data::Bytes(
+                    [100i32, 200, 300]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ),
+            ),
+            &mut failures,
+        );
+        check_column(
+            "timestamp_microsecond_column_maps_to_logical_timestamp",
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                1_700_000_000_000_000i64,
+                1_700_000_001_000_000,
+            ])),
+            // two i64 timestamps
+            Want::new(LogicalTypeId::Timestamp, Data::Len(16)),
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1988,24 +2105,6 @@ mod tests {
         let chunk = record_batch_to_data_chunk(&batch).unwrap();
         assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::BigInt);
         assert_eq!(chunk.columns[0].validity, Some(vec![true, false, true]));
-    }
-
-    #[test]
-    fn float64_column_round_trips() {
-        let arr: Arc<dyn Array> = Arc::new(Float64Array::from(vec![1.5, 2.25, 3.0]));
-        let batch = batch_with(vec![("f", DataType::Float64, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Double);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [1.5f64, 2.25, 3.0]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("unexpected variant {other:?}"),
-        }
     }
 
     #[test]
@@ -2061,52 +2160,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn date32_column_maps_to_logical_date() {
-        use arrow_array::Date32Array;
-        let arr: Arc<dyn Array> = Arc::new(Date32Array::from(vec![100, 200, 300]));
-        let batch = batch_with(vec![("d", DataType::Date32, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Date);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [100i32, 200, 300]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
+    /// A single-column batch holding `arr`.
+    fn one_column(name: &str, arr: Arc<dyn Array>) -> RecordBatch {
+        let dt = arr.data_type().clone();
+        batch_with(vec![(name, dt, arr)])
     }
 
-    #[test]
-    fn timestamp_microsecond_column_maps_to_logical_timestamp() {
-        use arrow_array::TimestampMicrosecondArray;
-        let arr: Arc<dyn Array> = Arc::new(TimestampMicrosecondArray::from(vec![
-            1_700_000_000_000_000i64,
-            1_700_000_001_000_000,
-        ]));
-        let dt = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let batch = batch_with(vec![("ts", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Timestamp);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => assert_eq!(bytes.len(), 16, "two i64 timestamps"),
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn record_batch_to_chunk_then_encode_decode_round_trips() {
-        let ints: Arc<dyn Array> = Arc::new(Int32Array::from(vec![Some(10), None, Some(30)]));
-        let names: Arc<dyn Array> = Arc::new(StringArray::from(vec![Some("x"), Some("y"), None]));
-        let batch = batch_with(vec![
-            ("id", DataType::Int32, ints),
-            ("name", DataType::Utf8, names),
-        ]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-
+    /// Encode `chunk`, decode it again, and require the same chunk back.
+    fn codec_round_trip(chunk: &DataChunk) -> Result<(), String> {
         let mut s = crate::codec::BinarySerializer::new();
         s.begin_object();
         chunk.encode(&mut s);
@@ -2114,244 +2175,423 @@ mod tests {
         let bytes = s.into_bytes();
 
         let mut d = crate::codec::BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
+        let decoded = DataChunk::decode(&mut d).map_err(|e| format!("decode: {e:?}"))?;
+        d.expect_object_end()
+            .map_err(|e| format!("object end: {e:?}"))?;
+        if &decoded != chunk {
+            return Err("decoded chunk differs from the original".to_string());
+        }
+        Ok(())
     }
 
     #[test]
-    fn time32_second_widens_to_microseconds() {
+    fn arrow_codec_roundtrip_table() {
+        use arrow_array::builder::{
+            FixedSizeListBuilder, Int32Builder, ListBuilder, MapBuilder, StringBuilder,
+            StructBuilder,
+        };
+        // (label, batch, layout check on the converted chunk). Every row is
+        // then encoded and decoded and must come back equal.
+        type Inspect = fn(&DataChunk) -> Result<(), String>;
+        let mut cases: Vec<(&str, RecordBatch, Inspect)> = Vec::new();
+
+        let ints: Arc<dyn Array> = Arc::new(Int32Array::from(vec![Some(10), None, Some(30)]));
+        let names: Arc<dyn Array> = Arc::new(StringArray::from(vec![Some("x"), Some("y"), None]));
+        cases.push((
+            "record_batch_to_chunk_then_encode_decode_round_trips",
+            batch_with(vec![
+                ("id", DataType::Int32, ints),
+                ("name", DataType::Utf8, names),
+            ]),
+            |_| Ok(()),
+        ));
+
+        cases.push((
+            "decimal128_round_trips_through_full_data_chunk_codec",
+            one_column(
+                "amount",
+                Arc::new(
+                    Decimal128Array::from(vec![Some(150i128), None, Some(-150)])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+            |_| Ok(()),
+        ));
+
+        let mut b = ListBuilder::new(Int32Builder::new());
+        b.values().append_value(10);
+        b.values().append_value(20);
+        b.append(true);
+        b.append(true); // empty list
+        b.values().append_value(30);
+        b.values().append_value(40);
+        b.values().append_value(50);
+        b.append(true);
+        cases.push((
+            "list_array_round_trips_through_data_chunk",
+            one_column("xs", Arc::new(b.finish())),
+            |chunk| {
+                if chunk.columns[0].logical_type.id != LogicalTypeId::List {
+                    return Err(format!("type {:?}", chunk.columns[0].logical_type.id));
+                }
+                let VectorData::List {
+                    entries,
+                    child_count,
+                    child,
+                } = &chunk.columns[0].data
+                else {
+                    return Err(format!("expected List, got {:?}", chunk.columns[0].data));
+                };
+                if entries != &vec![(0, 2), (2, 0), (2, 3)] {
+                    return Err(format!("entries {entries:?}"));
+                }
+                if *child_count != 5 {
+                    return Err(format!("child_count {child_count}"));
+                }
+                if child.logical_type.id != LogicalTypeId::Integer {
+                    return Err(format!("child type {:?}", child.logical_type.id));
+                }
+                Ok(())
+            },
+        ));
+
+        let fields = vec![
+            Arc::new(Field::new("id", DataType::Int32, true)),
+            Arc::new(Field::new("name", DataType::Utf8, true)),
+        ];
+        let mut builder = StructBuilder::new(
+            fields,
+            vec![
+                Box::new(Int32Builder::new()),
+                Box::new(StringBuilder::new()),
+            ],
+        );
+        for (id, name) in [(1, "alice"), (2, "bob")] {
+            builder
+                .field_builder::<Int32Builder>(0)
+                .unwrap()
+                .append_value(id);
+            builder
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value(name);
+            builder.append(true);
+        }
+        cases.push((
+            "struct_array_round_trips_through_data_chunk",
+            one_column("s", Arc::new(builder.finish())),
+            |chunk| {
+                if chunk.columns[0].logical_type.id != LogicalTypeId::Struct {
+                    return Err(format!("type {:?}", chunk.columns[0].logical_type.id));
+                }
+                let VectorData::Struct { children } = &chunk.columns[0].data else {
+                    return Err(format!("expected Struct, got {:?}", chunk.columns[0].data));
+                };
+                if children.len() != 2 {
+                    return Err(format!("{} children", children.len()));
+                }
+                if children[0].logical_type.id != LogicalTypeId::Integer {
+                    return Err(format!("child 0 type {:?}", children[0].logical_type.id));
+                }
+                if children[1].logical_type.id != LogicalTypeId::Varchar {
+                    return Err(format!("child 1 type {:?}", children[1].logical_type.id));
+                }
+                Ok(())
+            },
+        ));
+
+        let mut b = FixedSizeListBuilder::new(Int32Builder::new(), 3);
+        for v in [10, 20, 30, 40, 50, 60] {
+            b.values().append_value(v);
+        }
+        b.append(true);
+        b.append(true);
+        cases.push((
+            "fixed_size_list_round_trips_as_array",
+            one_column("a", Arc::new(b.finish())),
+            |chunk| {
+                if chunk.columns[0].logical_type.id != LogicalTypeId::Array {
+                    return Err(format!("type {:?}", chunk.columns[0].logical_type.id));
+                }
+                match &chunk.columns[0].logical_type.extra {
+                    Some(ExtraTypeInfo::Array { size, .. }) if *size == 3 => {}
+                    other => {
+                        return Err(format!("expected ExtraTypeInfo::Array(3), got {other:?}"))
+                    }
+                }
+                let VectorData::Array { array_size, child } = &chunk.columns[0].data else {
+                    return Err(format!("expected Array, got {:?}", chunk.columns[0].data));
+                };
+                if *array_size != 3 {
+                    return Err(format!("array_size {array_size}"));
+                }
+                if child.logical_type.id != LogicalTypeId::Integer {
+                    return Err(format!("child type {:?}", child.logical_type.id));
+                }
+                Ok(())
+            },
+        ));
+
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        // Row 0: {"a" -> 1, "b" -> 2}
+        builder.keys().append_value("a");
+        builder.values().append_value(1);
+        builder.keys().append_value("b");
+        builder.values().append_value(2);
+        builder.append(true).unwrap();
+        // Row 1: {} (empty map)
+        builder.append(true).unwrap();
+        cases.push((
+            "map_array_round_trips_via_list_layout",
+            one_column("m", Arc::new(builder.finish())),
+            |chunk| {
+                if chunk.columns[0].logical_type.id != LogicalTypeId::Map {
+                    return Err(format!("type {:?}", chunk.columns[0].logical_type.id));
+                }
+                match &chunk.columns[0].logical_type.extra {
+                    Some(ExtraTypeInfo::List { child }) if child.id == LogicalTypeId::Struct => {}
+                    other => {
+                        return Err(format!(
+                            "expected ExtraTypeInfo::List wrapping STRUCT, got {other:?}"
+                        ))
+                    }
+                }
+                let VectorData::List {
+                    entries,
+                    child_count,
+                    ..
+                } = &chunk.columns[0].data
+                else {
+                    return Err(format!("expected List, got {:?}", chunk.columns[0].data));
+                };
+                if entries != &vec![(0, 2), (2, 0)] {
+                    return Err(format!("entries {entries:?}"));
+                }
+                if *child_count != 2 {
+                    return Err(format!("child_count {child_count}"));
+                }
+                Ok(())
+            },
+        ));
+
+        let mut failures = Vec::new();
+        for (label, batch, inspect) in cases {
+            let chunk = match record_batch_to_data_chunk(&batch) {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    failures.push(format!("{label}: conversion failed: {e:?}"));
+                    continue;
+                }
+            };
+            if let Err(e) = inspect(&chunk) {
+                failures.push(format!("{label}: layout: {e}"));
+            }
+            if let Err(e) = codec_round_trip(&chunk) {
+                failures.push(format!("{label}: round trip: {e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn arrow_time_widening_table() {
+        let mut failures = Vec::new();
         // 1h = 3600 s -> 3_600_000_000 us
-        let arr: Arc<dyn Array> = Arc::new(Time32SecondArray::from(vec![0, 3600, 86_399]));
-        let batch = batch_with(vec![("t", DataType::Time32(TimeUnit::Second), arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Time);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [0i64, 3_600_000_000, 86_399_000_000]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
+        check_column(
+            "time32_second_widens_to_microseconds",
+            Arc::new(Time32SecondArray::from(vec![0, 3600, 86_399])),
+            Want::new(
+                LogicalTypeId::Time,
+                Data::Bytes(
+                    [0i64, 3_600_000_000, 86_399_000_000]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ),
+            ),
+            &mut failures,
+        );
+        check_column(
+            "time32_millisecond_widens_to_microseconds",
+            Arc::new(Time32MillisecondArray::from(vec![0, 1_000, 86_399_999])),
+            Want::new(
+                LogicalTypeId::Time,
+                Data::Bytes(
+                    [0i64, 1_000_000, 86_399_999_000]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ),
+            ),
+            &mut failures,
+        );
+        check_column(
+            "time64_microsecond_passes_through",
+            Arc::new(Time64MicrosecondArray::from(vec![
+                0,
+                12 * 3_600_000_000,
+                86_399_999_999,
+            ])),
+            Want::new(LogicalTypeId::Time, Data::Len(24)),
+            &mut failures,
+        );
+        check_column(
+            "time64_nanosecond_maps_to_timens",
+            Arc::new(Time64NanosecondArray::from(vec![Some(0), None, Some(1)])),
+            Want {
+                validity: Some(Some(vec![true, false, true])),
+                ..Want::new(LogicalTypeId::TimeNs, Data::Unchecked)
+            },
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn time32_millisecond_widens_to_microseconds() {
-        let arr: Arc<dyn Array> =
-            Arc::new(Time32MillisecondArray::from(vec![0, 1_000, 86_399_999]));
-        let batch = batch_with(vec![("t", DataType::Time32(TimeUnit::Millisecond), arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Time);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [0i64, 1_000_000, 86_399_999_000]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn time64_microsecond_passes_through() {
-        let arr: Arc<dyn Array> = Arc::new(Time64MicrosecondArray::from(vec![
-            0,
-            12 * 3_600_000_000,
-            86_399_999_999,
-        ]));
-        let batch = batch_with(vec![("t", DataType::Time64(TimeUnit::Microsecond), arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Time);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => assert_eq!(bytes.len(), 24),
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn time64_nanosecond_maps_to_timens() {
-        let arr: Arc<dyn Array> =
-            Arc::new(Time64NanosecondArray::from(vec![Some(0), None, Some(1)]));
-        let batch = batch_with(vec![("t", DataType::Time64(TimeUnit::Nanosecond), arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::TimeNs);
-        assert_eq!(chunk.columns[0].validity, Some(vec![true, false, true]));
-    }
-
-    #[test]
-    fn fixed_size_binary_16_maps_to_uuid() {
+    fn arrow_fixed_size_binary_table() {
         let uuid_a = [0x11u8; 16];
         let uuid_b = [0x22u8; 16];
-        let arr =
+        let mut failures = Vec::new();
+        let uuids =
             FixedSizeBinaryArray::try_from_iter([uuid_a.to_vec(), uuid_b.to_vec()].into_iter())
                 .unwrap();
-        let arr: Arc<dyn Array> = Arc::new(arr);
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("u", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Uuid);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                assert_eq!(bytes.len(), 32);
-                assert_eq!(&bytes[..16], &uuid_a);
-                assert_eq!(&bytes[16..], &uuid_b);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
+        check_column(
+            "fixed_size_binary_16_maps_to_uuid",
+            Arc::new(uuids),
+            Want::new(LogicalTypeId::Uuid, Data::Bytes([uuid_a, uuid_b].concat())),
+            &mut failures,
+        );
 
-    #[test]
-    fn fixed_size_binary_non_16_is_rejected() {
         // FixedSizeBinary(8) is a valid Arrow type but not a UUID; we surface
         // a clear UnsupportedArrowType error rather than silently truncating.
         let arr = FixedSizeBinaryArray::try_from_iter([[1u8; 8].to_vec()].into_iter()).unwrap();
         let arr: Arc<dyn Array> = Arc::new(arr);
         let dt = arr.data_type().clone();
         let batch = batch_with(vec![("b", dt, arr)]);
-        let err = record_batch_to_data_chunk(&batch).unwrap_err();
-        match err {
-            crate::WireError::UnsupportedArrowType(msg) => {
-                assert!(msg.contains("FixedSizeBinary(8)"), "msg was {msg}");
+        match record_batch_to_data_chunk(&batch) {
+            Err(crate::WireError::UnsupportedArrowType(msg)) => {
+                if !msg.contains("FixedSizeBinary(8)") {
+                    failures.push(format!(
+                        "fixed_size_binary_non_16_is_rejected: msg was {msg}"
+                    ));
+                }
             }
-            other => panic!("expected UnsupportedArrowType, got {other:?}"),
+            other => failures.push(format!(
+                "fixed_size_binary_non_16_is_rejected: expected UnsupportedArrowType, got {other:?}"
+            )),
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn interval_yearmonth_widens_to_16_byte_struct() {
+    fn arrow_interval_table() {
+        use arrow_array::types::{IntervalDayTime, IntervalMonthDayNano};
+        // (months, days, micros) packed as DuckDB's interval_t
+        fn packed(months: i32, days: i32, micros: i64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&months.to_le_bytes());
+            bytes.extend_from_slice(&days.to_le_bytes());
+            bytes.extend_from_slice(&micros.to_le_bytes());
+            bytes
+        }
+        let mut failures = Vec::new();
         // 14 months = 1 year + 2 months
-        let arr: Arc<dyn Array> = Arc::new(IntervalYearMonthArray::from(vec![14]));
-        let batch = batch_with(vec![(
-            "i",
-            DataType::Interval(IntervalUnit::YearMonth),
-            arr,
-        )]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Interval);
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                assert_eq!(bytes.len(), 16);
-                let mut expected = Vec::new();
-                expected.extend_from_slice(&14i32.to_le_bytes());
-                expected.extend_from_slice(&0i32.to_le_bytes());
-                expected.extend_from_slice(&0i64.to_le_bytes());
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn interval_daytime_scales_ms_to_micros() {
-        use arrow_array::types::IntervalDayTime;
+        check_column(
+            "interval_yearmonth_widens_to_16_byte_struct",
+            Arc::new(IntervalYearMonthArray::from(vec![14])),
+            Want::new(LogicalTypeId::Interval, Data::Bytes(packed(14, 0, 0))),
+            &mut failures,
+        );
         // 3 days + 5_000 ms = 5_000_000 micros
-        let arr: Arc<dyn Array> = Arc::new(IntervalDayTimeArray::from(vec![IntervalDayTime {
-            days: 3,
-            milliseconds: 5_000,
-        }]));
-        let batch = batch_with(vec![("i", DataType::Interval(IntervalUnit::DayTime), arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let mut expected = Vec::new();
-                expected.extend_from_slice(&0i32.to_le_bytes());
-                expected.extend_from_slice(&3i32.to_le_bytes());
-                expected.extend_from_slice(&5_000_000i64.to_le_bytes());
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
+        check_column(
+            "interval_daytime_scales_ms_to_micros",
+            Arc::new(IntervalDayTimeArray::from(vec![IntervalDayTime {
+                days: 3,
+                milliseconds: 5_000,
+            }])),
+            Want::new(
+                LogicalTypeId::Interval,
+                Data::Bytes(packed(0, 3, 5_000_000)),
+            ),
+            &mut failures,
+        );
+        // 1 month + 2 days + 1_500 ns -> 1 us (floor)
+        check_column(
+            "interval_monthdaynano_floors_ns_to_micros",
+            Arc::new(IntervalMonthDayNanoArray::from(vec![
+                IntervalMonthDayNano {
+                    months: 1,
+                    days: 2,
+                    nanoseconds: 1_500,
+                },
+            ])),
+            Want::new(LogicalTypeId::Interval, Data::Bytes(packed(1, 2, 1))),
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn decimal128_p4s2_narrows_to_i16_le() {
+    fn arrow_decimal_narrowing_table() {
+        fn decimal(values: Vec<i128>, precision: u8, scale: i8) -> Arc<dyn Array> {
+            Arc::new(
+                Decimal128Array::from(values)
+                    .with_precision_and_scale(precision, scale)
+                    .unwrap(),
+            )
+        }
+        let mut failures = Vec::new();
         // precision 4 -> 2-byte i16 storage. -123 with scale 2 == -1.23.
-        let arr: Arc<dyn Array> = Arc::new(
-            Decimal128Array::from(vec![123i128, -123, 0])
-                .with_precision_and_scale(4, 2)
-                .unwrap(),
+        check_column(
+            "decimal128_p4s2_narrows_to_i16_le",
+            decimal(vec![123, -123, 0], 4, 2),
+            Want {
+                extra: Some(ExtraTypeInfo::Decimal {
+                    precision: 4,
+                    scale: 2,
+                }),
+                ..Want::new(
+                    LogicalTypeId::Decimal,
+                    Data::Bytes(
+                        [123i16, -123, 0]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect(),
+                    ),
+                )
+            },
+            &mut failures,
         );
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("d", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        let lt = &chunk.columns[0].logical_type;
-        assert_eq!(lt.id, LogicalTypeId::Decimal);
-        assert_eq!(
-            lt.extra,
-            Some(ExtraTypeInfo::Decimal {
-                precision: 4,
-                scale: 2,
-            })
+        // three i32 values
+        check_column(
+            "decimal128_p9s0_narrows_to_i32_le",
+            decimal(vec![1, 2, 3], 9, 0),
+            Want::new(LogicalTypeId::Decimal, Data::Len(12)),
+            &mut failures,
         );
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [123i16, -123, 0]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decimal128_p9s0_narrows_to_i32_le() {
-        let arr: Arc<dyn Array> = Arc::new(
-            Decimal128Array::from(vec![1i128, 2, 3])
-                .with_precision_and_scale(9, 0)
-                .unwrap(),
+        check_column(
+            "decimal128_p18s6_narrows_to_i64_le",
+            decimal(vec![1_000_000, -1_000_000], 18, 6),
+            Want::new(
+                LogicalTypeId::Decimal,
+                Data::Bytes(
+                    [1_000_000i64, -1_000_000]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ),
+            ),
+            &mut failures,
         );
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("d", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => assert_eq!(bytes.len(), 12, "three i32 values"),
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decimal128_p18s6_narrows_to_i64_le() {
-        let arr: Arc<dyn Array> = Arc::new(
-            Decimal128Array::from(vec![1_000_000i128, -1_000_000])
-                .with_precision_and_scale(18, 6)
-                .unwrap(),
+        // two i128 values
+        check_column(
+            "decimal128_p38_keeps_full_i128",
+            decimal(vec![i128::MAX, i128::MIN], 38, 0),
+            Want::new(LogicalTypeId::Decimal, Data::Len(32)),
+            &mut failures,
         );
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("d", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let expected: Vec<u8> = [1_000_000i64, -1_000_000]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn decimal128_p38_keeps_full_i128() {
-        let arr: Arc<dyn Array> = Arc::new(
-            Decimal128Array::from(vec![i128::MAX, i128::MIN])
-                .with_precision_and_scale(38, 0)
-                .unwrap(),
-        );
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("d", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => assert_eq!(bytes.len(), 32, "two i128 values"),
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -2372,200 +2612,6 @@ mod tests {
             }
             other => panic!("expected UnsupportedArrowType, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn decimal128_round_trips_through_full_data_chunk_codec() {
-        let arr: Arc<dyn Array> = Arc::new(
-            Decimal128Array::from(vec![Some(150i128), None, Some(-150)])
-                .with_precision_and_scale(10, 2)
-                .unwrap(),
-        );
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("amount", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-
-        let mut s = crate::codec::BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = crate::codec::BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
-    }
-
-    #[test]
-    fn interval_monthdaynano_floors_ns_to_micros() {
-        use arrow_array::types::IntervalMonthDayNano;
-        // 1 month + 2 days + 1_500 ns -> 1 us (floor)
-        let arr: Arc<dyn Array> = Arc::new(IntervalMonthDayNanoArray::from(vec![
-            IntervalMonthDayNano {
-                months: 1,
-                days: 2,
-                nanoseconds: 1_500,
-            },
-        ]));
-        let batch = batch_with(vec![(
-            "i",
-            DataType::Interval(IntervalUnit::MonthDayNano),
-            arr,
-        )]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        match &chunk.columns[0].data {
-            VectorData::Fixed(bytes) => {
-                let mut expected = Vec::new();
-                expected.extend_from_slice(&1i32.to_le_bytes());
-                expected.extend_from_slice(&2i32.to_le_bytes());
-                expected.extend_from_slice(&1i64.to_le_bytes());
-                assert_eq!(bytes, &expected);
-            }
-            other => panic!("expected Fixed VectorData, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn list_array_round_trips_through_data_chunk() {
-        use arrow_array::builder::{Int32Builder, ListBuilder};
-        let mut b = ListBuilder::new(Int32Builder::new());
-        b.values().append_value(10);
-        b.values().append_value(20);
-        b.append(true);
-        b.append(true); // empty list
-        b.values().append_value(30);
-        b.values().append_value(40);
-        b.values().append_value(50);
-        b.append(true);
-        let list_arr = b.finish();
-        let arr: Arc<dyn Array> = Arc::new(list_arr);
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("xs", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::List);
-        match &chunk.columns[0].data {
-            VectorData::List {
-                entries,
-                child_count,
-                child,
-            } => {
-                assert_eq!(entries, &vec![(0, 2), (2, 0), (2, 3)]);
-                assert_eq!(*child_count, 5);
-                assert_eq!(child.logical_type.id, LogicalTypeId::Integer);
-            }
-            other => panic!("expected VectorData::List, got {other:?}"),
-        }
-
-        // Round-trip through the codec.
-        let mut s = crate::codec::BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = crate::codec::BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
-    }
-
-    #[test]
-    fn struct_array_round_trips_through_data_chunk() {
-        use arrow_array::builder::{Int32Builder, StringBuilder, StructBuilder};
-        use arrow_schema::Field;
-        let fields = vec![
-            Arc::new(Field::new("id", DataType::Int32, true)),
-            Arc::new(Field::new("name", DataType::Utf8, true)),
-        ];
-        let mut builder = StructBuilder::new(
-            fields.clone(),
-            vec![
-                Box::new(Int32Builder::new()),
-                Box::new(StringBuilder::new()),
-            ],
-        );
-        builder
-            .field_builder::<Int32Builder>(0)
-            .unwrap()
-            .append_value(1);
-        builder
-            .field_builder::<StringBuilder>(1)
-            .unwrap()
-            .append_value("alice");
-        builder.append(true);
-        builder
-            .field_builder::<Int32Builder>(0)
-            .unwrap()
-            .append_value(2);
-        builder
-            .field_builder::<StringBuilder>(1)
-            .unwrap()
-            .append_value("bob");
-        builder.append(true);
-        let struct_arr = builder.finish();
-        let arr: Arc<dyn Array> = Arc::new(struct_arr);
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("s", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Struct);
-        match &chunk.columns[0].data {
-            VectorData::Struct { children } => {
-                assert_eq!(children.len(), 2);
-                assert_eq!(children[0].logical_type.id, LogicalTypeId::Integer);
-                assert_eq!(children[1].logical_type.id, LogicalTypeId::Varchar);
-            }
-            other => panic!("expected VectorData::Struct, got {other:?}"),
-        }
-
-        // Round-trip through the codec.
-        let mut s = crate::codec::BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = crate::codec::BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
-    }
-
-    #[test]
-    fn fixed_size_list_round_trips_as_array() {
-        use arrow_array::builder::{FixedSizeListBuilder, Int32Builder};
-        let mut b = FixedSizeListBuilder::new(Int32Builder::new(), 3);
-        for v in [10, 20, 30, 40, 50, 60] {
-            b.values().append_value(v);
-        }
-        b.append(true);
-        b.append(true);
-        let fixed_arr = b.finish();
-        let arr: Arc<dyn Array> = Arc::new(fixed_arr);
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("a", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Array);
-        match &chunk.columns[0].logical_type.extra {
-            Some(ExtraTypeInfo::Array { size, .. }) => assert_eq!(*size, 3),
-            other => panic!("expected ExtraTypeInfo::Array, got {other:?}"),
-        }
-        match &chunk.columns[0].data {
-            VectorData::Array { array_size, child } => {
-                assert_eq!(*array_size, 3);
-                assert_eq!(child.logical_type.id, LogicalTypeId::Integer);
-            }
-            other => panic!("expected VectorData::Array, got {other:?}"),
-        }
-
-        // Round-trip through the codec.
-        let mut s = crate::codec::BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = crate::codec::BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
     }
 
     #[test]
@@ -2630,54 +2676,6 @@ mod tests {
             }
             other => panic!("expected Fixed, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn map_array_round_trips_via_list_layout() {
-        use arrow_array::builder::{Int32Builder, MapBuilder, StringBuilder};
-        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
-        // Row 0: {"a" -> 1, "b" -> 2}
-        builder.keys().append_value("a");
-        builder.values().append_value(1);
-        builder.keys().append_value("b");
-        builder.values().append_value(2);
-        builder.append(true).unwrap();
-        // Row 1: {} (empty map)
-        builder.append(true).unwrap();
-        let map_arr = builder.finish();
-        let arr: Arc<dyn Array> = Arc::new(map_arr);
-        let dt = arr.data_type().clone();
-        let batch = batch_with(vec![("m", dt, arr)]);
-        let chunk = record_batch_to_data_chunk(&batch).unwrap();
-        assert_eq!(chunk.columns[0].logical_type.id, LogicalTypeId::Map);
-        match &chunk.columns[0].logical_type.extra {
-            Some(ExtraTypeInfo::List { child }) => {
-                assert_eq!(child.id, LogicalTypeId::Struct);
-            }
-            other => panic!("expected ExtraTypeInfo::List wrapping STRUCT, got {other:?}"),
-        }
-        match &chunk.columns[0].data {
-            VectorData::List {
-                entries,
-                child_count,
-                ..
-            } => {
-                assert_eq!(entries, &vec![(0, 2), (2, 0)]);
-                assert_eq!(*child_count, 2);
-            }
-            other => panic!("expected VectorData::List, got {other:?}"),
-        }
-
-        // Round-trip through the codec.
-        let mut s = crate::codec::BinarySerializer::new();
-        s.begin_object();
-        chunk.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = crate::codec::BinaryDeserializer::new(&bytes);
-        let decoded = DataChunk::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, chunk);
     }
 
     // ── Arrow-bridge OOB guards (QUACK-03/04) ───────────────────────────

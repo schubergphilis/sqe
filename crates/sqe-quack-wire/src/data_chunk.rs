@@ -1096,27 +1096,142 @@ mod tests {
         assert!(matches!(err, crate::WireError::UnknownLogicalTypeId(200)));
     }
 
-    #[test]
-    fn logical_type_roundtrips() {
-        for id in [
-            LogicalTypeId::Boolean,
-            LogicalTypeId::Integer,
-            LogicalTypeId::BigInt,
-            LogicalTypeId::Double,
-            LogicalTypeId::Varchar,
-        ] {
-            let lt = LogicalType::new(id);
-            let mut s = BinarySerializer::new();
-            s.begin_object();
-            lt.encode(&mut s);
-            s.end_object();
-            let bytes = s.into_bytes();
+    /// `extra` as the body of an object, via `encode_inner`.
+    fn encode_extra(extra: &ExtraTypeInfo) -> Vec<u8> {
+        let mut s = BinarySerializer::new();
+        s.begin_object();
+        extra.encode_inner(&mut s);
+        s.end_object();
+        s.into_bytes()
+    }
 
-            let mut d = BinaryDeserializer::new(&bytes);
-            let decoded = LogicalType::decode(&mut d).unwrap();
-            d.expect_object_end().unwrap();
-            assert_eq!(decoded, lt);
+    fn decode_extra(bytes: &[u8]) -> Result<ExtraTypeInfo, String> {
+        let mut d = BinaryDeserializer::new(bytes);
+        let decoded = ExtraTypeInfo::decode_inner(&mut d).map_err(|e| format!("decode: {e:?}"))?;
+        d.expect_object_end()
+            .map_err(|e| format!("object end: {e:?}"))?;
+        Ok(decoded)
+    }
+
+    fn round_trip_logical_type(lt: &LogicalType) -> Result<LogicalType, String> {
+        let mut s = BinarySerializer::new();
+        s.begin_object();
+        lt.encode(&mut s);
+        s.end_object();
+        let bytes = s.into_bytes();
+
+        let mut d = BinaryDeserializer::new(&bytes);
+        let decoded = LogicalType::decode(&mut d).map_err(|e| format!("decode: {e:?}"))?;
+        d.expect_object_end()
+            .map_err(|e| format!("object end: {e:?}"))?;
+        Ok(decoded)
+    }
+
+    #[test]
+    fn extratypeinfo_roundtrip_table() {
+        let decimal_10_2 = || ExtraTypeInfo::Decimal {
+            precision: 10,
+            scale: 2,
+        };
+        let int = || LogicalType::new(LogicalTypeId::Integer);
+        // (label, type info written with encode_inner and read with decode_inner)
+        let extras: Vec<(&str, ExtraTypeInfo)> = vec![
+            (
+                "extratypeinfo_decimal_round_trips_inside_object",
+                decimal_10_2(),
+            ),
+            (
+                "extratypeinfo_list_round_trips_inside_object",
+                ExtraTypeInfo::List {
+                    child: Box::new(int()),
+                },
+            ),
+            (
+                "extratypeinfo_struct_round_trips_with_multiple_fields",
+                ExtraTypeInfo::Struct {
+                    fields: vec![
+                        ("a".to_string(), int()),
+                        ("b".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
+                        (
+                            "c".to_string(),
+                            LogicalType::with_extra(LogicalTypeId::Decimal, decimal_10_2()),
+                        ),
+                    ],
+                },
+            ),
+            // LIST<STRUCT(name VARCHAR, score INTEGER)>
+            (
+                "nested_list_of_struct_round_trips",
+                ExtraTypeInfo::List {
+                    child: Box::new(LogicalType::with_extra(
+                        LogicalTypeId::Struct,
+                        ExtraTypeInfo::Struct {
+                            fields: vec![
+                                ("name".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
+                                ("score".to_string(), int()),
+                            ],
+                        },
+                    )),
+                },
+            ),
+            (
+                "extratypeinfo_array_round_trips_with_size_field",
+                ExtraTypeInfo::Array {
+                    child: Box::new(int()),
+                    size: 4,
+                },
+            ),
+            (
+                "extratypeinfo_enum_round_trips_three_values",
+                ExtraTypeInfo::Enum {
+                    values: vec!["red".to_string(), "green".to_string(), "blue".to_string()],
+                },
+            ),
+        ];
+        // (label, logical types written with encode and read with decode)
+        let logical_types: Vec<(&str, Vec<LogicalType>)> = vec![
+            (
+                "logical_type_roundtrips",
+                [
+                    LogicalTypeId::Boolean,
+                    LogicalTypeId::Integer,
+                    LogicalTypeId::BigInt,
+                    LogicalTypeId::Double,
+                    LogicalTypeId::Varchar,
+                ]
+                .into_iter()
+                .map(LogicalType::new)
+                .collect(),
+            ),
+            (
+                "logical_type_with_decimal_extra_round_trips",
+                vec![LogicalType::with_extra(
+                    LogicalTypeId::Decimal,
+                    ExtraTypeInfo::Decimal {
+                        precision: 18,
+                        scale: 6,
+                    },
+                )],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, extra) in extras {
+            match decode_extra(&encode_extra(&extra)) {
+                Ok(decoded) if decoded == extra => {}
+                Ok(decoded) => failures.push(format!("{label}: decoded {decoded:?}")),
+                Err(e) => failures.push(format!("{label}: {e}")),
+            }
         }
+        for (label, types) in logical_types {
+            for lt in types {
+                match round_trip_logical_type(&lt) {
+                    Ok(decoded) if decoded == lt => {}
+                    Ok(decoded) => failures.push(format!("{label}: decoded {decoded:?}")),
+                    Err(e) => failures.push(format!("{label}: {e}")),
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn roundtrip_vector(vector: Vector, count: usize) -> Vector {
@@ -1132,39 +1247,285 @@ mod tests {
         decoded
     }
 
-    #[test]
-    fn fixed_width_vector_roundtrips_without_nulls() {
-        let values = [1i32, 2, 3, 4, 5];
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let v = Vector::new_fixed(LogicalTypeId::Integer, bytes);
-        let decoded = roundtrip_vector(v.clone(), values.len());
-        assert_eq!(decoded, v);
+    /// What a round-tripped vector must equal.
+    enum Same {
+        /// The whole vector.
+        Vector,
+        /// Only the data payload.
+        Data(VectorData),
+        /// The data payload and the validity mask.
+        DataAndValidity(VectorData, Option<Vec<bool>>),
+    }
+
+    fn le_i32(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
     #[test]
-    fn fixed_width_vector_roundtrips_with_nulls() {
-        // i32 column of length 4, third row null.
-        let raw = [10i32, 20, 0, 40];
-        let bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let v = Vector {
-            logical_type: LogicalType::new(LogicalTypeId::Integer),
-            validity: Some(vec![true, true, false, true]),
-            data: VectorData::Fixed(bytes),
+    fn vector_roundtrip_table() {
+        let int = || LogicalType::new(LogicalTypeId::Integer);
+        let enum_of = |values: Vec<String>| {
+            LogicalType::with_extra(LogicalTypeId::Enum, ExtraTypeInfo::Enum { values })
         };
-        let decoded = roundtrip_vector(v.clone(), 4);
-        assert_eq!(decoded, v);
-    }
+        let mut failures = Vec::new();
+        // (label, vector, row count, what must survive)
+        let mut cases: Vec<(&str, Vector, usize, Same)> = Vec::new();
 
-    #[test]
-    fn varchar_vector_roundtrips_without_nulls() {
+        cases.push((
+            "fixed_width_vector_roundtrips_without_nulls",
+            Vector::new_fixed(LogicalTypeId::Integer, le_i32(&[1, 2, 3, 4, 5])),
+            5,
+            Same::Vector,
+        ));
+        // i32 column of length 4, third row null.
+        cases.push((
+            "fixed_width_vector_roundtrips_with_nulls",
+            Vector {
+                logical_type: int(),
+                validity: Some(vec![true, true, false, true]),
+                data: VectorData::Fixed(le_i32(&[10, 20, 0, 40])),
+            },
+            4,
+            Same::Vector,
+        ));
         let values = vec![
             Some("hello".to_string()),
             Some("".to_string()),
             Some("world".to_string()),
         ];
-        let v = Vector::new_strings(values.clone());
-        let decoded = roundtrip_vector(v.clone(), values.len());
-        assert_eq!(decoded.data, VectorData::Strings(values));
+        cases.push((
+            "varchar_vector_roundtrips_without_nulls",
+            Vector::new_strings(values.clone()),
+            3,
+            Same::Data(VectorData::Strings(values)),
+        ));
+        let values = vec![Some("a".to_string()), None, Some("c".to_string())];
+        cases.push((
+            "varchar_vector_roundtrips_with_nulls",
+            Vector::new_strings(values.clone()),
+            3,
+            Same::DataAndValidity(VectorData::Strings(values), Some(vec![true, false, true])),
+        ));
+        // LIST<INT>: 3 rows -> [10,20], [], [30,40,50]
+        cases.push((
+            "list_vector_round_trips_int_children",
+            Vector {
+                logical_type: LogicalType::with_extra(
+                    LogicalTypeId::List,
+                    ExtraTypeInfo::List {
+                        child: Box::new(int()),
+                    },
+                ),
+                validity: None,
+                data: VectorData::List {
+                    entries: vec![(0, 2), (2, 0), (2, 3)],
+                    child_count: 5,
+                    child: Box::new(Vector::new_fixed(
+                        LogicalTypeId::Integer,
+                        le_i32(&[10, 20, 30, 40, 50]),
+                    )),
+                },
+            },
+            3,
+            Same::Vector,
+        ));
+        // STRUCT(id INTEGER, name VARCHAR), 2 rows.
+        cases.push((
+            "struct_vector_round_trips_two_columns",
+            Vector {
+                logical_type: LogicalType::with_extra(
+                    LogicalTypeId::Struct,
+                    ExtraTypeInfo::Struct {
+                        fields: vec![
+                            ("id".to_string(), int()),
+                            ("name".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
+                        ],
+                    },
+                ),
+                validity: None,
+                data: VectorData::Struct {
+                    children: vec![
+                        Vector::new_fixed(LogicalTypeId::Integer, le_i32(&[1, 2])),
+                        Vector::new_strings(vec![
+                            Some("alice".to_string()),
+                            Some("bob".to_string()),
+                        ]),
+                    ],
+                },
+            },
+            2,
+            Same::Vector,
+        ));
+        // DECIMAL(10, 2) -> physical width 8 bytes (i64).
+        let raw: [i64; 3] = [12345, -67890, 0];
+        let decimal_bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        cases.push((
+            "decimal_vector_uses_physical_width_for_fixed_path",
+            Vector {
+                logical_type: LogicalType::with_extra(
+                    LogicalTypeId::Decimal,
+                    ExtraTypeInfo::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                ),
+                validity: None,
+                data: VectorData::Fixed(decimal_bytes.clone()),
+            },
+            3,
+            Same::Data(VectorData::Fixed(decimal_bytes)),
+        ));
+        // ARRAY<INT, 3>: 2 rows, child holds 6 ints in row-major layout.
+        cases.push((
+            "array_vector_round_trips_fixed_size_children",
+            Vector {
+                logical_type: LogicalType::with_extra(
+                    LogicalTypeId::Array,
+                    ExtraTypeInfo::Array {
+                        child: Box::new(int()),
+                        size: 3,
+                    },
+                ),
+                validity: None,
+                data: VectorData::Array {
+                    array_size: 3,
+                    child: Box::new(Vector::new_fixed(
+                        LogicalTypeId::Integer,
+                        le_i32(&[10, 20, 30, 40, 50, 60]),
+                    )),
+                },
+            },
+            2,
+            Same::Vector,
+        ));
+        // 3-value ENUM, physical width = 1 byte. Rows: 0, 2, 1, 0 -> indices
+        // into the dict.
+        cases.push((
+            "enum_vector_round_trips_with_u8_indices",
+            Vector {
+                logical_type: enum_of(vec![
+                    "red".to_string(),
+                    "green".to_string(),
+                    "blue".to_string(),
+                ]),
+                validity: None,
+                data: VectorData::Fixed(vec![0u8, 2, 1, 0]),
+            },
+            4,
+            Same::Vector,
+        ));
+        // Force the u16 tier with a dictionary of 300 entries.
+        let u16_enum = enum_of((0..300).map(|i| format!("v{i}")).collect());
+        if u16_enum.physical_width() != Some(2) {
+            failures.push(format!(
+                "enum_vector_round_trips_with_u16_indices: width {:?}",
+                u16_enum.physical_width()
+            ));
+        }
+        let raw_indices: [u16; 4] = [0, 299, 100, 50];
+        cases.push((
+            "enum_vector_round_trips_with_u16_indices",
+            Vector {
+                logical_type: u16_enum,
+                validity: None,
+                data: VectorData::Fixed(raw_indices.iter().flat_map(|v| v.to_le_bytes()).collect()),
+            },
+            4,
+            Same::Vector,
+        ));
+        // DuckDB's `LogicalType::UNION(members)` factory builds a
+        // StructTypeInfo with a hidden UTINYINT "tag" prepended to the
+        // member list. The wire bytes are identical to a STRUCT — only the
+        // outer LogicalTypeId changes from Struct to Union.
+        // 3 rows: row 0 picks member "a" (tag=0), row 1 picks "b" (tag=1),
+        // row 2 picks "a" (tag=0).
+        cases.push((
+            "union_vector_reuses_struct_physical_layout",
+            Vector {
+                logical_type: LogicalType::with_extra(
+                    LogicalTypeId::Union,
+                    ExtraTypeInfo::Struct {
+                        fields: vec![
+                            ("".to_string(), LogicalType::new(LogicalTypeId::UTinyInt)),
+                            ("a".to_string(), int()),
+                            ("b".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
+                        ],
+                    },
+                ),
+                validity: None,
+                data: VectorData::Struct {
+                    children: vec![
+                        Vector::new_fixed(LogicalTypeId::UTinyInt, vec![0u8, 1, 0]),
+                        Vector {
+                            logical_type: int(),
+                            validity: Some(vec![true, false, true]),
+                            data: VectorData::Fixed(le_i32(&[10, 0, 30])),
+                        },
+                        Vector::new_strings(vec![None, Some("hi".to_string()), None]),
+                    ],
+                },
+            },
+            3,
+            Same::Vector,
+        ));
+        // MAP<VARCHAR, INTEGER> = LogicalTypeId::Map + ExtraTypeInfo::List
+        // { child: STRUCT(key VARCHAR, value INTEGER) }. Wire payload is
+        // identical to LIST<STRUCT<...>>. One row: {"a" -> 1, "b" -> 2}.
+        let struct_lt = LogicalType::with_extra(
+            LogicalTypeId::Struct,
+            ExtraTypeInfo::Struct {
+                fields: vec![
+                    ("key".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
+                    ("value".to_string(), int()),
+                ],
+            },
+        );
+        cases.push((
+            "map_vector_reuses_list_physical_layout",
+            Vector {
+                logical_type: LogicalType::with_extra(
+                    LogicalTypeId::Map,
+                    ExtraTypeInfo::List {
+                        child: Box::new(struct_lt.clone()),
+                    },
+                ),
+                validity: None,
+                data: VectorData::List {
+                    entries: vec![(0, 2)],
+                    child_count: 2,
+                    child: Box::new(Vector {
+                        logical_type: struct_lt,
+                        validity: None,
+                        data: VectorData::Struct {
+                            children: vec![
+                                Vector::new_strings(vec![
+                                    Some("a".to_string()),
+                                    Some("b".to_string()),
+                                ]),
+                                Vector::new_fixed(LogicalTypeId::Integer, le_i32(&[1, 2])),
+                            ],
+                        },
+                    }),
+                },
+            },
+            1,
+            Same::Vector,
+        ));
+
+        for (label, vector, count, same) in cases {
+            let decoded = roundtrip_vector(vector.clone(), count);
+            let ok = match &same {
+                Same::Vector => decoded == vector,
+                Same::Data(data) => &decoded.data == data,
+                Same::DataAndValidity(data, validity) => {
+                    &decoded.data == data && &decoded.validity == validity
+                }
+            };
+            if !ok {
+                failures.push(format!("{label}: decoded {decoded:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1197,15 +1558,6 @@ mod tests {
     }
 
     #[test]
-    fn varchar_vector_roundtrips_with_nulls() {
-        let values = vec![Some("a".to_string()), None, Some("c".to_string())];
-        let v = Vector::new_strings(values.clone());
-        let decoded = roundtrip_vector(v.clone(), values.len());
-        assert_eq!(decoded.data, VectorData::Strings(values));
-        assert_eq!(decoded.validity, Some(vec![true, false, true]));
-    }
-
-    #[test]
     fn vector_rejects_compressed_format_with_clear_error() {
         // Forge a wire fragment that starts with field 90 (vector_type=2 CONSTANT).
         let mut s = BinarySerializer::new();
@@ -1222,63 +1574,116 @@ mod tests {
     }
 
     #[test]
-    fn decimal_physical_width_matches_duckdb_tiers() {
+    fn physical_width_tiers_table() {
+        let mut failures = Vec::new();
         // Boundary precisions per DecimalType::GetInternalType.
-        assert_eq!(decimal_physical_width(1), 2);
-        assert_eq!(decimal_physical_width(4), 2);
-        assert_eq!(decimal_physical_width(5), 4);
-        assert_eq!(decimal_physical_width(9), 4);
-        assert_eq!(decimal_physical_width(10), 8);
-        assert_eq!(decimal_physical_width(18), 8);
-        assert_eq!(decimal_physical_width(19), 16);
-        assert_eq!(decimal_physical_width(38), 16);
+        for (precision, want) in [
+            (1u8, 2usize),
+            (4, 2),
+            (5, 4),
+            (9, 4),
+            (10, 8),
+            (18, 8),
+            (19, 16),
+            (38, 16),
+        ] {
+            let got = decimal_physical_width(precision);
+            if got != want {
+                failures.push(format!(
+                    "decimal_physical_width_matches_duckdb_tiers: precision {precision} -> {got}, want {want}"
+                ));
+            }
+        }
+        for (dict_size, want) in [
+            (1usize, 1usize),
+            (256, 1),
+            (257, 2),
+            (65_536, 2),
+            (65_537, 4),
+            (1_000_000, 4),
+        ] {
+            let got = enum_physical_width(dict_size);
+            if got != want {
+                failures.push(format!(
+                    "enum_physical_width_matches_duckdb_tiers: dict {dict_size} -> {got}, want {want}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn extratypeinfo_decimal_round_trips_inside_object() {
-        let extra = ExtraTypeInfo::Decimal {
-            precision: 10,
-            scale: 2,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-    }
-
-    #[test]
-    fn extratypeinfo_decimal_omits_zero_scale_field() {
-        // Scale 0 is the WritePropertyWithDefault default -> field 201 omitted.
-        let extra = ExtraTypeInfo::Decimal {
-            precision: 5,
-            scale: 0,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        // Expected layout:
-        //   field 100 (type discriminant) = 0x64 0x00, varint 2 = 0x02
-        //   field 200 (width)             = 0xC8 0x00, varint 5 = 0x05
-        //   terminator                    = 0xFF 0xFF
-        assert_eq!(
-            bytes,
-            &[0x64, 0x00, 0x02, 0xC8, 0x00, 0x05, 0xFF, 0xFF],
-            "scale=0 must not emit field 201"
+    fn extratypeinfo_default_fields_omitted_table() {
+        // (label, type info, exact bytes (None = not asserted), a byte pair that
+        // must not appear, whether it must also decode back to the same value)
+        type Case = (
+            &'static str,
+            ExtraTypeInfo,
+            Option<&'static [u8]>,
+            Option<[u8; 2]>,
+            bool,
         );
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
+        let cases: Vec<Case> = vec![
+            // Scale 0 is the WritePropertyWithDefault default -> field 201 omitted.
+            // Expected layout:
+            //   field 100 (type discriminant) = 0x64 0x00, varint 2 = 0x02
+            //   field 200 (width)             = 0xC8 0x00, varint 5 = 0x05
+            //   terminator                    = 0xFF 0xFF
+            (
+                "extratypeinfo_decimal_omits_zero_scale_field",
+                ExtraTypeInfo::Decimal {
+                    precision: 5,
+                    scale: 0,
+                },
+                Some(&[0x64, 0x00, 0x02, 0xC8, 0x00, 0x05, 0xFF, 0xFF]),
+                None,
+                true,
+            ),
+            // child_types is WritePropertyWithDefault — empty list omits the field.
+            // field 100 (discriminant) = 0x64 0x00, varint 5 (STRUCT) = 0x05, terminator.
+            (
+                "extratypeinfo_struct_empty_fields_omits_field_200",
+                ExtraTypeInfo::Struct { fields: Vec::new() },
+                Some(&[0x64, 0x00, 0x05, 0xFF, 0xFF]),
+                None,
+                false,
+            ),
+            // size = 0 is the WritePropertyWithDefault default — field 201 must
+            // not be emitted (byte pair 0xC9 0x00 is field 201 LE), and decode
+            // should reconstruct 0.
+            (
+                "extratypeinfo_array_size_zero_is_field_default",
+                ExtraTypeInfo::Array {
+                    child: Box::new(LogicalType::new(LogicalTypeId::Integer)),
+                    size: 0,
+                },
+                None,
+                Some([0xC9, 0x00]),
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, extra, exact, forbidden, round_trips) in cases {
+            let bytes = encode_extra(&extra);
+            if let Some(want) = exact {
+                if bytes != want {
+                    failures.push(format!("{label}: got {bytes:02X?}, want {want:02X?}"));
+                }
+            }
+            if let Some(pair) = forbidden {
+                if bytes.windows(2).any(|w| w == pair) {
+                    failures.push(format!("{label}: {pair:02X?} emitted in {bytes:02X?}"));
+                }
+            }
+            if round_trips {
+                match decode_extra(&bytes) {
+                    Ok(decoded) if decoded == extra => {}
+                    Ok(decoded) => failures.push(format!("{label}: decoded {decoded:?}")),
+                    Err(e) => failures.push(format!("{label}: {e}")),
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1303,27 +1708,6 @@ mod tests {
     }
 
     #[test]
-    fn logical_type_with_decimal_extra_round_trips() {
-        let lt = LogicalType::with_extra(
-            LogicalTypeId::Decimal,
-            ExtraTypeInfo::Decimal {
-                precision: 18,
-                scale: 6,
-            },
-        );
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        lt.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = LogicalType::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, lt);
-    }
-
-    #[test]
     fn logical_type_primitive_still_omits_field_101() {
         // Pre-existing behaviour: primitive types never emit type_info.
         let lt = LogicalType::new(LogicalTypeId::Integer);
@@ -1333,472 +1717,6 @@ mod tests {
         s.end_object();
         // field 100 = 0x64 0x00, varint 13 = 0x0D, terminator 0xFF 0xFF — no field 101.
         assert_eq!(s.into_bytes(), &[0x64, 0x00, 0x0D, 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn extratypeinfo_list_round_trips_inside_object() {
-        let extra = ExtraTypeInfo::List {
-            child: Box::new(LogicalType::new(LogicalTypeId::Integer)),
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-    }
-
-    #[test]
-    fn extratypeinfo_struct_round_trips_with_multiple_fields() {
-        let extra = ExtraTypeInfo::Struct {
-            fields: vec![
-                ("a".to_string(), LogicalType::new(LogicalTypeId::Integer)),
-                ("b".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
-                (
-                    "c".to_string(),
-                    LogicalType::with_extra(
-                        LogicalTypeId::Decimal,
-                        ExtraTypeInfo::Decimal {
-                            precision: 10,
-                            scale: 2,
-                        },
-                    ),
-                ),
-            ],
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-    }
-
-    #[test]
-    fn extratypeinfo_struct_empty_fields_omits_field_200() {
-        // child_types is WritePropertyWithDefault — empty list omits the field.
-        let extra = ExtraTypeInfo::Struct { fields: Vec::new() };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        // field 100 (discriminant) = 0x64 0x00, varint 5 (STRUCT) = 0x05, terminator.
-        assert_eq!(bytes, &[0x64, 0x00, 0x05, 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn nested_list_of_struct_round_trips() {
-        // LIST<STRUCT(name VARCHAR, score INTEGER)>
-        let extra = ExtraTypeInfo::List {
-            child: Box::new(LogicalType::with_extra(
-                LogicalTypeId::Struct,
-                ExtraTypeInfo::Struct {
-                    fields: vec![
-                        ("name".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
-                        (
-                            "score".to_string(),
-                            LogicalType::new(LogicalTypeId::Integer),
-                        ),
-                    ],
-                },
-            )),
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-    }
-
-    #[test]
-    fn list_vector_round_trips_int_children() {
-        // LIST<INT>: 3 rows -> [10,20], [], [30,40,50]
-        let int_bytes: Vec<u8> = [10i32, 20, 30, 40, 50]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let child = Vector::new_fixed(LogicalTypeId::Integer, int_bytes);
-        let v = Vector {
-            logical_type: LogicalType::with_extra(
-                LogicalTypeId::List,
-                ExtraTypeInfo::List {
-                    child: Box::new(LogicalType::new(LogicalTypeId::Integer)),
-                },
-            ),
-            validity: None,
-            data: VectorData::List {
-                entries: vec![(0, 2), (2, 0), (2, 3)],
-                child_count: 5,
-                child: Box::new(child),
-            },
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(3, &mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(v.logical_type.clone(), 3, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
-    }
-
-    #[test]
-    fn struct_vector_round_trips_two_columns() {
-        // STRUCT(id INTEGER, name VARCHAR), 2 rows.
-        let int_bytes: Vec<u8> = [1i32, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let id_col = Vector::new_fixed(LogicalTypeId::Integer, int_bytes);
-        let name_col =
-            Vector::new_strings(vec![Some("alice".to_string()), Some("bob".to_string())]);
-        let v = Vector {
-            logical_type: LogicalType::with_extra(
-                LogicalTypeId::Struct,
-                ExtraTypeInfo::Struct {
-                    fields: vec![
-                        ("id".to_string(), LogicalType::new(LogicalTypeId::Integer)),
-                        ("name".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
-                    ],
-                },
-            ),
-            validity: None,
-            data: VectorData::Struct {
-                children: vec![id_col, name_col],
-            },
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(2, &mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(v.logical_type.clone(), 2, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
-    }
-
-    #[test]
-    fn decimal_vector_uses_physical_width_for_fixed_path() {
-        // DECIMAL(10, 2) -> physical width 8 bytes (i64).
-        let lt = LogicalType::with_extra(
-            LogicalTypeId::Decimal,
-            ExtraTypeInfo::Decimal {
-                precision: 10,
-                scale: 2,
-            },
-        );
-        let raw: [i64; 3] = [12345, -67890, 0];
-        let bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let v = Vector {
-            logical_type: lt.clone(),
-            validity: None,
-            data: VectorData::Fixed(bytes.clone()),
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(raw.len(), &mut s);
-        s.end_object();
-        let encoded = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&encoded);
-        let decoded = Vector::decode(lt, raw.len(), &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded.data, VectorData::Fixed(bytes));
-    }
-
-    #[test]
-    fn extratypeinfo_array_round_trips_with_size_field() {
-        let extra = ExtraTypeInfo::Array {
-            child: Box::new(LogicalType::new(LogicalTypeId::Integer)),
-            size: 4,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-    }
-
-    #[test]
-    fn extratypeinfo_array_size_zero_is_field_default() {
-        // size = 0 is the WritePropertyWithDefault default — field 201 must
-        // not be emitted, and decode should reconstruct 0.
-        let extra = ExtraTypeInfo::Array {
-            child: Box::new(LogicalType::new(LogicalTypeId::Integer)),
-            size: 0,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-        // Spot-check: field 201 must not appear in the serialized output.
-        // The first occurrence of byte 201 (0xC9) followed by 0x00 would
-        // indicate field 201 was emitted; absence is the easier check.
-        // We look for the pattern 0xC9, 0x00 (field 201 LE).
-        let leaked_field_201 = bytes.windows(2).any(|w| w == [0xC9, 0x00]);
-        assert!(
-            !leaked_field_201,
-            "field 201 must not be emitted when size=0"
-        );
-    }
-
-    #[test]
-    fn array_vector_round_trips_fixed_size_children() {
-        // ARRAY<INT, 3>: 2 rows, child holds 6 ints in row-major layout.
-        let int_bytes: Vec<u8> = [10i32, 20, 30, 40, 50, 60]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let child = Vector::new_fixed(LogicalTypeId::Integer, int_bytes);
-        let lt = LogicalType::with_extra(
-            LogicalTypeId::Array,
-            ExtraTypeInfo::Array {
-                child: Box::new(LogicalType::new(LogicalTypeId::Integer)),
-                size: 3,
-            },
-        );
-        let v = Vector {
-            logical_type: lt.clone(),
-            validity: None,
-            data: VectorData::Array {
-                array_size: 3,
-                child: Box::new(child),
-            },
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(2, &mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(lt, 2, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
-    }
-
-    #[test]
-    fn enum_physical_width_matches_duckdb_tiers() {
-        assert_eq!(enum_physical_width(1), 1);
-        assert_eq!(enum_physical_width(256), 1);
-        assert_eq!(enum_physical_width(257), 2);
-        assert_eq!(enum_physical_width(65_536), 2);
-        assert_eq!(enum_physical_width(65_537), 4);
-        assert_eq!(enum_physical_width(1_000_000), 4);
-    }
-
-    #[test]
-    fn extratypeinfo_enum_round_trips_three_values() {
-        let extra = ExtraTypeInfo::Enum {
-            values: vec!["red".to_string(), "green".to_string(), "blue".to_string()],
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        extra.encode_inner(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ExtraTypeInfo::decode_inner(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, extra);
-    }
-
-    #[test]
-    fn enum_vector_round_trips_with_u8_indices() {
-        // 3-value ENUM, physical width = 1 byte.
-        let lt = LogicalType::with_extra(
-            LogicalTypeId::Enum,
-            ExtraTypeInfo::Enum {
-                values: vec!["red".to_string(), "green".to_string(), "blue".to_string()],
-            },
-        );
-        // Rows: 0, 2, 1, 0 -> indices into the dict.
-        let v = Vector {
-            logical_type: lt.clone(),
-            validity: None,
-            data: VectorData::Fixed(vec![0u8, 2, 1, 0]),
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(4, &mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(lt, 4, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
-    }
-
-    #[test]
-    fn enum_vector_round_trips_with_u16_indices() {
-        // Force the u16 tier with a dictionary of 300 entries.
-        let values: Vec<String> = (0..300).map(|i| format!("v{i}")).collect();
-        let lt = LogicalType::with_extra(
-            LogicalTypeId::Enum,
-            ExtraTypeInfo::Enum {
-                values: values.clone(),
-            },
-        );
-        assert_eq!(lt.physical_width(), Some(2));
-
-        let raw_indices: [u16; 4] = [0, 299, 100, 50];
-        let bytes: Vec<u8> = raw_indices.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let v = Vector {
-            logical_type: lt.clone(),
-            validity: None,
-            data: VectorData::Fixed(bytes),
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(4, &mut s);
-        s.end_object();
-        let encoded = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&encoded);
-        let decoded = Vector::decode(lt, 4, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
-    }
-
-    #[test]
-    fn union_vector_reuses_struct_physical_layout() {
-        // DuckDB's `LogicalType::UNION(members)` factory builds a
-        // StructTypeInfo with a hidden UTINYINT "tag" prepended to the
-        // member list. The wire bytes are identical to a STRUCT — only the
-        // outer LogicalTypeId changes from Struct to Union.
-        // 3 rows: row 0 picks member "a" (tag=0), row 1 picks "b" (tag=1),
-        // row 2 picks "a" (tag=0).
-        let tag_col = Vector::new_fixed(LogicalTypeId::UTinyInt, vec![0u8, 1, 0]);
-        let a_bytes: Vec<u8> = [10i32, 0, 30]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let a_col = Vector {
-            logical_type: LogicalType::new(LogicalTypeId::Integer),
-            validity: Some(vec![true, false, true]),
-            data: VectorData::Fixed(a_bytes),
-        };
-        let b_col = Vector::new_strings(vec![None, Some("hi".to_string()), None]);
-
-        let union_lt = LogicalType::with_extra(
-            LogicalTypeId::Union,
-            ExtraTypeInfo::Struct {
-                fields: vec![
-                    ("".to_string(), LogicalType::new(LogicalTypeId::UTinyInt)),
-                    ("a".to_string(), LogicalType::new(LogicalTypeId::Integer)),
-                    ("b".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
-                ],
-            },
-        );
-        let v = Vector {
-            logical_type: union_lt.clone(),
-            validity: None,
-            data: VectorData::Struct {
-                children: vec![tag_col, a_col, b_col],
-            },
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(3, &mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(union_lt, 3, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
-    }
-
-    #[test]
-    fn map_vector_reuses_list_physical_layout() {
-        // MAP<VARCHAR, INTEGER> = LogicalTypeId::Map + ExtraTypeInfo::List
-        // { child: STRUCT(key VARCHAR, value INTEGER) }. Wire payload is
-        // identical to LIST<STRUCT<...>>.
-        let key_col = Vector::new_strings(vec![Some("a".to_string()), Some("b".to_string())]);
-        let val_bytes: Vec<u8> = [1i32, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let val_col = Vector::new_fixed(LogicalTypeId::Integer, val_bytes);
-        let struct_lt = LogicalType::with_extra(
-            LogicalTypeId::Struct,
-            ExtraTypeInfo::Struct {
-                fields: vec![
-                    ("key".to_string(), LogicalType::new(LogicalTypeId::Varchar)),
-                    (
-                        "value".to_string(),
-                        LogicalType::new(LogicalTypeId::Integer),
-                    ),
-                ],
-            },
-        );
-        let entry_vec = Vector {
-            logical_type: struct_lt.clone(),
-            validity: None,
-            data: VectorData::Struct {
-                children: vec![key_col, val_col],
-            },
-        };
-
-        let map_lt = LogicalType::with_extra(
-            LogicalTypeId::Map,
-            ExtraTypeInfo::List {
-                child: Box::new(struct_lt),
-            },
-        );
-        // One row: {"a" -> 1, "b" -> 2}; two entries total.
-        let v = Vector {
-            logical_type: map_lt.clone(),
-            validity: None,
-            data: VectorData::List {
-                entries: vec![(0, 2)],
-                child_count: 2,
-                child: Box::new(entry_vec),
-            },
-        };
-
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        v.encode(1, &mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(map_lt, 1, &mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, v);
     }
 
     // ── Decoder safety guards (QUACK-01/02/03/04) ───────────────────────
@@ -1817,7 +1735,9 @@ mod tests {
     }
 
     #[test]
-    fn deeply_nested_logical_type_is_rejected_not_overflowed() {
+    fn logical_type_nesting_depth_table() {
+        let mut failures = Vec::new();
+
         // QUACK-01: a type nested past MAX_DECODE_DEPTH must return a clean
         // error instead of overflowing the stack.
         let lt = nested_list_type((MAX_DECODE_DEPTH as usize) + 5);
@@ -1826,29 +1746,24 @@ mod tests {
         lt.encode(&mut s);
         s.end_object();
         let bytes = s.into_bytes();
-
         let mut d = BinaryDeserializer::new(&bytes);
-        let err = LogicalType::decode(&mut d).unwrap_err();
-        assert!(matches!(
-            err,
-            crate::WireError::RecursionLimitExceeded { .. }
-        ));
-    }
+        match LogicalType::decode(&mut d) {
+            Err(crate::WireError::RecursionLimitExceeded { .. }) => {}
+            other => failures.push(format!(
+                "deeply_nested_logical_type_is_rejected_not_overflowed: {other:?}"
+            )),
+        }
 
-    #[test]
-    fn moderately_nested_logical_type_still_decodes() {
         // A depth well within the cap must round-trip normally.
         let lt = nested_list_type(8);
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        lt.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = LogicalType::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, lt);
+        match round_trip_logical_type(&lt) {
+            Ok(decoded) if decoded == lt => {}
+            Ok(decoded) => failures.push(format!(
+                "moderately_nested_logical_type_still_decodes: decoded {decoded:?}"
+            )),
+            Err(e) => failures.push(format!("moderately_nested_logical_type_still_decodes: {e}")),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1872,42 +1787,40 @@ mod tests {
     }
 
     #[test]
-    fn fixed_vector_rejects_row_count_exceeding_buffer() {
+    fn fixed_vector_count_vs_buffer_table() {
+        // Hand-rolled INTEGER (width 4) vector: has_validity=false, then field
+        // 102 (data ptr) holding `data`, decoded with the claimed row count.
+        fn decode_with(data: &[u8], count: usize) -> crate::Result<Vector> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&100u16.to_le_bytes()); // field 100 (has_validity)
+            bytes.push(0); // false
+            bytes.extend_from_slice(&102u16.to_le_bytes()); // field 102 (data ptr)
+            crate::varint::encode_unsigned(data.len() as u64, &mut bytes);
+            bytes.extend_from_slice(data);
+            let mut d = BinaryDeserializer::new(&bytes);
+            Vector::decode(LogicalType::new(LogicalTypeId::Integer), count, &mut d)
+        }
+        let mut failures = Vec::new();
+
         // QUACK-03: a fixed-width column claiming many rows but carrying a tiny
         // data buffer must error, not produce a Fixed vector that later panics
         // on OOB slicing in the Arrow bridge.
-        // Hand-roll: has_validity=false, field 102 data_ptr of 4 bytes, decoded
-        // as INTEGER (width 4) with count = 1000.
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&100u16.to_le_bytes()); // field 100 (has_validity)
-        bytes.push(0); // false
-        bytes.extend_from_slice(&102u16.to_le_bytes()); // field 102 (data ptr)
-        crate::varint::encode_unsigned(4, &mut bytes); // data length 4
-        bytes.extend_from_slice(&[1, 0, 0, 0]); // a single i32
+        match decode_with(&[1, 0, 0, 0], 1000) {
+            Err(crate::WireError::CountExceedsRemaining { .. }) => {}
+            other => failures.push(format!(
+                "fixed_vector_rejects_row_count_exceeding_buffer: {other:?}"
+            )),
+        }
 
-        let mut d = BinaryDeserializer::new(&bytes);
-        let err =
-            Vector::decode(LogicalType::new(LogicalTypeId::Integer), 1000, &mut d).unwrap_err();
-        assert!(matches!(
-            err,
-            crate::WireError::CountExceedsRemaining { .. }
-        ));
-    }
-
-    #[test]
-    fn fixed_vector_accepts_buffer_matching_row_count() {
         // The same shape with a buffer that matches count*width must decode.
         let raw: Vec<u8> = [1i32, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&100u16.to_le_bytes());
-        bytes.push(0); // has_validity = false
-        bytes.extend_from_slice(&102u16.to_le_bytes());
-        crate::varint::encode_unsigned(raw.len() as u64, &mut bytes);
-        bytes.extend_from_slice(&raw);
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = Vector::decode(LogicalType::new(LogicalTypeId::Integer), 3, &mut d).unwrap();
-        assert_eq!(decoded.data, VectorData::Fixed(raw));
+        match decode_with(&raw, 3) {
+            Ok(decoded) if decoded.data == VectorData::Fixed(raw.clone()) => {}
+            other => failures.push(format!(
+                "fixed_vector_accepts_buffer_matching_row_count: {other:?}"
+            )),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
