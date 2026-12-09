@@ -161,7 +161,15 @@ mod tests {
     fn row_selection_table() {
         // (label, deleted positions, row-group sizes, selected groups,
         //  total selected rows, rows read)
-        let cases: [(&str, &[u64], &[i64], &[usize], usize, &[usize]); 3] = [
+        type Case<'a> = (
+            &'a str,
+            &'a [u64],
+            &'a [i64],
+            &'a [usize],
+            usize,
+            &'a [usize],
+        );
+        let cases: [Case; 3] = [
             // Three groups of 4 rows: file rows 0..4, 4..8, 8..12. Rows 1, 5, 6
             // and 11 are deleted; only groups 1 and 2 are read. Concatenated
             // rows 0..8 are file rows 4..12.

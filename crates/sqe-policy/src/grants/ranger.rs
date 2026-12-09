@@ -3562,7 +3562,8 @@ mod tests {
             granted_at: None,
         };
         // (label, entries, user roles, want allowed, reason must mention "deny")
-        let cases: Vec<(&str, Vec<GrantEntry>, Vec<String>, bool, bool)> = vec![
+        type Case<'a> = (&'a str, Vec<GrantEntry>, Vec<String>, bool, bool);
+        let cases: Vec<Case> = vec![
             (
                 "check_match_allows_when_user_has_access",
                 vec![entry("USER", "alice", "ALLOW")],

@@ -771,7 +771,8 @@ mod tests {
 
     #[test]
     fn empty_body_messages_encode_terminator_only() {
-        let rows: [(&str, fn(&mut BinarySerializer)); 2] = [
+        type Row<'a> = (&'a str, fn(&mut BinarySerializer));
+        let rows: [Row; 2] = [
             ("success_response_is_empty_object", |s| {
                 SuccessResponse.encode(s)
             }),

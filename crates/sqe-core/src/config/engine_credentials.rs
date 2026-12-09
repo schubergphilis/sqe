@@ -314,14 +314,15 @@ mod tests {
     #[test]
     fn identity_validation_table() {
         // (label, credentials, vended, engine, catalog_scoped, expected error substring)
-        let cases: Vec<(
-            &str,
+        type Case<'a> = (
+            &'a str,
             Option<CatalogAuthConfig>,
             bool,
             PolicyEngine,
             bool,
-            Option<&str>,
-        )> = vec![
+            Option<&'a str>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "unset_identity_is_never_checked",
                 None,

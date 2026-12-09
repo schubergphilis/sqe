@@ -359,7 +359,8 @@ mod tests {
     fn verify_state_table() {
         // (label, store key, verifier, stored csrf state, lookup state,
         // expected verifier (None = must be rejected))
-        let cases: [(&str, &str, &str, &str, &str, Option<&str>); 3] = [
+        type Case<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<&'a str>);
+        let cases: [Case; 3] = [
             // Keyed by `state`, with the same `state` stored as the CSRF token.
             (
                 "verify_state_accepts_matching_state",

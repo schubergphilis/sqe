@@ -8903,7 +8903,8 @@ mod tests {
     #[test]
     fn timeout_for_session_table() {
         // (label, role overrides, session roles, want timeout secs)
-        let cases: [(&str, &[(&str, u64)], &[&str], u64); 5] = [
+        type Case<'a> = (&'a str, &'a [(&'a str, u64)], &'a [&'a str], u64);
+        let cases: [Case; 5] = [
             (
                 "timeout_for_session_uses_default_when_no_overrides",
                 &[],
@@ -9665,7 +9666,13 @@ warehouse = "wh1"
     #[test]
     fn show_catalog_extraction_table() {
         // (label, extractor, input, want catalog)
-        let cases: [(&str, fn(&str) -> Option<String>, &str, Option<&str>); 6] = [
+        type Case<'a> = (
+            &'a str,
+            fn(&str) -> Option<String>,
+            &'a str,
+            Option<&'a str>,
+        );
+        let cases: [Case; 6] = [
             (
                 "show_schemas_catalog_extracts_from_clause (FROM)",
                 show_schemas_catalog,
@@ -9727,7 +9734,8 @@ warehouse = "wh1"
         // (label, statement, expected fields). Only the fields a row lists are
         // checked; a `None` value asserts the field is absent. Fields: privilege,
         // catalog, namespace, table, grantee ("Kind:name"), object.
-        let cases: Vec<(&str, &str, Vec<(&str, Option<&str>)>)> = vec![
+        type Case<'a> = (&'a str, &'a str, Vec<(&'a str, Option<&'a str>)>);
+        let cases: Vec<Case> = vec![
             // `ON VIEW` and `ON DATABASE` used to fall through to (None, None, None)
             // and fail with "Ranger GRANT requires a catalog" despite naming a
             // qualified object. Both now resolve, and a view is tagged so the
@@ -10074,7 +10082,8 @@ warehouse = "wh1"
     fn should_emit_table() {
         // (label, sql, expected kind check, want emit with emit_selects=false,
         // want emit with emit_selects=true)
-        let cases: [(&str, &str, fn(&StatementKind) -> bool, bool, bool); 3] = [
+        type Case<'a> = (&'a str, &'a str, fn(&StatementKind) -> bool, bool, bool);
+        let cases: [Case; 3] = [
             (
                 "should_emit_select_respects_emit_selects_flag",
                 "SELECT 1",

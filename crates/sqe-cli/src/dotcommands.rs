@@ -264,7 +264,13 @@ mod tests {
         let summarize = |t: &str| DotCommand::Summarize { table: t.into() };
         // (label, input, want): Some(Ok(cmd)), Some(Err(())) or None. An
         // `Err` row may also name a substring the message must hold.
-        let cases: Vec<(&str, &str, Option<Result<DotCommand, ()>>, Option<&str>)> = vec![
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            Option<Result<DotCommand, ()>>,
+            Option<&'a str>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "parses_help_aliases (.help)",
                 ".help",

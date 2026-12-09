@@ -397,7 +397,8 @@ mod tests {
         };
         // (label, config, expected chain length, expected default-credentials
         // identity as (user, roles) when the chain is asked to authenticate)
-        let cases: Vec<(&str, AuthConfig, usize, Option<(&str, Vec<&str>)>)> = vec![
+        type Case<'a> = (&'a str, AuthConfig, usize, Option<(&'a str, Vec<&'a str>)>);
+        let cases: Vec<Case> = vec![
             (
                 // Anonymous provider via factory.
                 "build_chain_with_anonymous_provider",

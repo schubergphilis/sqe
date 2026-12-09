@@ -150,7 +150,8 @@ mod tests {
     fn parses_predicates_to_expected_sql_tokens() {
         // (label, input, must be a BinaryExpr, tokens matched exactly,
         //  tokens matched case-insensitively)
-        let cases: [(&str, &str, bool, &[&str], &[&str]); 5] = [
+        type Case<'a> = (&'a str, &'a str, bool, &'a [&'a str], &'a [&'a str]);
+        let cases: [Case; 5] = [
             // The case the toy parser silently corrupts.
             (
                 "parses_compound_and",

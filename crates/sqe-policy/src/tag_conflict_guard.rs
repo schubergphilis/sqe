@@ -363,7 +363,14 @@ mod tests {
         let mut other = eng();
         other.roles = vec!["analyst".into()];
         // (label, store, catalog scope, before, after)
-        let cases: Vec<(&str, Arc<Stub>, Option<&str>, ColumnTagKeys, ColumnTagKeys)> = vec![
+        type Case<'a> = (
+            &'a str,
+            Arc<Stub>,
+            Option<&'a str>,
+            ColumnTagKeys,
+            ColumnTagKeys,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "the_same_mask_from_two_sources_is_allowed",
                 stub(Some(vec![eng()])),

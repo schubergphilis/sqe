@@ -254,7 +254,15 @@ mod tests {
     fn mask_gdpr_columns_table() {
         // (label, sql, mode, substrings the output must hold, substrings it
         // must not, whether the output must equal the input)
-        let cases: Vec<(&str, &str, GdprIdentifierMode, Vec<&str>, Vec<&str>, bool)> = vec![
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            GdprIdentifierMode,
+            Vec<&'a str>,
+            Vec<&'a str>,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "drop_mode_removes_identifier_entirely",
                 "SELECT email FROM users",
@@ -375,7 +383,15 @@ mod tests {
         // (label, sql, literals that must not survive, substrings the output
         // must hold, minimum [REDACTED] count, substring of the uppercased
         // output)
-        let cases: Vec<(&str, &str, Vec<&str>, Vec<&str>, usize, Option<&str>)> = vec![
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            Vec<&'a str>,
+            Vec<&'a str>,
+            usize,
+            Option<&'a str>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "redact_create_secret_bearer_token",
                 "CREATE SECRET my_token (TYPE bearer, TOKEN 'eyJhbGciOiJSUzI1NiJ9.payload.sig')",

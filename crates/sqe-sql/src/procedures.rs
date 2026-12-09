@@ -1365,7 +1365,8 @@ mod tests {
     #[test]
     fn rewrite_data_files_args_table() {
         // (label, sql, [(field, Debug of the parsed value)])
-        let rows: [(&str, &str, &[(&str, &str)]); 5] = [
+        type Row<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let rows: [Row; 5] = [
             (
                 "parses_rewrite_data_files_sort_strategy",
                 "CALL system.rewrite_data_files(table => 'ns.t', strategy => 'sort', \

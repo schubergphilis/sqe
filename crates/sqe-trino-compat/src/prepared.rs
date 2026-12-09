@@ -422,7 +422,8 @@ mod tests {
         let long_value = "a'b".repeat(64 * 1024 / 3);
         // (label, template, USING list, expected SQL (None = not asserted),
         // expected values)
-        let cases: Vec<(&str, &str, String, Option<&str>, Vec<ScalarValue>)> = vec![
+        type Case<'a> = (&'a str, &'a str, String, Option<&'a str>, Vec<ScalarValue>);
+        let cases: Vec<Case> = vec![
             // A string that looks like SQL is a value, not text: the statement
             // keeps its placeholder and the value is the string with its quote
             // undoubled.

@@ -1124,7 +1124,8 @@ mod tests {
     fn builder_derives_version_table() {
         let parquet = || ScanTask::builder("f", vec!["s3://b/f.parquet".to_string()], storage());
         // (label, built task, expected version, extra checks as (what, held))
-        let cases: Vec<(&str, ScanTask, u32, Vec<(&str, bool)>)> = vec![
+        type Case<'a> = (&'a str, ScanTask, u32, Vec<(&'a str, bool)>);
+        let cases: Vec<Case> = vec![
             {
                 let task = built(parquet());
                 let checks = vec![

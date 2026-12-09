@@ -180,14 +180,15 @@ mod tests {
         // (label, table ref, default catalog, want (catalog, namespace, name),
         //  want object type is Table, want fqn)
         type Parts = Option<(Option<&'static str>, Vec<&'static str>, &'static str)>;
-        let cases: Vec<(
-            &str,
+        type Case<'a> = (
+            &'a str,
             TableReference,
-            Option<&str>,
+            Option<&'a str>,
             Parts,
             bool,
-            Option<&str>,
-        )> = vec![
+            Option<&'a str>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "full_reference_resolves_catalog_namespace_name",
                 TableReference::full("catalog", "ns", "table"),

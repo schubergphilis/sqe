@@ -255,7 +255,8 @@ mod tests {
         let v4 = |a, b, c, d| Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
         let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         // (label, explicit, candidate, tls, allow_ip_advertise, expected). #220
-        let cases: Vec<(&str, &str, Option<IpAddr>, bool, bool, UrlWant)> = vec![
+        type Case<'a> = (&'a str, &'a str, Option<IpAddr>, bool, bool, UrlWant);
+        let cases: Vec<Case> = vec![
             (
                 "explicit_url_wins_verbatim",
                 "https://worker-3.svc.cluster.local:50052",
@@ -343,7 +344,8 @@ mod tests {
         let v4 = |a, b, c, d| Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
         let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         // (label, explicit, candidate, tls, allow_ip_advertise, substrings the error must contain)
-        let cases: Vec<(&str, &str, Option<IpAddr>, bool, bool, &[&str])> = vec![
+        type Case<'a> = (&'a str, &'a str, Option<IpAddr>, bool, bool, &'a [&'a str]);
+        let cases: Vec<Case> = vec![
             // #220
             (
                 "explicit_unspecified_is_rejected/url",

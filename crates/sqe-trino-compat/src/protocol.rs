@@ -421,7 +421,8 @@ mod tests {
         // (label, trino type, raw type, precision argument (Some = the whole
         // signature must be exactly rawType + [LONG precision]; None = only the
         // raw type is asserted, plus `bare_args` arguments when set), bare_args)
-        let cases: [(&str, &str, &str, Option<i64>, Option<usize>); 5] = [
+        type Case<'a> = (&'a str, &'a str, &'a str, Option<i64>, Option<usize>);
+        let cases: [Case; 5] = [
             // #345: timestamp(p) must serialize rawType "timestamp" + precision in
             // arguments, not rawType "timestamp(6)". The Trino JDBC driver's
             // ClientTypeSignature parser rejects a parameterized base in rawType.

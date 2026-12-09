@@ -2487,7 +2487,8 @@ mod tests {
         };
         // (label, table properties, want resolved params). Every field a row does
         // not override must still fall back to the global value.
-        let cases: Vec<(&str, Vec<(&str, &str)>, CompactionParams)> = vec![
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, CompactionParams);
+        let cases: Vec<Case> = vec![
             (
                 "resolve_compaction_params_falls_back_to_global_when_no_props",
                 vec![],

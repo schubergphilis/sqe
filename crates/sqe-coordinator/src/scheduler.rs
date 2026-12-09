@@ -244,7 +244,8 @@ mod tests {
     fn assign_split_table() {
         // (label, number of equal-cost tasks, acceptable (w1, w2) task counts)
         // across two idle workers.
-        let cases: [(&str, usize, &[(usize, usize)]); 2] = [
+        type Case<'a> = (&'a str, usize, &'a [(usize, usize)]);
+        let cases: [Case; 2] = [
             // With equal-cost tasks and equal-load workers, should be 2-2
             ("test_even_distribution", 4, &[(2, 2)]),
             // 5 equal tasks across 2 workers: one gets 3, the other 2
@@ -287,7 +288,8 @@ mod tests {
     fn assign_degenerate_inputs_table() {
         // (label, tasks, workers, want: None = no assignment possible,
         // Some(n) = n assignments)
-        let cases: Vec<(&str, Vec<ScanTask>, Vec<WorkerInfo>, Option<usize>)> = vec![
+        type Case<'a> = (&'a str, Vec<ScanTask>, Vec<WorkerInfo>, Option<usize>);
+        let cases: Vec<Case> = vec![
             (
                 "test_no_healthy_workers_returns_error",
                 vec![make_task("f1", 1, 10)],

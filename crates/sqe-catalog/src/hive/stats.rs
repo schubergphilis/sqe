@@ -140,14 +140,15 @@ mod tests {
         // (label, file sizes, schema, width hint (None = derive from schema),
         //  expected total bytes, expected rows)
         let int_schema = || Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        let rows: Vec<(
-            &str,
+        type Row<'a> = (
+            &'a str,
             Vec<u64>,
             Schema,
             Option<usize>,
             Precision<usize>,
             Precision<usize>,
-        )> = vec![
+        );
+        let rows: Vec<Row> = vec![
             (
                 "total_bytes_is_exact_and_row_count_divides_by_the_width_hint",
                 vec![1000, 1000],

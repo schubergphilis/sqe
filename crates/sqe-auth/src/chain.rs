@@ -421,13 +421,14 @@ mod tests {
             ..Default::default()
         };
         // (label, providers, creds, expected user, expected catalog token)
-        let cases: Vec<(
-            &str,
+        type Case<'a> = (
+            &'a str,
             Vec<Arc<dyn AuthProvider>>,
             FlightCredentials,
-            &str,
-            Option<&str>,
-        )> = vec![
+            &'a str,
+            Option<&'a str>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 // Two-provider chain: first returns NotMyCredentials, second returns Ok.
                 "chain_first_skips_second_succeeds",

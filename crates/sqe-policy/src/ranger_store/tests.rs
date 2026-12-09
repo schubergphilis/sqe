@@ -744,7 +744,8 @@ async fn drop_resolved_if_bundle_changed_table() {
 fn resolve_bundle_by_user_and_table() {
     let bundle: ServicePolicies = serde_json::from_str(BUNDLE).unwrap();
     // (label, user, roles, table, amount masked with Nullify, row filter count)
-    let cases: [(&str, &str, &[&str], &str, bool, usize); 4] = [
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, bool, usize);
+    let cases: [Case; 4] = [
         (
             "mask_null_maps_to_nullify",
             "alice",
@@ -918,7 +919,8 @@ fn resolve_policy_resource_matching() {
     // (label, mutate the bundle, user, roles, table, columns that must carry a
     //  mask (empty: no masks at all), a lit(false) deny row filter is present)
     type Mutate = fn(&mut ServicePolicies);
-    let cases: [(&str, Mutate, &[&str], &str, &[&str], bool); 6] = [
+    type Case<'a> = (&'a str, Mutate, &'a [&'a str], &'a str, &'a [&'a str], bool);
+    let cases: [Case; 6] = [
         (
             "user_match_works_too",
             |b| {
@@ -2006,7 +2008,8 @@ fn map_mask_known_types() {
             ..Default::default()
         };
         let got = map_mask(&info, column, &SessionIdentity::default());
-        let ok = match (want, &got) {
+        let ok = matches!(
+            (want, &got),
             (
                 Want::ShowLast4,
                 Ok(Some(MaskType::PartialMask {
@@ -2014,16 +2017,14 @@ fn map_mask_known_types() {
                     show_first: 0,
                     ..
                 })),
-            ) => true,
-            (
+            ) | (
                 Want::ShowFirst4,
                 Ok(Some(MaskType::PartialMask {
                     show_first: 4,
                     show_last: 0,
                     ..
                 })),
-            ) => true,
-            (
+            ) | (
                 Want::FullMask,
                 Ok(Some(MaskType::PartialMask {
                     upper: 'X',
@@ -2032,11 +2033,9 @@ fn map_mask_known_types() {
                     show_first: 0,
                     show_last: 0,
                 })),
-            ) => true,
-            (Want::DateShowYear, Ok(Some(MaskType::DateShowYear))) => true,
-            (Want::Err, Err(_)) => true,
-            _ => false,
-        };
+            ) | (Want::DateShowYear, Ok(Some(MaskType::DateShowYear)))
+                | (Want::Err, Err(_))
+        );
         if !ok {
             failures.push(format!("{label}: got {got:?}"));
         }
@@ -2092,7 +2091,8 @@ fn resolve_tag_policies_by_user_and_tags() {
         AllEmpty,
     }
     // (label, user, roles, tags, want)
-    let cases: [(&str, &str, &[&str], &[&str], Want); 4] = [
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str], Want);
+    let cases: [Case; 4] = [
         (
             "tag_mask_resolved_for_matching_role",
             "bob",

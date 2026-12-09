@@ -105,7 +105,8 @@ mod tests {
     #[test]
     fn servability_table() {
         // (label, enabled, format, planned entries, expected)
-        let rows: Vec<(&str, bool, HiveFileFormat, usize, Result<(), Unservable>)> = vec![
+        type Row<'a> = (&'a str, bool, HiveFileFormat, usize, Result<(), Unservable>);
+        let rows: Vec<Row> = vec![
             // Cycle 5 task 5 added the CSV and JSON readers. Leaving a refusal
             // in place would have made those readers unreachable while every
             // CSV table kept falling back -- which looks exactly like success.

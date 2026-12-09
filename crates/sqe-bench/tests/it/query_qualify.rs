@@ -12,7 +12,8 @@ const TPCH: &[&str] = &[
 fn qualify_tables_cases() {
     // (label, sql, namespace, known tables, expected output; None = the
     // input must come back unchanged)
-    let cases: Vec<(&str, &str, &str, &[&str], Option<&str>)> = vec![
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], Option<&'a str>);
+    let cases: Vec<Case> = vec![
         (
             "column_alias_named_like_a_table_is_untouched",
             "SELECT part AS p FROM lineitem",

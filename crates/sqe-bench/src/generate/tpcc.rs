@@ -1179,7 +1179,8 @@ mod tests {
         let mut failures = Vec::new();
 
         // Declared row counts: (label, scale factor, [(table, rows)]).
-        let declared: [(&str, f64, [(&str, usize); 9]); 2] = [
+        type Declared<'a> = (&'a str, f64, [(&'a str, usize); 9]);
+        let declared: [Declared; 2] = [
             (
                 "test_row_counts_sf1",
                 1.0,

@@ -15,15 +15,16 @@ fn err() -> Option<String> {
 #[test]
 fn classify_status_arms() {
     // (label, sqe_err, trino_err, sqe_rows, trino_rows, canonical, want)
-    let cases: Vec<(
-        &str,
+    type Case<'a> = (
+        &'a str,
         Option<String>,
         Option<String>,
         usize,
         usize,
         Option<i64>,
-        &str,
-    )> = vec![
+        &'a str,
+    );
+    let cases: Vec<Case> = vec![
         (
             "both_succeed_same_rows_is_match",
             ok(),

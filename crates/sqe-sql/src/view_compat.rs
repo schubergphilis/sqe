@@ -346,13 +346,14 @@ mod tests {
     #[test]
     fn view_compat_header_table() {
         // (label, input, security, comment (None = not checked), options must contain)
-        let cases: [(
-            &str,
-            &str,
+        type Case<'a> = (
+            &'a str,
+            &'a str,
             Option<ViewSecurity>,
-            Option<Option<&str>>,
-            &[&str],
-        ); 3] = [
+            Option<Option<&'a str>>,
+            &'a [&'a str],
+        );
+        let cases: [Case; 3] = [
             (
                 "security_invoker_is_recognized_too",
                 "CREATE VIEW v SECURITY INVOKER AS SELECT 1 AS x",

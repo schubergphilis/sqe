@@ -575,7 +575,13 @@ mod tests {
     fn extract_time_travel_spec_table() {
         // (label, input, expected remaining SQL (None = not asserted),
         //  expected (table, version) per clause)
-        let cases: Vec<(&str, &str, Option<&str>, Vec<(&str, VersionRef)>)> = vec![
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Vec<(&'a str, VersionRef)>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "no_time_travel_passes_through",
                 "SELECT * FROM t",

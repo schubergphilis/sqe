@@ -575,7 +575,8 @@ mod tests {
     #[tokio::test]
     async fn lambda_aliases_match_trino() {
         // (label, sql, expected). #354
-        let cases: Vec<(&str, &str, Option<Vec<Option<i64>>>)> = vec![
+        type Case<'a> = (&'a str, &'a str, Option<Vec<Option<i64>>>);
+        let cases: Vec<Case> = vec![
             // Trino: filter(array, x -> pred) keeps matching elements in order.
             (
                 "filter_lambda_trino_alias/filter",
