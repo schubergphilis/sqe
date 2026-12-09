@@ -120,9 +120,12 @@ fn parses_bundle() {
 
 #[test]
 fn empty_bundle_is_default() {
-    let sp: ServicePolicies = serde_json::from_str("{}").unwrap();
+    // An explicit empty list is an empty bundle; a body without `policies`
+    // is not (it would read as "no masks, no filters", i.e. fail open).
+    let sp: ServicePolicies = serde_json::from_str(r#"{"policies": []}"#).unwrap();
     assert!(sp.policies.is_empty());
     assert_eq!(sp.policy_version, None);
+    assert!(serde_json::from_str::<ServicePolicies>("{}").is_err());
 }
 
 /// Fix 1: a fetch failure trips the breaker and the breaker-state gauge must

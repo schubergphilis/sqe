@@ -13,6 +13,7 @@
 #[allow(dead_code)] // each consumer uses a different slice of the fixture
 mod hive_fixture;
 
+mod access_control_failures;
 mod authorization_revalidation_test;
 mod aws_config_test;
 mod backends_integration;

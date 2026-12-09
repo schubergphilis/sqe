@@ -171,6 +171,36 @@ impl std::fmt::Display for RefusalReason {
 
 impl std::error::Error for RefusalReason {}
 
+/// The message an upstream service (Ranger, Polaris) put in its JSON error
+/// body, fit to show the client: `msgDesc` (Ranger), `error.message` (Iceberg
+/// REST / Polaris), `message` or `error_description`. Control characters are
+/// dropped and the text is cut to 200 characters. A body that is not JSON (a
+/// proxy's HTML page, a stack trace) or names none of those fields yields
+/// `None`: callers log the raw body at `debug!` and show only the status.
+pub fn upstream_message(body: &str) -> Option<String> {
+    const MAX: usize = 200;
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let text = [
+        value.get("msgDesc"),
+        value.get("error").and_then(|e| e.get("message")),
+        value.get("message"),
+        value.get("error_description"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| v.as_str())?;
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(if clean.chars().count() > MAX {
+        format!("{}...", clean.chars().take(MAX).collect::<String>())
+    } else {
+        clean.to_string()
+    })
+}
+
 fn body_for_display(body: &str) -> String {
     if body.is_empty() {
         String::new()
@@ -1085,6 +1115,51 @@ fn regex_strip_type_sig(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_message_takes_known_fields_and_drops_raw_bodies() {
+        let long = "x".repeat(300);
+        let cases: &[(&str, String, Option<String>)] = &[
+            (
+                "ranger msgDesc",
+                r#"{"statusCode":1,"msgDesc":"policy exists"}"#.into(),
+                Some("policy exists".into()),
+            ),
+            (
+                "iceberg rest",
+                r#"{"error":{"message":"no such table","code":404}}"#.into(),
+                Some("no such table".into()),
+            ),
+            (
+                "plain message",
+                r#"{"message":"denied"}"#.into(),
+                Some("denied".into()),
+            ),
+            (
+                "oauth",
+                r#"{"error":"invalid_grant","error_description":"bad"}"#.into(),
+                Some("bad".into()),
+            ),
+            ("html page", "<html>proxy SECRET</html>".into(), None),
+            ("plain text", "SECRET-BODY".into(), None),
+            ("no known field", r#"{"detail":"SECRET"}"#.into(), None),
+            ("non-string field", r#"{"message":{"x":1}}"#.into(), None),
+            ("blank", r#"{"message":"  "}"#.into(), None),
+            (
+                "control chars",
+                "{\"message\":\"a\\u0000b\\nc\"}".into(),
+                Some("abc".into()),
+            ),
+            (
+                "capped",
+                format!(r#"{{"message":"{long}"}}"#),
+                Some(format!("{}...", "x".repeat(200))),
+            ),
+        ];
+        for (label, body, want) in cases {
+            assert_eq!(&upstream_message(body), want, "{label}");
+        }
+    }
 
     /// #933: a statement over its own memory limit has its own name, apart
     /// from the load refusal, and is not a user error.

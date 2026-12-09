@@ -39,7 +39,8 @@ pub struct OidcPasswordProviderConfig {
     /// When `true`, a token-endpoint rejection of the ROPC grant returns
     /// `NotMyCredentials` (defer to the next provider) instead of `AuthFailed`,
     /// so this provider can share a Basic-auth listener with a following
-    /// `client_credentials_passthrough` provider. Infra errors still surface as
+    /// `client_credentials_passthrough` provider. Infra errors (connection
+    /// refused, timeouts, a 5xx from the endpoint) still surface as
     /// `Internal` and stop the chain. (#276)
     pub fallthrough_on_reject: bool,
 }
@@ -130,8 +131,16 @@ impl OidcPasswordProvider {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, "OIDC provider rejected credentials");
             debug!(body = %body, "OIDC provider rejection response body");
+            // A 5xx is an IdP outage, not a verdict on the credentials: it
+            // must stop the chain even with `fallthrough_on_reject`.
+            if status.is_server_error() {
+                warn!(status = %status, "OIDC provider unavailable");
+                return Err(AuthError::Internal(anyhow::anyhow!(
+                    "OIDC provider unavailable (HTTP {status})"
+                )));
+            }
+            warn!(status = %status, "OIDC provider rejected credentials");
             return Err(AuthError::AuthFailed("Authentication failed".to_string()));
         }
 
@@ -169,8 +178,14 @@ impl OidcPasswordProvider {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, "OIDC provider rejected token refresh");
             debug!(body = %body, "OIDC provider refresh rejection response body");
+            if status.is_server_error() {
+                warn!(status = %status, "OIDC provider unavailable for token refresh");
+                return Err(AuthError::Internal(anyhow::anyhow!(
+                    "OIDC provider unavailable (HTTP {status})"
+                )));
+            }
+            warn!(status = %status, "OIDC provider rejected token refresh");
             return Err(AuthError::AuthFailed("Authentication failed".to_string()));
         }
 

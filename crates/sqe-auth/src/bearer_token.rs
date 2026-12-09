@@ -2496,4 +2496,224 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
         let claims = serde_json::json!({ "sub": "u-1" });
         assert!(BearerTokenProvider::extract_string_list(&claims, "").is_empty());
     }
+
+    // -----------------------------------------------------------------------
+    // JWKS failure paths: a broken key set must lock everyone out, never let
+    // an unverifiable token through, and never echo the IdP's body.
+    // -----------------------------------------------------------------------
+
+    const JWKS_SENTINEL: &str = "SECRET-BODY-123";
+
+    async fn wiremock_jwks(template: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn valid_bearer() -> FlightCredentials {
+        let now = chrono::Utc::now().timestamp() as u64;
+        let token = build_signed_jwt(&json!({"sub": "alice", "exp": now + 3600, "iat": now}));
+        FlightCredentials {
+            bearer_token: Some(sqe_core::SecretString::new(token)),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_jwks_endpoint_rejects_even_a_correctly_signed_token() {
+        use wiremock::ResponseTemplate;
+        let cases: Vec<(&str, ResponseTemplate)> = vec![
+            (
+                "401",
+                ResponseTemplate::new(401).set_body_string(JWKS_SENTINEL),
+            ),
+            (
+                "403",
+                ResponseTemplate::new(403).set_body_string(JWKS_SENTINEL),
+            ),
+            (
+                "404",
+                ResponseTemplate::new(404).set_body_string(JWKS_SENTINEL),
+            ),
+            (
+                "500",
+                ResponseTemplate::new(500).set_body_string(JWKS_SENTINEL),
+            ),
+            (
+                "malformed json",
+                ResponseTemplate::new(200).set_body_string(format!("<<{JWKS_SENTINEL}>>")),
+            ),
+            (
+                "keys is not a list",
+                ResponseTemplate::new(200).set_body_json(json!({"keys": JWKS_SENTINEL})),
+            ),
+            ("empty body", ResponseTemplate::new(200)),
+        ];
+        let mut failures = Vec::new();
+        for (label, template) in cases {
+            let server = wiremock_jwks(template).await;
+            let provider = BearerTokenProvider::new(test_config(&server.uri())).unwrap();
+            match provider.authenticate(&valid_bearer()).await {
+                Ok(id) => failures.push(format!("{label}: authenticated as {}", id.user_id)),
+                Err(AuthError::NotMyCredentials) => {
+                    failures.push(format!("{label}: reported NotMyCredentials"));
+                }
+                Err(e) if e.to_string().contains(JWKS_SENTINEL) => {
+                    failures.push(format!("{label}: IdP body leaked: {e}"));
+                }
+                Err(_) => {}
+            }
+        }
+        // Connection refused: nothing listens on port 1.
+        let provider = BearerTokenProvider::new(test_config("http://127.0.0.1:1")).unwrap();
+        if provider.authenticate(&valid_bearer()).await.is_ok() {
+            failures.push("connection refused: authenticated".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_jwks_fetch_is_not_cached() {
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(build_jwks_json()))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let provider = BearerTokenProvider::new(test_config(&server.uri())).unwrap();
+        assert!(provider.get_jwks().await.is_err(), "the 500 must surface");
+        let keys = provider
+            .get_jwks()
+            .await
+            .expect("the outage must not poison the cache");
+        assert!(keys.contains_key(TEST_KID));
+    }
+
+    #[tokio::test]
+    async fn unloadable_jwks_entries_are_skipped_and_never_verify_a_token() {
+        // Each entry is unusable for a different reason; the document as a
+        // whole is well formed, so the fetch succeeds with an empty key map.
+        let n = &TEST_KEYS.n;
+        let e = &TEST_KEYS.e;
+        let entries = vec![
+            (
+                "no kid",
+                json!({"kty": "RSA", "alg": "RS256", "n": n, "e": e}),
+            ),
+            (
+                "RSA without n",
+                json!({"kty": "RSA", "kid": TEST_KID, "e": e}),
+            ),
+            (
+                "RSA without e",
+                json!({"kty": "RSA", "kid": TEST_KID, "n": n}),
+            ),
+            (
+                "RSA with garbage n/e",
+                json!({"kty": "RSA", "kid": TEST_KID, "n": "!!!", "e": "!!!"}),
+            ),
+            (
+                "EC without x",
+                json!({"kty": "EC", "kid": TEST_KID, "crv": "P-256", "y": TEST_EC_Y}),
+            ),
+            (
+                "EC without y",
+                json!({"kty": "EC", "kid": TEST_KID, "crv": "P-256", "x": TEST_EC_X}),
+            ),
+            (
+                "EC with garbage x/y",
+                json!({"kty": "EC", "kid": TEST_KID, "crv": "P-256", "x": "!!!", "y": "!!!"}),
+            ),
+            (
+                "EC without a curve",
+                json!({"kty": "EC", "kid": TEST_KID, "x": TEST_EC_X, "y": TEST_EC_Y}),
+            ),
+            (
+                "symmetric key",
+                json!({"kty": "oct", "kid": TEST_KID, "k": "c2VjcmV0"}),
+            ),
+            (
+                "OKP key",
+                json!({"kty": "OKP", "kid": TEST_KID, "crv": "Ed25519", "x": TEST_EC_X}),
+            ),
+            (
+                "RSA entry claiming ES256",
+                json!({"kty": "RSA", "kid": TEST_KID, "alg": "ES256", "n": n, "e": e}),
+            ),
+            (
+                "unknown alg",
+                json!({"kty": "RSA", "kid": TEST_KID, "alg": "none", "n": n, "e": e}),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, entry) in entries {
+            let server = wiremock_jwks(
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({ "keys": [entry] })),
+            )
+            .await;
+            let provider = BearerTokenProvider::new(test_config(&server.uri())).unwrap();
+            match provider.fetch_jwks_map().await {
+                Ok(map) if map.is_empty() => {}
+                Ok(map) => failures.push(format!("{label}: loaded {} key(s)", map.len())),
+                Err(e) => failures.push(format!("{label}: fetch failed: {e}")),
+            }
+            let provider = BearerTokenProvider::new(test_config(&server.uri())).unwrap();
+            if provider.authenticate(&valid_bearer()).await.is_ok() {
+                failures.push(format!("{label}: a token authenticated"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_good_key_survives_a_broken_neighbour() {
+        let mut jwks = build_jwks_json();
+        jwks["keys"].as_array_mut().unwrap().push(json!(
+            {"kty": "RSA", "kid": "broken", "n": "!!!", "e": "!!!"}
+        ));
+        let server = wiremock_jwks(wiremock::ResponseTemplate::new(200).set_body_json(jwks)).await;
+        let provider = BearerTokenProvider::new(test_config(&server.uri())).unwrap();
+        let identity = provider
+            .authenticate(&valid_bearer())
+            .await
+            .expect("the valid key still verifies");
+        assert_eq!(identity.user_id, "alice");
+    }
+
+    #[tokio::test]
+    async fn a_failing_refetch_keeps_the_cached_keys_and_still_rejects_an_unknown_kid() {
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(build_jwks_json()))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(JWKS_SENTINEL))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let provider = BearerTokenProvider::new(test_config(&server.uri())).unwrap();
+        provider.get_jwks().await.expect("initial fetch");
+
+        match provider.refetch_jwks().await {
+            Ok(_) => panic!("a failing refetch must be an error"),
+            Err(err) => assert!(!err.to_string().contains(JWKS_SENTINEL), "{err}"),
+        }
+        // AUTH-07: the good keys are still served.
+        let keys = provider.get_jwks().await.expect("cache intact");
+        assert!(keys.contains_key(TEST_KID));
+    }
 }

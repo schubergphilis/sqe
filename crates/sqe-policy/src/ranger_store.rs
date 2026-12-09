@@ -42,7 +42,9 @@ use sqe_policy_api::{wildcard_match, HiveCatalogs};
 pub(crate) struct TagPolicies {
     /// Same `RangerPolicy` type as resource policies; `resources` map carries
     /// a `tag` key with the tag values (e.g. `["PII"]`).
-    #[serde(default)]
+    ///
+    /// Required, like the top-level list: a `tagPolicies` object without it is
+    /// not a tag bundle, and reading it as an empty one would drop every tag mask.
     pub(crate) policies: Vec<RangerPolicy>,
 }
 
@@ -50,7 +52,10 @@ pub(crate) struct TagPolicies {
 pub(crate) struct ServicePolicies {
     #[serde(rename = "policyVersion", default)]
     pub(crate) policy_version: Option<i64>,
-    #[serde(default)]
+    /// Required. Ranger always sends the list, `[]` when the service has no
+    /// policies. A 200 JSON body without it (an error document from Ranger or
+    /// a proxy) must fail the download: read as an empty bundle it would
+    /// return no row filters and no masks, failing open.
     pub(crate) policies: Vec<RangerPolicy>,
     /// Nested tag-service policies. Present when the Ranger bundle includes
     /// tag-based policies. Absent in pure-resource bundles (default = None).
@@ -1729,14 +1734,16 @@ impl RangerStore {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(sqe_core::SqeError::with_code(sqe_core::SqeErrorCode::ExecutionFailed, format!(
-                "Ranger policy mutation failed (HTTP {status}){}",
-                if body.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(". Ranger said: {}", body.trim())
-                }
-            )));
+            debug!(http_status = %status, ranger_body = %body, "Ranger policy mutation failed");
+            return Err(sqe_core::SqeError::with_code(
+                sqe_core::SqeErrorCode::ExecutionFailed,
+                format!(
+                    "Ranger policy mutation failed (HTTP {status}){}",
+                    sqe_core::error::upstream_message(&body)
+                        .map(|m| format!(". Ranger said: {m}"))
+                        .unwrap_or_default()
+                ),
+            ));
         }
         Ok(())
     }

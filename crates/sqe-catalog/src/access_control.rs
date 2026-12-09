@@ -10,6 +10,22 @@ use tracing::{debug, instrument};
 
 use sqe_core::{SqeError, SqeErrorCode};
 
+/// A non-2xx answer from the access control API. The raw body goes to
+/// `debug!` only; the client sees the status and, when the body is a JSON
+/// error document, its message (`sqe_core::error::upstream_message`).
+fn http_failure(verb: &str, status: reqwest::StatusCode, body: &str) -> SqeError {
+    debug!(http_status = %status, body = %body, "{verb} failed");
+    SqeError::with_code(
+        SqeErrorCode::ExecutionFailed,
+        format!(
+            "{verb} failed (HTTP {status}){}",
+            sqe_core::error::upstream_message(body)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ),
+    )
+}
+
 /// HTTP client for the platform access control API.
 ///
 /// Created once per `QueryHandler` (when `platform_api_url` is configured)
@@ -117,9 +133,7 @@ impl AccessControlClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "GRANT failed (HTTP {status}): {text}"
-            )));
+            return Err(http_failure("GRANT", status, &text));
         }
 
         Ok(())
@@ -145,9 +159,7 @@ impl AccessControlClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "REVOKE failed (HTTP {status}): {text}"
-            )));
+            return Err(http_failure("REVOKE", status, &text));
         }
 
         Ok(())
@@ -177,9 +189,7 @@ impl AccessControlClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "SHOW GRANTS failed (HTTP {status}): {text}"
-            )));
+            return Err(http_failure("SHOW GRANTS", status, &text));
         }
 
         let entries: Vec<GrantEntry> = resp.json().await.map_err(|e| {
@@ -213,9 +223,7 @@ impl AccessControlClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "SHOW EFFECTIVE GRANTS failed (HTTP {status}): {text}"
-            )));
+            return Err(http_failure("SHOW EFFECTIVE GRANTS", status, &text));
         }
 
         let entries: Vec<GrantEntry> = resp.json().await.map_err(|e| {
@@ -249,9 +257,7 @@ impl AccessControlClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "CHECK ACCESS failed (HTTP {status}): {text}"
-            )));
+            return Err(http_failure("CHECK ACCESS", status, &text));
         }
 
         let response: CheckAccessResponse = resp.json().await.map_err(|e| {
