@@ -707,15 +707,17 @@ impl RangerGrantBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            warn!(http_status = %status, ranger_body = %text, "Ranger policy {what} failed");
-            return Err(sqe_core::SqeError::with_code(sqe_core::SqeErrorCode::ExecutionFailed, format!(
-                "Ranger policy {what} failed (HTTP {status}){}",
-                if text.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(". Ranger said: {}", text.trim())
-                }
-            )));
+            warn!(http_status = %status, "Ranger policy {what} failed");
+            debug!(ranger_body = %text, "Ranger policy {what} response body");
+            return Err(sqe_core::SqeError::with_code(
+                sqe_core::SqeErrorCode::ExecutionFailed,
+                format!(
+                    "Ranger policy {what} failed (HTTP {status}){}",
+                    sqe_core::error::upstream_message(&text)
+                        .map(|m| format!(". Ranger said: {m}"))
+                        .unwrap_or_default()
+                ),
+            ));
         }
         Ok(())
     }
@@ -927,14 +929,16 @@ impl RangerGrantBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(sqe_core::SqeError::with_code(sqe_core::SqeErrorCode::ExecutionFailed, format!(
-                "HTTP {status}{}",
-                if text.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(". Ranger said: {}", text.trim())
-                }
-            )));
+            debug!(http_status = %status, ranger_body = %text, "Ranger {op} failed");
+            return Err(sqe_core::SqeError::with_code(
+                sqe_core::SqeErrorCode::ExecutionFailed,
+                format!(
+                    "HTTP {status}{}",
+                    sqe_core::error::upstream_message(&text)
+                        .map(|m| format!(". Ranger said: {m}"))
+                        .unwrap_or_default()
+                ),
+            ));
         }
         Ok(())
     }

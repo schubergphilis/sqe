@@ -55,8 +55,8 @@ pub struct OidcClientCredentialsConfig {
     /// When `true`, a token-endpoint rejection returns `NotMyCredentials`
     /// (defer to the next provider) instead of `AuthFailed`, so this provider
     /// can share a Basic-auth listener with `OidcPasswordProvider`. Infra
-    /// errors (connection refused, timeouts) still surface as `Internal` and
-    /// stop the chain. (#276)
+    /// errors (connection refused, timeouts, a 5xx from the endpoint) still
+    /// surface as `Internal` and stop the chain. (#276)
     pub fallthrough_on_reject: bool,
 }
 
@@ -147,8 +147,16 @@ impl OidcClientCredentialsProvider {
                 .await
                 .unwrap_or_else(|_| "unable to read body".to_string());
             let body = truncate_for_log(&body, 500);
-            warn!(status = %status, "Token endpoint rejected client credentials");
             debug!(body = %body, "Token endpoint rejection response body");
+            // A 5xx is an outage, not a rejection: it stops the chain even
+            // with `fallthrough_on_reject`.
+            if status.is_server_error() {
+                warn!(status = %status, "Token endpoint unavailable");
+                return Err(AuthError::Internal(anyhow::anyhow!(
+                    "Token endpoint unavailable (HTTP {status})"
+                )));
+            }
+            warn!(status = %status, "Token endpoint rejected client credentials");
             return Err(AuthError::AuthFailed("Authentication failed".to_string()));
         }
 

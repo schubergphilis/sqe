@@ -105,7 +105,7 @@ BENCH_STORAGE  ?= local
 
 .PHONY: help all all_trino docs-and-image check check-server dev dev-fast release rustbook ebook latest \
         ebook-pdf ebook-epub ebook-html bench bench-smoke \
-        benchmark-charts test test-sqlite test-dbt test-access-control test-access-control-spark \
+        benchmark-charts test coverage test-sqlite test-dbt test-access-control test-access-control-spark \
         test-integration test-distributed test-integration-down \
         audit audit-advisories deps-check lock-maintenance dbt-sqe-lock metrics-layering-check alerts-test \
         audit-deny audit-licenses \
@@ -127,6 +127,7 @@ help:
 	@echo "                      faster warm; needs rustup toolchain install nightly)"
 	@echo "    make release      Release build of sqe-cli + sqe-server (LTO, optimised)"
 	@echo "    make test         cargo test --workspace"
+	@echo "    make coverage     Line coverage of make test via cargo-llvm-cov -> target/coverage/lcov.info"
 	@echo "    make test-sqlite  The test-sqlite tests of sqe-coordinator and sqe-write (own feature set)"
 	@echo "    make test-dbt     The dbt-sqe adapter pytest suite (venv under target/)"
 	@echo "    make test-integration     Integration suite vs the Polaris + RustFS test stack"
@@ -281,6 +282,17 @@ test:
 	@echo "==> Running unit tests"
 	RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) test --workspace --exclude sqe-cli
 	RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) test --package sqe-cli --no-default-features
+
+# Line coverage of the same two runs as `test`. Needs cargo-llvm-cov.
+# Writes target/coverage/lcov.info and prints a per-file summary.
+COVERAGE_IGNORE ?= (vendor/|/tests/|workspace-hack|xtask)
+coverage:
+	@echo "==> Running unit tests under coverage"
+	CARGO_BUILD_RUSTC_WRAPPER=env RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) llvm-cov --no-report --workspace --exclude sqe-cli
+	CARGO_BUILD_RUSTC_WRAPPER=env RUST_MIN_STACK=$(UNIT_RUST_MIN_STACK) $(CARGO) llvm-cov --no-report --package sqe-cli --no-default-features
+	@mkdir -p target/coverage
+	CARGO_BUILD_RUSTC_WRAPPER=env $(CARGO) llvm-cov report --lcov --output-path target/coverage/lcov.info --ignore-filename-regex '$(COVERAGE_IGNORE)'
+	CARGO_BUILD_RUSTC_WRAPPER=env $(CARGO) llvm-cov report --summary-only --ignore-filename-regex '$(COVERAGE_IGNORE)'
 
 # The `test-sqlite` tests (maintenance lease/scheduler/log, runtime catalog,
 # the committing write_handler tests, rewrite conflict) drive a real in-process

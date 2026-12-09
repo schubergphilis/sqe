@@ -577,13 +577,16 @@ impl RangerTagProjector {
             })?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = match resp.text().await {
-                Ok(b) => b,
-                Err(e) => format!("<body unreadable: {e}>"),
-            };
+            let text = resp.text().await.unwrap_or_default();
+            debug!(http_status = %status, ranger_body = %text, "Ranger tag projection failed");
             return Err(sqe_core::SqeError::with_code(
                 sqe_core::SqeErrorCode::ExecutionFailed,
-                format!("Ranger tag projection returned HTTP {status}: {text}"),
+                format!(
+                    "Ranger tag projection returned HTTP {status}{}",
+                    sqe_core::error::upstream_message(&text)
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default()
+                ),
             ));
         }
         Ok(())
