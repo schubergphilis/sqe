@@ -27,7 +27,7 @@ async fn refused_and_untouched(props: std::collections::HashMap<String, String>,
     )
     .await
     .expect_err("two source rows match id 2");
-    assert_eq!(err.error_code(), sqe_core::SqeErrorCode::ExecutionFailed);
+    assert_eq!(err.error_code(), sqe_core::SqeErrorCode::InvalidArguments);
     assert!(err.to_string().contains("cardinality violation"), "{err}");
 
     let after = rig.load(&ident).await;

@@ -696,7 +696,7 @@ impl CatalogOps {
         if !children.is_empty() {
             let names: Vec<String> = children.iter().map(|ns| ns.join(".")).collect();
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::InvalidArguments,
                 format!(
                     "Cannot drop schema {schema} with CASCADE: it contains the schemas {}. \
                      Drop them first. Nothing was dropped.",
@@ -810,7 +810,7 @@ impl CatalogOps {
         if let Some(dest_catalog) = catalog_qualifier(dest_obj_name) {
             if dest_catalog != src_catalog {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::NotSupported,
                     format!(
                         "RENAME across catalogs is not supported: source catalog \
                      '{src_catalog}', destination catalog '{dest_catalog}'"
@@ -1122,7 +1122,7 @@ impl CatalogOps {
                     let arrow_type = tagged.data_type().clone();
                     let is_variant = sqe_core::variant::is_variant_storage(&arrow_type);
                     if !v3 && sqe_core::variant::contains_variant(&tagged) {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+                        return Err(SqeError::with_code(SqeErrorCode::NotSupported, format!(
                             "Cannot add VARIANT column '{}': table '{table_ident}' is Iceberg format {}, \
                              and variant needs format v3",
                             column_def.name.value,
@@ -1131,7 +1131,7 @@ impl CatalogOps {
                     }
                     let geo = geospatial_iceberg_type(&column_def.data_type).transpose()?;
                     if !v3 && geo.is_some() {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+                        return Err(SqeError::with_code(SqeErrorCode::NotSupported, format!(
                             "Cannot add {} column '{}': table '{table_ident}' is Iceberg format {}, \
                              and geospatial types need format v3",
                             column_def.data_type,
@@ -1152,7 +1152,7 @@ impl CatalogOps {
                         let (ty, last_id) = arrow_column_to_iceberg_type(&tagged, max_field_id)
                             .map_err(|e| {
                                 SqeError::with_code(
-                                    SqeErrorCode::ExecutionFailed,
+                                    SqeErrorCode::NotSupported,
                                     format!(
                                         "Cannot convert type for column '{}': {e}",
                                         column_def.name.value
@@ -1181,7 +1181,7 @@ impl CatalogOps {
                     if let Some(expr) = default_expr {
                         let sql_literal = sqe_sql::extract_default_literal(expr).map_err(|e| {
                             SqeError::with_code(
-                                SqeErrorCode::ExecutionFailed,
+                                SqeErrorCode::InvalidArguments,
                                 format!(
                                     "Invalid DEFAULT for column '{}': {e}",
                                     column_def.name.value
@@ -1197,7 +1197,7 @@ impl CatalogOps {
                             Ok(None) => {}
                             Err(msg) => {
                                 return Err(SqeError::with_code(
-                                    SqeErrorCode::ExecutionFailed,
+                                    SqeErrorCode::InvalidArguments,
                                     format!(
                                         "DEFAULT literal for column '{}': {msg}",
                                         column_def.name.value
@@ -1311,7 +1311,7 @@ impl CatalogOps {
                             let arrow_type = sql_type_to_arrow(data_type)?;
                             if !old_field.field_type.is_primitive() || arrow_type.is_nested() {
                                 return Err(SqeError::with_code(
-                                    SqeErrorCode::ExecutionFailed,
+                                    SqeErrorCode::NotSupported,
                                     format!(
                                         "Cannot change column '{col}' from {} to {data_type}: \
                                          SET DATA TYPE promotes a primitive column to a \
@@ -1323,7 +1323,7 @@ impl CatalogOps {
                             let iceberg_type = iceberg::arrow::arrow_type_to_type(&arrow_type)
                                 .map_err(|e| {
                                     SqeError::with_code(
-                                        SqeErrorCode::ExecutionFailed,
+                                        SqeErrorCode::NotSupported,
                                         format!("Cannot convert type for column '{col}': {e}"),
                                     )
                                 })?;
@@ -1567,7 +1567,7 @@ impl CatalogOps {
         let field = &fields[idx];
         let Type::Struct(inner) = &*field.field_type else {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::InvalidArguments,
                 format!("Cannot drop '{dotted}': column '{top}' is not a struct"),
             ));
         };
@@ -1663,7 +1663,7 @@ impl CatalogOps {
         let arrow_type = sql_type_to_arrow(data_type)?;
         if arrow_type.is_nested() {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::NotSupported,
                 format!(
                     "Cannot change column '{dotted}' to {data_type}: SET DATA TYPE promotes a \
                  primitive column to a primitive type"
@@ -1672,7 +1672,7 @@ impl CatalogOps {
         }
         let new_type = iceberg::arrow::arrow_type_to_type(&arrow_type).map_err(|e| {
             SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::NotSupported,
                 format!("Cannot convert type for column '{dotted}': {e}"),
             )
         })?;
@@ -1687,7 +1687,7 @@ impl CatalogOps {
         let f = &fields[idx];
         if f.field_type.is_primitive() {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::InvalidArguments,
                 format!("Cannot change '{dotted}': column '{top}' is not a struct, list or map"),
             ));
         }
@@ -1945,7 +1945,7 @@ impl CatalogOps {
             let live = table.metadata().format_version();
             if version < live {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::NotSupported,
                     format!(
                         "ALTER TABLE cannot lower the format version of '{table_ident}' \
                          from {live} to {version}"
@@ -2113,7 +2113,7 @@ impl CatalogOps {
             } => {
                 if existing.is_some() && !create_or_replace {
                     return Err(SqeError::with_code(
-                        SqeErrorCode::ExecutionFailed,
+                        SqeErrorCode::InvalidArguments,
                         format!("tag '{ref_name}' already exists (use CREATE OR REPLACE TAG)"),
                     ));
                 }
@@ -2139,7 +2139,7 @@ impl CatalogOps {
                         return Ok(());
                     }
                     return Err(SqeError::with_code(
-                        SqeErrorCode::ExecutionFailed,
+                        SqeErrorCode::InvalidArguments,
                         format!("reference '{ref_name}' does not exist"),
                     ));
                 }
@@ -2149,13 +2149,13 @@ impl CatalogOps {
                     match (ddl, &existing.retention) {
                         (RefDdl::DropBranch { .. }, SnapshotRetention::Tag { .. }) => {
                             return Err(SqeError::with_code(
-                                SqeErrorCode::ExecutionFailed,
+                                SqeErrorCode::InvalidArguments,
                                 format!("'{ref_name}' is a tag, not a branch; use DROP TAG"),
                             ));
                         }
                         (RefDdl::DropTag { .. }, SnapshotRetention::Branch { .. }) => {
                             return Err(SqeError::with_code(
-                                SqeErrorCode::ExecutionFailed,
+                                SqeErrorCode::InvalidArguments,
                                 format!("'{ref_name}' is a branch, not a tag; use DROP BRANCH"),
                             ));
                         }
@@ -2530,7 +2530,7 @@ impl CatalogOps {
                 .iter()
                 .position(|f| f.name() == target_name)
                 .ok_or_else(|| {
-                    SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+                    SqeError::with_code(SqeErrorCode::InvalidArguments, format!(
                         "ALTER TABLE PARTITION FIELD: no existing partition field matches '{transform_sql}'"
                     ))
                 })
@@ -2540,7 +2540,7 @@ impl CatalogOps {
             PartitionEvolution::AddField { transform_sql, .. } => {
                 let new_field = resolve_transform(transform_sql)?;
                 if fields.iter().any(|f| f.name() == new_field.name()) {
-                    return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+                    return Err(SqeError::with_code(SqeErrorCode::InvalidArguments, format!(
                         "ALTER TABLE ADD PARTITION FIELD: a partition field named '{}' already exists",
                         new_field.name()
                     )));
@@ -2563,7 +2563,7 @@ impl CatalogOps {
                 // Reject a no-op REPLACE so the user gets a clear error rather
                 // than a silently identical spec.
                 if fields[pos].name() == new_field.name() {
-                    return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+                    return Err(SqeError::with_code(SqeErrorCode::InvalidArguments, format!(
                         "ALTER TABLE REPLACE PARTITION FIELD: old and new fields are identical ('{}')",
                         new_field.name()
                     )));
@@ -2571,7 +2571,7 @@ impl CatalogOps {
                 fields.remove(pos);
                 if fields.iter().any(|f| f.name() == new_field.name()) {
                     return Err(SqeError::with_code(
-                        SqeErrorCode::ExecutionFailed,
+                        SqeErrorCode::InvalidArguments,
                         format!(
                             "ALTER TABLE REPLACE PARTITION FIELD: target field '{}' already exists",
                             new_field.name()
@@ -2611,7 +2611,7 @@ impl CatalogOps {
             .add_partition_fields(fields)
             .map_err(|e| {
                 SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::InvalidArguments,
                     format!("Invalid partition spec after evolution: {e}"),
                 )
             })?
@@ -2651,7 +2651,7 @@ impl CatalogOps {
         let verb = if ddl.set { "SET" } else { "DROP" };
         let err = |msg: String| {
             SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::InvalidArguments,
                 format!("ALTER TABLE {verb} IDENTIFIER FIELDS: {msg}"),
             )
         };
@@ -2900,7 +2900,7 @@ fn remove_struct_subfield(
         // Recurse into the nested struct.
         let Type::Struct(inner) = &*f.field_type else {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::InvalidArguments,
                 format!("Cannot drop nested column: '{head}' is not a struct"),
             ));
         };
@@ -2921,7 +2921,7 @@ fn remove_struct_subfield(
             return Ok(None);
         }
         return Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::ColumnNotFound,
             format!("Nested field '{head}' not found"),
         ));
     }
@@ -2944,7 +2944,7 @@ fn set_nested_type(
     let Some((head, rest)) = path.split_first() else {
         if !ty.is_primitive() {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::NotSupported,
                 format!(
                     "Cannot change column '{dotted}' from {ty} to {new_type}: SET DATA TYPE \
                      promotes a primitive column to a primitive type"
@@ -2964,7 +2964,7 @@ fn set_nested_type(
         Type::Struct(struct_type) => {
             let Some(pos) = struct_type.fields().iter().position(|f| &f.name == head) else {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::ColumnNotFound,
                     format!("Nested field '{head}' of '{dotted}' not found"),
                 ));
             };
@@ -2980,18 +2980,18 @@ fn set_nested_type(
             set(&map.value_field)?,
         ))),
         Type::Map(_) if head == "key" => Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::NotSupported,
             format!("Cannot change '{dotted}': Iceberg does not allow a map key to change type"),
         )),
         Type::List(_) | Type::Map(_) => Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::InvalidArguments,
             format!(
                 "Cannot change '{dotted}': '{head}' is not a field here; a list element is \
                  'element' and a map value is 'value'"
             ),
         )),
         Type::Primitive(_) | Type::Variant(_) => Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::InvalidArguments,
             format!(
                 "Cannot change '{dotted}': the field before '{head}' is not a struct, list or map"
             ),
@@ -3056,7 +3056,7 @@ fn check_type_promotion(
         return Ok(());
     }
     Err(SqeError::with_code(
-        SqeErrorCode::ExecutionFailed,
+        SqeErrorCode::NotSupported,
         format!(
             "Cannot change column '{column}' from {from} to {to}: Iceberg only allows int to \
          bigint, float to double, a decimal to a wider precision with the same scale, and \
@@ -3112,7 +3112,7 @@ fn parse_namespace_from_object_name(name: &ObjectName) -> sqe_core::Result<Names
         1 => Ok(NamespaceIdent::new(parts[0].clone())),
         2 => Ok(NamespaceIdent::new(parts[1].clone())),
         n => Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::InvalidArguments,
             format!("Invalid schema reference with {n} parts: {name}"),
         )),
     }
@@ -3139,7 +3139,7 @@ fn resolve_snapshot_id(table: &iceberg::table::Table, given: Option<i64>) -> sqe
                 || sqe_catalog::txn::txn_private_snapshots(table.metadata()).contains(&id)
             {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::InvalidArguments,
                     format!("snapshot id {id} not found in table history"),
                 ));
             }
@@ -3169,7 +3169,7 @@ pub fn parse_object_name(s: &str) -> sqe_core::Result<ObjectName> {
         .collect();
     if idents.is_empty() {
         return Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::InvalidArguments,
             format!("invalid table reference: '{s}'"),
         ));
     }
@@ -3734,6 +3734,15 @@ mod tests {
             ("a.x", P::Long),
         ] {
             let err = promote(p, p, to).expect_err(p);
+            // "nope" is absent; the others are present but not promotable.
+            let want = if p == "nope" {
+                SqeErrorCode::ColumnNotFound
+            } else if p == "a.x" {
+                SqeErrorCode::InvalidArguments
+            } else {
+                SqeErrorCode::NotSupported
+            };
+            assert_eq!(err.error_code(), want, "{p}: {err}");
             assert!(err.to_string().contains(p), "{p}: {err}");
         }
     }
@@ -3800,6 +3809,15 @@ mod tests {
             let dotted = format!("c.{p}");
             let err =
                 set_nested_type(ty, &path(p), &dotted, &Type::Primitive(to)).expect_err(&dotted);
+            // A map key cannot change type, the map value is a struct and
+            // int -> string is no promotion; `item` and a path past the leaf
+            // are not steps this shape has.
+            let want = if matches!(p, "key" | "value" | "element") {
+                SqeErrorCode::NotSupported
+            } else {
+                SqeErrorCode::InvalidArguments
+            };
+            assert_eq!(err.error_code(), want, "{dotted}: {err}");
             assert!(err.to_string().contains(&dotted), "{dotted}: {err}");
         }
     }
@@ -3835,6 +3853,7 @@ mod tests {
         ];
         for (from, to) in refused {
             let err = check_type_promotion("c", &from, &to).expect_err("refused");
+            assert_eq!(err.error_code(), SqeErrorCode::NotSupported, "{err}");
             assert!(
                 err.to_string().contains("Cannot change column 'c'"),
                 "{err}"

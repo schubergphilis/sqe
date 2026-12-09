@@ -403,10 +403,9 @@ pub async fn write_data_files_streaming(
             }
             let stamped = stamp(batch)?;
             total_rows += stamped.num_rows();
-            writer
-                .write(stamped)
-                .await
-                .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Write error: {e}")))?;
+            writer.write(stamped).await.map_err(|e| {
+                SqeError::with_code(write_err_code(&e), format!("Write error: {e}"))
+            })?;
             if let Some(p) = progress.as_mut() {
                 p.on_batch(total_rows as u64);
             }
@@ -497,10 +496,9 @@ pub async fn write_data_files_streaming(
                 }
                 let stamped = stamp(batch)?;
                 total_rows += stamped.num_rows();
-                writer
-                    .write(stamped)
-                    .await
-                    .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Partitioned write error: {e}")))?;
+                writer.write(stamped).await.map_err(|e| {
+                    SqeError::with_code(write_err_code(&e), format!("Partitioned write error: {e}"))
+                })?;
                 if let Some(p) = progress.as_mut() {
                     p.on_batch(total_rows as u64);
                 }
@@ -1298,9 +1296,28 @@ impl<B: IcebergWriterBuilder> BoundedFanoutWriter<B> {
     }
 }
 
+/// The code for a data-file write failure. iceberg-rust refuses some column
+/// types outright (a list of `unknown`, say), which is the user's schema, not
+/// an engine fault; any other failure stays an execution failure.
+fn write_err_code(e: &iceberg::Error) -> SqeErrorCode {
+    if e.kind() == iceberg::ErrorKind::FeatureUnsupported {
+        SqeErrorCode::NotSupported
+    } else {
+        SqeErrorCode::ExecutionFailed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_err_code_maps_feature_unsupported_to_not_supported() {
+        let unsupported = iceberg::Error::new(iceberg::ErrorKind::FeatureUnsupported, "no");
+        assert_eq!(write_err_code(&unsupported), SqeErrorCode::NotSupported);
+        let other = iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "bad");
+        assert_eq!(write_err_code(&other), SqeErrorCode::ExecutionFailed);
+    }
 
     /// Geospatial columns take WKB, top-level or nested, and refuse other
     /// bytes; a BINARY column takes anything (sqe#863).

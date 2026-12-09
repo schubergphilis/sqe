@@ -1,5 +1,5 @@
 //! `PARTITIONED BY` / `ADD PARTITION FIELD` transform vocabulary: every
-//! malformed form is refused with an `ExecutionFailed` that names what was
+//! malformed form is refused with a client-error code that names what was
 //! wrong, and the well-formed forms parse to the transform they spell.
 
 use super::*;
@@ -57,11 +57,14 @@ fn malformed_partition_transforms_are_refused() {
     for (sql, expected) in cases {
         let err =
             parse_partition_transform_sql(sql).expect_err(&format!("{sql:?} must be refused"));
-        assert_eq!(
-            err.error_code(),
-            SqeErrorCode::ExecutionFailed,
-            "{sql}: {err}"
-        );
+        let code = if expected.contains("unsupported") {
+            SqeErrorCode::NotSupported
+        } else if expected.contains("Failed to parse") {
+            SqeErrorCode::ParseError
+        } else {
+            SqeErrorCode::InvalidArguments
+        };
+        assert_eq!(err.error_code(), code, "{sql}: {err}");
         assert!(
             err.to_string().contains(expected),
             "{sql:?}: expected {expected:?} in {err}"
