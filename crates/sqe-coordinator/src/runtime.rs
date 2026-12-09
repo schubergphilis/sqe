@@ -182,8 +182,13 @@ pub fn build_coordinator_runtime(
         .with_cache_manager(sqe_catalog::lazy_object_store::external_store_cache_config());
 
     if config.spill_to_disk {
-        // Create spill directory if it doesn't exist
-        std::fs::create_dir_all(&config.spill_dir).map_err(|e| {
+        // Owner-only root, a locked per-process subdirectory for DataFusion,
+        // and a sweep of dead processes' subdirectories (#757).
+        let spill = sqe_core::spill_dir::prepare_spill_dir(
+            std::path::Path::new(&config.spill_dir),
+            sqe_core::spill_dir::SPILL_ORPHAN_TTL,
+        )
+        .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to create coordinator spill directory '{}': {e}",
                 config.spill_dir
@@ -196,7 +201,7 @@ pub fn build_coordinator_runtime(
             )
         })?;
         builder = builder
-            .with_temp_file_path(&config.spill_dir)
+            .with_temp_file_path(&spill.path)
             .with_max_temp_directory_size(spill_max_bytes as u64);
     } else {
         // Disable disk manager — any attempt to spill will return an error.
@@ -287,6 +292,47 @@ mod tests {
             !runtime.disk_manager.tmp_files_enabled(),
             "DiskManager should be disabled when spill_to_disk is false"
         );
+    }
+
+    // #757
+    // The spill root and the per-process subdir are 0700, and a DataFusion spill file lands under that subdir as 0600.
+    #[cfg(unix)]
+    #[test]
+    fn spill_root_is_owner_only_and_spill_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let spill_root = root.path().join("spill");
+        let config = CoordinatorConfig {
+            memory_limit: "1GB".to_string(),
+            spill_to_disk: true,
+            spill_dir: spill_root.to_string_lossy().to_string(),
+            ..config_no_spill("1GB")
+        };
+        let runtime = build_coordinator_runtime(&config, &StorageConfig::default()).unwrap();
+        let root_mode = std::fs::metadata(&spill_root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o700, "spill root mode {root_mode:o}");
+
+        let file = runtime
+            .disk_manager
+            .create_tmp_file("owner-only probe")
+            .unwrap();
+        let path = file
+            .path()
+            .expect("local spill file has a path")
+            .to_path_buf();
+        // <root>/sqe-<pid>-<nonce>/datafusion-XXXX/<file>
+        let process_dir = path.parent().unwrap().parent().unwrap();
+        assert_eq!(process_dir.parent().unwrap(), spill_root);
+        assert!(process_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("sqe-"));
+        let process_mode = std::fs::metadata(process_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(process_mode, 0o700, "process subdir mode {process_mode:o}");
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "spill file mode {file_mode:o}");
     }
 
     #[test]

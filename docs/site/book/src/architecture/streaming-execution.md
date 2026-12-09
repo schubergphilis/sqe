@@ -169,7 +169,7 @@ Per-operator behavior:
 | Field | Section | Default | Description |
 |-------|---------|---------|-------------|
 | `memory_limit` | `[coordinator]` / `[worker]` | `8GB` | Maximum memory for the DataFusion runtime |
-| `spill_dir` | `[coordinator]` / `[worker]` | `/tmp/sqe-coordinator-spill` / `/tmp/sqe-spill` | Directory for spill files |
+| `spill_dir` | `[coordinator]` / `[worker]` | `/tmp/sqe-coordinator-spill` / `/tmp/sqe-spill` | Directory for spill files. Created with mode 0700 (startup fails if another user owns it). Each process spills into its own locked `sqe-<pid>-<nonce>` subdirectory; those left by dead processes are removed at startup, and legacy `datafusion-*` directories after 24 hours |
 | `spill_compression` | `[coordinator]` | `lz4` | Compression for spill files (lz4, zstd, none) |
 | `spill_max_bytes` | `[coordinator]` | `100GB` | Disk cap for the coordinator's spill files; a query that would spill past it fails |
 | `hash_join_memory_threshold` | `[optimizer]` | `256MB` | Build-side size above which hash join is rewritten to sort-merge join |

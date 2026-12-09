@@ -12,6 +12,7 @@ pub mod secret;
 pub mod secret_string;
 pub mod session;
 pub mod snapshot_properties;
+pub mod spill_dir;
 pub mod sql_params;
 pub mod supervised_task;
 pub mod system_catalog;
