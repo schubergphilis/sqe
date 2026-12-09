@@ -9771,6 +9771,8 @@ fn parse_partition_transform(
 
 #[cfg(test)]
 mod tests {
+    mod partition_transform_errors;
+
     use super::*;
     use arrow_schema::{DataType, Field, TimeUnit};
     use sqlparser::ast::{DataType as SqlType, ExactNumberInfo, TimezoneInfo};
@@ -14235,12 +14237,18 @@ s3_path_style = true
     // -------------------------------------------------------------------------
     #[cfg(feature = "test-sqlite")]
     mod committing {
+        mod ctas_failures;
+        mod fault_catalog;
         mod format_version;
+        mod merge_cardinality;
+        mod retry_failures;
+        mod schema_drop;
         mod schema_tag_projection;
         mod set_columns;
         mod shape_replace;
         mod tag_audit;
         mod tag_guard;
+        mod txn_failures;
 
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 

@@ -129,6 +129,11 @@ pub struct TxnScope {
     /// What a successful [`publish`] moved `main` to, per table, for the
     /// audit and lineage records of the COMMIT.
     published: Mutex<Vec<(TableIdent, i64)>>,
+    /// The branch head each publish attempt sent, per table uuid. A commit
+    /// whose outcome is unknown (a 5xx) may have landed and dropped the
+    /// branch; the next COMMIT finds this head on `main` and reports it
+    /// published instead of rolled back.
+    sent_heads: Mutex<Vec<(Uuid, i64)>>,
     /// The snapshot summary properties `SET SNAPSHOT_PROPERTIES` set inside
     /// this transaction. They live and die with the scope: a write inside the
     /// transaction uses these only, never the session's.
@@ -153,6 +158,7 @@ impl TxnScope {
             catalog_key: Mutex::new(None),
             catalog: Mutex::new(None),
             published: Mutex::new(Vec::new()),
+            sent_heads: Mutex::new(Vec::new()),
             snapshot_properties: Mutex::new(None),
         })
     }
@@ -231,6 +237,23 @@ impl TxnScope {
 
     fn set_published(&self, heads: Vec<(TableIdent, i64)>) {
         *self.published.lock().unwrap_or_else(|e| e.into_inner()) = heads;
+    }
+
+    /// Remember that a publish attempt is about to move `main` of
+    /// `table_uuid` to `head`.
+    fn note_sent_head(&self, table_uuid: Uuid, head: i64) {
+        let mut sent = self.sent_heads.lock().unwrap_or_else(|e| e.into_inner());
+        sent.retain(|(uuid, _)| *uuid != table_uuid);
+        sent.push((table_uuid, head));
+    }
+
+    fn sent_head(&self, table_uuid: Uuid) -> Option<i64> {
+        self.sent_heads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(uuid, _)| *uuid == table_uuid)
+            .map(|(_, head)| *head)
     }
 
     /// The transaction's branch if it already claimed `table_uuid`.
@@ -603,7 +626,9 @@ fn existing_write_branch(table: &Table, branch: &str) -> sqe_core::Result<String
 /// the transaction's first write to it; every branch is dropped then, so
 /// the tables are left as if the transaction never ran. Any other failure
 /// (catalog unreachable, token expired) keeps the branches: the transaction
-/// is still open and COMMIT or ROLLBACK can be sent again. Run it outside
+/// is still open and COMMIT or ROLLBACK can be sent again. A COMMIT sent
+/// again after a failure whose outcome was unknown finds the earlier
+/// attempt landed, and succeeds. Run it outside
 /// any [`scope`]: inside one, the session catalog refuses to move `main`.
 pub async fn publish(txn: &TxnScope) -> sqe_core::Result<()> {
     let tables = txn.tables();
@@ -614,10 +639,10 @@ pub async fn publish(txn: &TxnScope) -> sqe_core::Result<()> {
     };
     let result = match tables.as_slice() {
         [] => return Ok(()),
-        [table] => publish_branch(catalog.as_ref(), table)
+        [table] => publish_branch(txn, catalog.as_ref(), table)
             .await
             .map(|head| head.into_iter().collect()),
-        _ => publish_branches(catalog.as_ref(), &tables).await,
+        _ => publish_branches(txn, catalog.as_ref(), &tables).await,
     };
     match result {
         Ok(heads) => {
@@ -642,9 +667,29 @@ fn branch_head(table: &iceberg::table::Table, branch: &str) -> Option<i64> {
         .map(|s| s.snapshot_id())
 }
 
+/// The head an earlier attempt of this COMMIT already published: `branch`
+/// is gone from `table` and `main` descends from the head that attempt
+/// sent. A commit whose outcome was unknown (a 5xx) lands like that; the
+/// branch snapshots reach `main` only through a publish, so finding the
+/// head there proves it.
+fn already_published(table: &Table, branch: &str, sent: Option<i64>) -> Option<i64> {
+    let head = sent?;
+    let metadata = table.metadata();
+    if metadata.reference_by_name(branch).is_some() {
+        return None;
+    }
+    std::iter::successors(metadata.current_snapshot(), |s| {
+        s.parent_snapshot_id()
+            .and_then(|p| metadata.snapshot_by_id(p))
+    })
+    .any(|s| s.snapshot_id() == head)
+    .then_some(head)
+}
+
 /// Several tables: one `PublishBranchAction` per table, prepared against
 /// a fresh load of each, sent as one [`Catalog::commit_transaction`].
 async fn publish_branches(
+    txn: &TxnScope,
     catalog: &dyn Catalog,
     tables: &[TxnTable],
 ) -> sqe_core::Result<Vec<(TableIdent, i64)>> {
@@ -666,10 +711,10 @@ async fn publish_branches(
         let mut commits = Vec::with_capacity(tables.len());
         let mut heads = Vec::with_capacity(tables.len());
         for TxnTable {
+            table_uuid,
             ident,
             branch,
             base_snapshot_id,
-            ..
         } in tables
         {
             let table = catalog.load_table(ident).await.map_err(|e| {
@@ -684,7 +729,15 @@ async fn publish_branches(
                 // created the branch: nothing to publish.
                 continue;
             }
-            heads.extend(branch_head(&table, branch).map(|id| (ident.clone(), id)));
+            if let Some(head) = already_published(&table, branch, txn.sent_head(*table_uuid)) {
+                heads.push((ident.clone(), head));
+                continue;
+            }
+            let head = branch_head(&table, branch);
+            if let Some(id) = head {
+                txn.note_sent_head(*table_uuid, id);
+                heads.push((ident.clone(), id));
+            }
             let tx = Transaction::new(&table);
             let mut tx = tx
                 .publish_branch(branch.clone(), *base_snapshot_id)
@@ -740,16 +793,17 @@ async fn publish_branches(
 }
 
 async fn publish_branch(
+    txn: &TxnScope,
     catalog: &dyn Catalog,
     txn_table: &TxnTable,
 ) -> sqe_core::Result<Option<(TableIdent, i64)>> {
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     const MAX_ATTEMPTS: u32 = 4;
     let TxnTable {
+        table_uuid,
         ident,
         branch,
         base_snapshot_id,
-        ..
     } = txn_table;
     let conflict = |e: iceberg::Error| {
         sqe_core::SqeError::with_code(
@@ -762,12 +816,19 @@ async fn publish_branch(
         let table = catalog.load_table(ident).await.map_err(|e| {
             sqe_core::SqeError::catalog_src(format!("Failed to load table {ident}"), e)
         })?;
+        if let Some(head) = already_published(&table, branch, txn.sent_head(*table_uuid)) {
+            return Ok(Some((ident.clone(), head)));
+        }
         let tx = Transaction::new(&table);
         let tx = tx
             .publish_branch(branch.clone(), *base_snapshot_id)
             .apply(tx)
             .map_err(conflict)?;
-        let head = branch_head(&table, branch).map(|id| (ident.clone(), id));
+        let head = branch_head(&table, branch);
+        if let Some(id) = head {
+            txn.note_sent_head(*table_uuid, id);
+        }
+        let head = head.map(|id| (ident.clone(), id));
         match tx.commit(catalog).await {
             Ok(_) => return Ok(head),
             // The action, run by the commit, checks `main` against the base
