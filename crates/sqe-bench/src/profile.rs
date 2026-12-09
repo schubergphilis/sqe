@@ -339,7 +339,28 @@ warehouse = "w"
 
     #[test]
     fn rejects_inline_secret_keys() {
-        let toml = r#"
+        // (label, the offending [s3] line, text the error must contain)
+        let cases = [
+            (
+                "rejects_inline_secret_keys",
+                r#"secret_key = "AKIAsupersecret""#,
+                "secret",
+            ),
+            (
+                "rejects_aws_secret_access_key",
+                r#"aws_secret_access_key = "wJalrXUtnFEMI""#,
+                "aws_secret_access_key",
+            ),
+            (
+                "rejects_uppercase_secret_key",
+                r#"SECRET_KEY = "x""#,
+                "SECRET_KEY",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, line, want) in cases {
+            let toml = format!(
+                r#"
 name = "bad"
 manage_stack = false
 [s3]
@@ -347,51 +368,23 @@ endpoint = "http://x"
 region = "us-east-1"
 path_style = true
 warehouse_bucket = "b"
-secret_key = "AKIAsupersecret"
+{line}
 [polaris]
 url = "http://p"
 warehouse = "w"
-"#;
-        let err = parse_profile_str(toml).unwrap_err().to_string();
-        assert!(err.contains("secret"), "got: {err}");
-    }
-
-    #[test]
-    fn rejects_aws_secret_access_key() {
-        let toml = r#"
-name = "bad"
-manage_stack = false
-[s3]
-endpoint = "http://x"
-region = "us-east-1"
-path_style = true
-warehouse_bucket = "b"
-aws_secret_access_key = "wJalrXUtnFEMI"
-[polaris]
-url = "http://p"
-warehouse = "w"
-"#;
-        let err = parse_profile_str(toml).unwrap_err().to_string();
-        assert!(err.contains("aws_secret_access_key"), "got: {err}");
-    }
-
-    #[test]
-    fn rejects_uppercase_secret_key() {
-        let toml = r#"
-name = "bad"
-manage_stack = false
-[s3]
-endpoint = "http://x"
-region = "us-east-1"
-path_style = true
-warehouse_bucket = "b"
-SECRET_KEY = "x"
-[polaris]
-url = "http://p"
-warehouse = "w"
-"#;
-        let err = parse_profile_str(toml).unwrap_err().to_string();
-        assert!(err.contains("SECRET_KEY"), "got: {err}");
+"#
+            );
+            match parse_profile_str(&toml) {
+                Ok(_) => failures.push(format!("{label}: profile was accepted")),
+                Err(e) => {
+                    let err = e.to_string();
+                    if !err.contains(want) {
+                        failures.push(format!("{label}: error {err:?} lacks {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -439,20 +432,66 @@ client_secret_path = "/run/secrets/oauth"
     }
 
     #[test]
-    fn redact_hides_secret_and_token_values() {
+    fn redact_attach_sql_hides_secrets() {
+        // (label, secret key, token, strings that must not survive, strings
+        // that must appear)
+        type Case = (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 2] = [
+            (
+                "redact_hides_secret_and_token_values",
+                "supersecret",
+                "bearer-xyz",
+                &["supersecret", "bearer-xyz"],
+                &[
+                    "S3_SECRET_KEY '***'",
+                    "TOKEN '***'",
+                    // Non-secret options remain visible for debugging.
+                    "S3_ENDPOINT 'http://localhost:19000'",
+                ],
+            ),
+            (
+                "redact_hides_secret_with_embedded_quote",
+                "sup'er'secret",
+                "a'b",
+                &[
+                    // The raw secret and token must not survive in any form.
+                    "sup'er'secret",
+                    "sup''er''secret",
+                    "a'b",
+                    // Fragments the old (non-escaping-aware) bug left behind
+                    // when a quote appeared inside the value.
+                    "er'secret",
+                    "er''secret",
+                ],
+                &["S3_SECRET_KEY '***'", "TOKEN '***'"],
+            ),
+        ];
         let p = sample_profile();
-        let creds = S3Credentials {
-            access_key: "ak".to_string(),
-            secret_key: "supersecret".to_string(),
-        };
-        let sql = build_attach_sql("golden", &p, &creds, "bearer-xyz");
-        let red = redact_attach_sql(&sql);
-        assert!(!red.contains("supersecret"), "secret leaked: {red}");
-        assert!(!red.contains("bearer-xyz"), "token leaked: {red}");
-        assert!(red.contains("S3_SECRET_KEY '***'"));
-        assert!(red.contains("TOKEN '***'"));
-        // Non-secret options remain visible for debugging.
-        assert!(red.contains("S3_ENDPOINT 'http://localhost:19000'"));
+        let mut failures = Vec::new();
+        for (label, secret, token, leaked, present) in cases {
+            let creds = S3Credentials {
+                access_key: "ak".to_string(),
+                secret_key: secret.to_string(),
+            };
+            let red = redact_attach_sql(&build_attach_sql("golden", &p, &creds, token));
+            for s in leaked {
+                if red.contains(s) {
+                    failures.push(format!("{label}: {s:?} leaked: {red}"));
+                }
+            }
+            for s in present {
+                if !red.contains(s) {
+                    failures.push(format!("{label}: {s:?} missing: {red}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -469,32 +508,6 @@ client_secret_path = "/run/secrets/oauth"
             "got: {sql}"
         );
         assert!(sql.contains("TOKEN 'a''b'"), "got: {sql}");
-    }
-
-    #[test]
-    fn redact_hides_secret_with_embedded_quote() {
-        let p = sample_profile();
-        let creds = S3Credentials {
-            access_key: "ak".to_string(),
-            secret_key: "sup'er'secret".to_string(),
-        };
-        let sql = build_attach_sql("golden", &p, &creds, "a'b");
-        let red = redact_attach_sql(&sql);
-
-        // The raw secret and token must not survive at all, in any form.
-        assert!(!red.contains("sup'er'secret"), "secret leaked: {red}");
-        assert!(
-            !red.contains("sup''er''secret"),
-            "escaped secret leaked: {red}"
-        );
-        assert!(!red.contains("a'b"), "token leaked: {red}");
-        // The specific fragment the old (non-escaping-aware) bug used to
-        // leave behind when a quote appeared inside the value.
-        assert!(!red.contains("er'secret"), "fragment leaked: {red}");
-        assert!(!red.contains("er''secret"), "fragment leaked: {red}");
-
-        assert!(red.contains("S3_SECRET_KEY '***'"), "got: {red}");
-        assert!(red.contains("TOKEN '***'"), "got: {red}");
     }
 
     #[test]

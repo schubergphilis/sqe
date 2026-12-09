@@ -161,32 +161,47 @@ mod tests {
     }
 
     #[test]
-    fn principal_from_config_builds() {
-        let cfg = bogus_config();
-        let p = MaintenancePrincipal::from_config(&cfg).expect("build");
-        assert_eq!(p.user_id, "svc-sqe-maintenance");
-    }
-
-    #[test]
-    fn from_config_rejects_empty_token_endpoint() {
-        let mut cfg = bogus_config();
-        cfg.token_endpoint = String::new();
-        match MaintenancePrincipal::from_config(&cfg) {
-            Ok(_) => panic!("expected empty token_endpoint to be rejected"),
-            Err(SqeError::Config(_)) => {}
-            Err(other) => panic!("expected Config error, got {other:?}"),
+    fn from_config_table() {
+        let with_token_endpoint = |v: &str| {
+            let mut cfg = bogus_config();
+            cfg.token_endpoint = v.to_string();
+            cfg
+        };
+        let with_client_id = |v: &str| {
+            let mut cfg = bogus_config();
+            cfg.client_id = v.to_string();
+            cfg
+        };
+        // (label, config, want built user_id (None = rejected with a Config error))
+        let cases = [
+            (
+                "principal_from_config_builds",
+                bogus_config(),
+                Some("svc-sqe-maintenance"),
+            ),
+            (
+                "from_config_rejects_empty_token_endpoint",
+                with_token_endpoint(""),
+                None,
+            ),
+            (
+                "from_config_rejects_empty_client_id",
+                with_client_id(""),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, cfg, want_user) in cases {
+            match (MaintenancePrincipal::from_config(&cfg), want_user) {
+                (Ok(p), Some(user)) if p.user_id == user => {}
+                (Err(SqeError::Config(_)), None) => {}
+                (Ok(p), want) => {
+                    failures.push(format!("{label}: built {:?}, want {want:?}", p.user_id))
+                }
+                (Err(e), want) => failures.push(format!("{label}: got {e:?}, want {want:?}")),
+            }
         }
-    }
-
-    #[test]
-    fn from_config_rejects_empty_client_id() {
-        let mut cfg = bogus_config();
-        cfg.client_id = String::new();
-        match MaintenancePrincipal::from_config(&cfg) {
-            Ok(_) => panic!("expected empty client_id to be rejected"),
-            Err(SqeError::Config(_)) => {}
-            Err(other) => panic!("expected Config error, got {other:?}"),
-        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn fake_identity(user_id: &str) -> Identity {
@@ -206,42 +221,70 @@ mod tests {
     }
 
     #[test]
-    fn session_from_identity_has_job_prefixed_id() {
+    fn session_from_identity_fields() {
         let identity = fake_identity("svc-sqe-maintenance");
-        let session = MaintenancePrincipal::session_from_identity(&identity, "job-42");
-        assert_eq!(session.id, "maintenance-job-job-42");
-    }
-
-    #[test]
-    fn session_from_identity_carries_configured_user_id() {
-        let identity = fake_identity("svc-sqe-maintenance");
-        let session = MaintenancePrincipal::session_from_identity(&identity, "job-1");
-        assert_eq!(session.user.username, "svc-sqe-maintenance");
-        assert_eq!(session.access_token().expose(), "fake-token");
-    }
-
-    #[test]
-    fn session_from_identity_carries_maintenance_authority() {
+        let mint = |job_id: &str| MaintenancePrincipal::session_from_identity(&identity, job_id);
+        let d = |v: &dyn std::fmt::Debug| format!("{v:?}");
+        let s42 = mint("job-42");
+        let s1 = mint("job-1");
         // Even though `fake_identity` sets a plain "maintenance" role (not a
         // "write"/"admin"-named one), the minted session must carry the
         // explicit maintenance-authority marker so it passes the write gate
         // independent of the role-name heuristic.
-        let identity = fake_identity("svc-sqe-maintenance");
-        let session = MaintenancePrincipal::session_from_identity(&identity, "job-9");
-        assert!(session.has_maintenance_authority());
-    }
-
-    #[test]
-    fn session_from_identity_carries_all_identity_fields() {
-        // Verify that the minted session is fully formed: it carries the
-        // identity's roles, groups, subject, and email as well as user_id
-        // and token. This confirms it is a complete, standalone session
-        // independent of any SessionManager.
-        let identity = fake_identity("svc-sqe-maintenance");
-        let session = MaintenancePrincipal::session_from_identity(&identity, "job-7");
-        assert_eq!(session.user.roles, vec!["maintenance".to_string()]);
-        assert!(session.user.groups.is_empty());
-        assert!(session.user.subject.is_none());
-        assert!(session.user.email.is_none());
+        let s9 = mint("job-9");
+        // The minted session is fully formed: it carries the identity's roles,
+        // groups, subject, and email as well as user_id and token. This confirms
+        // it is a complete, standalone session independent of any SessionManager.
+        let s7 = mint("job-7");
+        // (label, got, want), both rendered with Debug
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "session_from_identity_has_job_prefixed_id",
+                d(&s42.id),
+                d(&"maintenance-job-job-42"),
+            ),
+            (
+                "session_from_identity_carries_configured_user_id",
+                d(&s1.user.username),
+                d(&"svc-sqe-maintenance"),
+            ),
+            (
+                "session_from_identity_carries_configured_user_id",
+                d(&s1.access_token().expose()),
+                d(&"fake-token"),
+            ),
+            (
+                "session_from_identity_carries_maintenance_authority",
+                d(&s9.has_maintenance_authority()),
+                d(&true),
+            ),
+            (
+                "session_from_identity_carries_all_identity_fields",
+                d(&s7.user.roles),
+                d(&vec!["maintenance".to_string()]),
+            ),
+            (
+                "session_from_identity_carries_all_identity_fields",
+                d(&s7.user.groups.is_empty()),
+                d(&true),
+            ),
+            (
+                "session_from_identity_carries_all_identity_fields",
+                d(&s7.user.subject.is_none()),
+                d(&true),
+            ),
+            (
+                "session_from_identity_carries_all_identity_fields",
+                d(&s7.user.email.is_none()),
+                d(&true),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

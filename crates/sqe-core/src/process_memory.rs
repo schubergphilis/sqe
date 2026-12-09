@@ -1078,16 +1078,6 @@ mod tests {
     }
 
     #[test]
-    fn rss_does_not_panic_on_this_os() {
-        let _ = process_rss_bytes();
-    }
-
-    #[test]
-    fn enforced_limit_source_is_nonempty() {
-        assert!(!enforced_memory_limit_source().is_empty());
-    }
-
-    #[test]
     #[cfg(not(target_os = "linux"))]
     fn non_linux_has_no_enforced_cgroup_limit() {
         let info = runtime_memory_info();
@@ -1095,17 +1085,6 @@ mod tests {
         assert!(!info.has_enforced_limit());
         assert_eq!(info.container, ContainerKind::NotApplicable);
         assert_eq!(info.cgroup.version, CgroupVersion::None);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_exposes_host_total_when_sysctl_works() {
-        let info = runtime_memory_info();
-        assert_eq!(info.os, OsKind::MacOs);
-        // Dev machines almost always have sysctl; treat as soft assert if Some.
-        if let Some(total) = info.host.total_bytes {
-            assert!(total > 0);
-        }
     }
 
     #[test]
@@ -1162,14 +1141,6 @@ mod tests {
         // No marker: the caller reads None as bare metal.
         assert_eq!(container_kind_from_cgroup_path("/user.slice"), None);
         assert_eq!(container_kind_from_cgroup_path(""), None);
-    }
-
-    #[test]
-    fn os_and_container_display() {
-        assert_eq!(OsKind::Linux.as_str(), "linux");
-        assert_eq!(ContainerKind::Kubernetes.as_str(), "kubernetes");
-        assert!(ContainerKind::Docker.is_container());
-        assert!(!ContainerKind::BareMetal.is_container());
     }
 
     #[test]

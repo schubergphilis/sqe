@@ -387,86 +387,73 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn extract_roles_default_claim_path() {
-        let claims = serde_json::json!({
-            "sub": "user1",
-            "realm_access": {
-                "roles": ["admin", "user", "data_engineer"]
+    fn extract_roles_cases() {
+        // (label, token, claim path, expected roles)
+        let cases: Vec<(&str, String, &str, Vec<&str>)> = vec![
+            (
+                "extract_roles_default_claim_path",
+                fake_jwt(&serde_json::json!({
+                    "sub": "user1",
+                    "realm_access": { "roles": ["admin", "user", "data_engineer"] }
+                })),
+                "realm_access.roles",
+                vec!["admin", "user", "data_engineer"],
+            ),
+            (
+                "extract_roles_custom_claim_path",
+                fake_jwt(&serde_json::json!({
+                    "sub": "user1",
+                    "custom": { "nested": { "roles": ["viewer", "editor"] } }
+                })),
+                "custom.nested.roles",
+                vec!["viewer", "editor"],
+            ),
+            (
+                "extract_roles_flat_claim",
+                fake_jwt(&serde_json::json!({
+                    "sub": "user1",
+                    "groups": ["engineering", "platform"]
+                })),
+                "groups",
+                vec!["engineering", "platform"],
+            ),
+            (
+                "extract_roles_missing_claim",
+                fake_jwt(&serde_json::json!({ "sub": "user1" })),
+                "realm_access.roles",
+                vec![],
+            ),
+            (
+                "extract_roles_partial_path",
+                fake_jwt(&serde_json::json!({
+                    "sub": "user1",
+                    "realm_access": { "other": "value" }
+                })),
+                "realm_access.roles",
+                vec![],
+            ),
+            (
+                "extract_roles_not_a_jwt",
+                "not-a-jwt".to_string(),
+                "realm_access.roles",
+                vec![],
+            ),
+            (
+                "extract_roles_skips_non_string_values",
+                fake_jwt(&serde_json::json!({ "roles": ["admin", 42, null, "user"] })),
+                "roles",
+                vec!["admin", "user"],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, token, path, want) in cases {
+            let got = OidcPasswordProvider::extract_roles_from_claim(&token, path);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        });
-        let token = fake_jwt(&claims);
-
-        let roles = OidcPasswordProvider::extract_roles_from_claim(&token, "realm_access.roles");
-        assert_eq!(roles, vec!["admin", "user", "data_engineer"]);
-    }
-
-    #[test]
-    fn extract_roles_custom_claim_path() {
-        let claims = serde_json::json!({
-            "sub": "user1",
-            "custom": {
-                "nested": {
-                    "roles": ["viewer", "editor"]
-                }
-            }
-        });
-        let token = fake_jwt(&claims);
-
-        let roles = OidcPasswordProvider::extract_roles_from_claim(&token, "custom.nested.roles");
-        assert_eq!(roles, vec!["viewer", "editor"]);
-    }
-
-    #[test]
-    fn extract_roles_flat_claim() {
-        let claims = serde_json::json!({
-            "sub": "user1",
-            "groups": ["engineering", "platform"]
-        });
-        let token = fake_jwt(&claims);
-
-        let roles = OidcPasswordProvider::extract_roles_from_claim(&token, "groups");
-        assert_eq!(roles, vec!["engineering", "platform"]);
-    }
-
-    #[test]
-    fn extract_roles_missing_claim() {
-        let claims = serde_json::json!({
-            "sub": "user1"
-        });
-        let token = fake_jwt(&claims);
-
-        let roles = OidcPasswordProvider::extract_roles_from_claim(&token, "realm_access.roles");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_partial_path() {
-        let claims = serde_json::json!({
-            "sub": "user1",
-            "realm_access": { "other": "value" }
-        });
-        let token = fake_jwt(&claims);
-
-        let roles = OidcPasswordProvider::extract_roles_from_claim(&token, "realm_access.roles");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_not_a_jwt() {
-        let roles =
-            OidcPasswordProvider::extract_roles_from_claim("not-a-jwt", "realm_access.roles");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_skips_non_string_values() {
-        let claims = serde_json::json!({
-            "roles": ["admin", 42, null, "user"]
-        });
-        let token = fake_jwt(&claims);
-
-        let roles = OidcPasswordProvider::extract_roles_from_claim(&token, "roles");
-        assert_eq!(roles, vec!["admin", "user"]);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -563,80 +550,58 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn authenticate_skips_when_no_username() {
-        let config = OidcPasswordProviderConfig {
-            token_url: "http://localhost:8080/token".to_string(),
-            client_id: "sqe".to_string(),
-            ..Default::default()
-        };
-        let provider = OidcPasswordProvider::new(config).unwrap();
+    async fn authenticate_skips_without_usable_password_credentials() {
+        let secret = |s: &str| Some(sqe_core::SecretString::new(s.to_string()));
+        let cases = vec![
+            (
+                "authenticate_skips_when_no_username",
+                FlightCredentials {
+                    username: None,
+                    password: secret("pass"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticate_skips_when_no_password",
+                FlightCredentials {
+                    username: Some("alice".to_string()),
+                    password: None,
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticate_skips_when_password_looks_like_jwt",
+                FlightCredentials {
+                    username: Some("alice".to_string()),
+                    password: secret("eyJhbGciOiJSUzI1NiJ9.payload.sig"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "authenticate_skips_empty_username",
+                FlightCredentials {
+                    username: Some(String::new()),
+                    password: secret("pass"),
+                    ..Default::default()
+                },
+            ),
+        ];
 
-        let creds = FlightCredentials {
-            username: None,
-            password: Some(sqe_core::SecretString::new("pass".to_string())),
-            ..Default::default()
-        };
-
-        let result = provider.authenticate(&creds).await;
-        assert!(matches!(result, Err(AuthError::NotMyCredentials)));
-    }
-
-    #[tokio::test]
-    async fn authenticate_skips_when_no_password() {
-        let config = OidcPasswordProviderConfig {
-            token_url: "http://localhost:8080/token".to_string(),
-            client_id: "sqe".to_string(),
-            ..Default::default()
-        };
-        let provider = OidcPasswordProvider::new(config).unwrap();
-
-        let creds = FlightCredentials {
-            username: Some("alice".to_string()),
-            password: None,
-            ..Default::default()
-        };
-
-        let result = provider.authenticate(&creds).await;
-        assert!(matches!(result, Err(AuthError::NotMyCredentials)));
-    }
-
-    #[tokio::test]
-    async fn authenticate_skips_when_password_looks_like_jwt() {
-        let config = OidcPasswordProviderConfig {
-            token_url: "http://localhost:8080/token".to_string(),
-            client_id: "sqe".to_string(),
-            ..Default::default()
-        };
-        let provider = OidcPasswordProvider::new(config).unwrap();
-
-        let creds = FlightCredentials {
-            username: Some("alice".to_string()),
-            password: Some(sqe_core::SecretString::new(
-                "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
-            )),
-            ..Default::default()
-        };
-
-        let result = provider.authenticate(&creds).await;
-        assert!(matches!(result, Err(AuthError::NotMyCredentials)));
-    }
-
-    #[tokio::test]
-    async fn authenticate_skips_empty_username() {
-        let config = OidcPasswordProviderConfig {
-            token_url: "http://localhost:8080/token".to_string(),
-            client_id: "sqe".to_string(),
-            ..Default::default()
-        };
-        let provider = OidcPasswordProvider::new(config).unwrap();
-
-        let creds = FlightCredentials {
-            username: Some(String::new()),
-            password: Some(sqe_core::SecretString::new("pass".to_string())),
-            ..Default::default()
-        };
-
-        let result = provider.authenticate(&creds).await;
-        assert!(matches!(result, Err(AuthError::NotMyCredentials)));
+        let mut failures = Vec::new();
+        for (label, creds) in cases {
+            let config = OidcPasswordProviderConfig {
+                token_url: "http://localhost:8080/token".to_string(),
+                client_id: "sqe".to_string(),
+                ..Default::default()
+            };
+            let provider = OidcPasswordProvider::new(config).unwrap();
+            if !matches!(
+                provider.authenticate(&creds).await,
+                Err(AuthError::NotMyCredentials)
+            ) {
+                failures.push(format!("{label}: expected NotMyCredentials"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

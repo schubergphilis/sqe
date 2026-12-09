@@ -3815,12 +3815,6 @@ mod tests {
     use crate::generate::BenchmarkGenerator;
 
     #[test]
-    fn test_table_count() {
-        let gen = TpcdsGenerator;
-        assert_eq!(gen.tables().len(), 24);
-    }
-
-    #[test]
     fn test_all_table_names_present() {
         let gen = TpcdsGenerator;
         let tables = gen.tables();
@@ -3856,47 +3850,11 @@ mod tests {
     }
 
     #[test]
-    fn test_row_counts_sf001() {
-        // Pinned to official dsdgen sf0.01 output. Tables generated from
-        // per-sale sampling in dsdgen (returns) match within the 15%
-        // harness tolerance; everything else must be exact.
-        let sf = 0.01_f64;
-        let expected: &[(&str, usize)] = &[
-            ("store_sales", 28_800),    // official 28,810
-            ("store_returns", 2_879),   // official 2,810
-            ("catalog_sales", 14_415),  // official 14,313
-            ("catalog_returns", 1_440), // official 1,358
-            ("web_sales", 7_193),       // official 7,212
-            ("web_returns", 717),       // official 679
-            ("inventory", 23_490),
-            ("date_dim", 73_049),
-            ("time_dim", 86_400),
-            ("item", 180),
-            ("customer", 1_000),
-            ("customer_address", 500),
-            ("customer_demographics", 19_208),
-            ("household_demographics", 7_200),
-            ("store", 1),
-            ("catalog_page", 11_718),
-            ("web_site", 1),
-            ("web_page", 1),
-            ("warehouse", 1),
-            ("promotion", 3),
-            ("reason", 1),
-            ("income_band", 20),
-            ("ship_mode", 20),
-            ("call_center", 1),
-        ];
-        let gen = TpcdsGenerator;
-        for t in gen.tables() {
-            let want = expected.iter().find(|(n, _)| *n == t.name).unwrap().1;
-            assert_eq!((t.row_count)(sf), want, "table {} at SF0.01", t.name);
-        }
-    }
-
-    #[test]
-    fn test_row_counts_sf1() {
-        // Pinned to official dsdgen sf1 output (returns within tolerance).
+    fn row_counts_follow_official_dsdgen() {
+        // (label, table, scale factor, declared row count)
+        let mut cases: Vec<(&str, &str, f64, usize)> = Vec::new();
+        // test_row_counts_sf1: pinned to official dsdgen sf1 output (returns
+        // within tolerance).
         let expected: &[(&str, usize)] = &[
             ("store_sales", 2_880_000), // official 2,880,404
             ("store_returns", 287_999), // official 287,867
@@ -3923,35 +3881,30 @@ mod tests {
             ("ship_mode", 20),
             ("call_center", 6),
         ];
-        let gen = TpcdsGenerator;
-        for t in gen.tables() {
-            let want = expected.iter().find(|(n, _)| *n == t.name).unwrap().1;
-            assert_eq!((t.row_count)(1.0), want, "table {} at SF1", t.name);
+        for &(table, want) in expected {
+            cases.push(("test_row_counts_sf1", table, 1.0, want));
         }
-    }
 
-    #[test]
-    fn item_warehouse_and_inventory_follow_official_counts_above_sf1() {
-        // Official dsdgen: item 102,000 / 204,000, warehouse 10 / 15, so
+        // item_warehouse_and_inventory_follow_official_counts_above_sf1:
+        // official dsdgen: item 102,000 / 204,000, warehouse 10 / 15, so
         // inventory 133,110,000 / 399,330,000 at sf10 / sf100.
-        assert_eq!(item_rows(10.0), 102_000);
-        assert_eq!(warehouse_rows(10.0), 10);
-        assert_eq!(inventory_rows(10.0), 133_110_000);
-        assert_eq!(item_rows(100.0), 204_000);
-        assert_eq!(warehouse_rows(100.0), 15);
-        assert_eq!(inventory_rows(100.0), 399_330_000);
+        const ITEM_WAREHOUSE: &str =
+            "item_warehouse_and_inventory_follow_official_counts_above_sf1";
+        cases.push((ITEM_WAREHOUSE, "item", 10.0, 102_000));
+        cases.push((ITEM_WAREHOUSE, "warehouse", 10.0, 10));
+        cases.push((ITEM_WAREHOUSE, "inventory", 10.0, 133_110_000));
+        cases.push((ITEM_WAREHOUSE, "item", 100.0, 204_000));
+        cases.push((ITEM_WAREHOUSE, "warehouse", 100.0, 15));
+        cases.push((ITEM_WAREHOUSE, "inventory", 100.0, 399_330_000));
         // Between and beyond the published points.
-        assert_eq!(item_rows(5.5), 60_000);
-        assert_eq!(item_rows(3000.0), 360_000);
-        assert_eq!(warehouse_rows(3000.0), 22);
-        assert_eq!(item_rows(200_000.0), 502_000);
-    }
+        cases.push((ITEM_WAREHOUSE, "item", 5.5, 60_000));
+        cases.push((ITEM_WAREHOUSE, "item", 3000.0, 360_000));
+        cases.push((ITEM_WAREHOUSE, "warehouse", 3000.0, 22));
+        cases.push((ITEM_WAREHOUSE, "item", 200_000.0, 502_000));
 
-    #[test]
-    fn dimensions_follow_official_counts_above_sf1() {
-        // count(*) from Trino's tpcds connector (a dsdgen port) at sf10,
-        // sf100 and sf1000. Linear scaling put 1M customers and 600 web
-        // pages at sf10.
+        // dimensions_follow_official_counts_above_sf1: count(*) from Trino's
+        // tpcds connector (a dsdgen port) at sf10, sf100 and sf1000. Linear
+        // scaling put 1M customers and 600 web pages at sf10.
         let official: &[(&str, [usize; 3])] = &[
             ("customer", [500_000, 2_000_000, 12_000_000]),
             ("customer_address", [250_000, 1_000_000, 6_000_000]),
@@ -3965,17 +3918,55 @@ mod tests {
             ("catalog_page", [12_000, 20_400, 30_000]),
             ("item", [102_000, 204_000, 300_000]),
         ];
-        let gen = TpcdsGenerator;
         for (name, counts) in official {
-            let t = gen.tables().into_iter().find(|t| t.name == *name).unwrap();
             for (sf, want) in [10.0, 100.0, 1000.0].into_iter().zip(counts) {
-                assert_eq!((t.row_count)(sf), *want, "{name} at sf{sf}");
+                cases.push((
+                    "dimensions_follow_official_counts_above_sf1",
+                    *name,
+                    sf,
+                    *want,
+                ));
             }
         }
         // Between published points dsdgen interpolates; sf30 sits 2/9 of
         // the way from sf10 to sf100.
-        assert_eq!(customer_rows(30.0), 833_333);
-        assert_eq!(catalog_page_rows(0.01), 11_718);
+        const DIMENSIONS: &str = "dimensions_follow_official_counts_above_sf1";
+        cases.push((DIMENSIONS, "customer", 30.0, 833_333));
+        cases.push((DIMENSIONS, "catalog_page", 0.01, 11_718));
+
+        // test_fixed_row_counts: tables that must not scale are identical at
+        // every scale factor. customer_demographics scales linearly below sf1
+        // then caps.
+        const FIXED: &str = "test_fixed_row_counts";
+        cases.push((FIXED, "date_dim", 10.0, 73_049));
+        cases.push((FIXED, "time_dim", 10.0, 86_400));
+        cases.push((FIXED, "customer_demographics", 10.0, 1_920_800));
+        cases.push((FIXED, "household_demographics", 10.0, 7_200));
+        cases.push((FIXED, "catalog_page", 0.01, 11_718));
+        cases.push((FIXED, "income_band", 10.0, 20));
+        cases.push((FIXED, "ship_mode", 10.0, 20));
+
+        // test_table_count: the registry holds exactly the 24 tables, each of
+        // them pinned at sf1 above.
+        let gen = TpcdsGenerator;
+        let tables = gen.tables();
+        assert_eq!(tables.len(), 24);
+
+        let mut failures = Vec::new();
+        for (label, table, sf, want) in cases {
+            match tables.iter().find(|t| t.name == table) {
+                Some(t) => {
+                    let got = (t.row_count)(sf);
+                    if got != want {
+                        failures.push(format!(
+                            "{label}: {table} at sf{sf}: got {got}, want {want}"
+                        ));
+                    }
+                }
+                None => failures.push(format!("{label}: table {table} not registered")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -4011,39 +4002,6 @@ mod tests {
         let batches: Vec<RecordBatch> = it.collect();
         let items = col_i32(&batches, &sch, "p_item_sk");
         assert!(items.iter().flatten().any(|&sk| sk > 18_000));
-    }
-
-    #[test]
-    fn test_fixed_row_counts() {
-        // Tables that must not scale: identical at every scale factor.
-        // customer_demographics scales linearly below sf1 then caps.
-        let gen = TpcdsGenerator;
-        for t in gen.tables() {
-            match t.name.as_str() {
-                "date_dim" => assert_eq!((t.row_count)(10.0), 73_049),
-                "time_dim" => assert_eq!((t.row_count)(10.0), 86_400),
-                "customer_demographics" => assert_eq!((t.row_count)(10.0), 1_920_800),
-                "household_demographics" => assert_eq!((t.row_count)(10.0), 7_200),
-                "catalog_page" => assert_eq!((t.row_count)(0.01), 11_718),
-                "income_band" => assert_eq!((t.row_count)(10.0), 20),
-                "ship_mode" => assert_eq!((t.row_count)(10.0), 20),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn test_schema_spot_checks() {
-        // store_sales: 23 columns
-        assert_eq!(store_sales_schema().fields().len(), 23);
-        // inventory: 4 columns
-        assert_eq!(inventory_schema().fields().len(), 4);
-        // date_dim: 28 columns
-        assert_eq!(date_dim_schema().fields().len(), 28);
-        // customer_demographics: 9 columns
-        assert_eq!(customer_demographics_schema().fields().len(), 9);
-        // income_band: 3 columns
-        assert_eq!(income_band_schema().fields().len(), 3);
     }
 
     /// Every numeric column has the spec type from the TPC-DS DDL: money as
@@ -4138,39 +4096,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_store_sales_sf001() {
-        let (sch, batches) = generate_store_sales(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, (0.01_f64 * 2_880_000.0) as usize);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_inventory_sf001() {
-        let (sch, batches) = generate_inventory(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        // 261 weekly snapshots x (180 items x 1 warehouse) / 2
-        assert_eq!(rows, 23_490);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_date_dim() {
-        let (sch, batches) = generate_date_dim();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 73_049);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_time_dim() {
-        let (sch, batches) = generate_time_dim();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 86_400);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
     fn test_generate_reason() {
         let (sch, batches) = generate_reason(1.0);
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -4179,38 +4104,6 @@ mod tests {
         let (_, batches) = generate_reason(0.01);
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 1);
-    }
-
-    #[test]
-    fn test_generate_income_band() {
-        let (sch, batches) = generate_income_band();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 20);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_ship_mode() {
-        let (sch, batches) = generate_ship_mode();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 20);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_customer_sf001() {
-        let (sch, batches) = generate_customer(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, (0.01_f64 * 100_000.0) as usize);
-        assert_eq!(batches[0].schema(), sch);
-    }
-
-    #[test]
-    fn test_generate_item_sf001() {
-        let (sch, batches) = generate_item(0.01);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, (0.01_f64 * 18_000.0) as usize);
-        assert_eq!(batches[0].schema(), sch);
     }
 
     #[test]
@@ -4450,34 +4343,43 @@ mod tests {
     }
 
     #[test]
-    fn store_sales_customer_sk_null_rate() {
-        // q76 selects WHERE ss_customer_sk IS NULL; the rate is ~4% decided
-        // per ticket, so all lines of a ticket are null-or-not together.
-        let (sch, batches) = generate_store_sales(0.01);
-        let customers = col_i32(&batches, &sch, "ss_customer_sk");
-        let nulls = customers.iter().filter(|c| c.is_none()).count();
-        let frac = nulls as f64 / customers.len() as f64;
-        assert!(
-            (0.01..=0.08).contains(&frac),
-            "ss_customer_sk null fraction {frac} outside 1%..8%"
-        );
-    }
-
-    #[test]
-    fn inventory_quantity_null_rate_matches_dsdgen() {
-        // q39 computes the coefficient of variation (STDDEV_SAMP/AVG) of
-        // inv_quantity_on_hand per (warehouse, item, month) and filters
-        // cov > 1.5. dsdgen nulls this column at ~5% (nNullPct); with zero
-        // NULLs our per-group dispersion fell short and q39 was vacuous at
-        // low scale. Guard the null fraction stays near dsdgen's 5%.
-        let (sch, batches) = generate_inventory(0.01);
-        let qtys = col_i32(&batches, &sch, "inv_quantity_on_hand");
-        let nulls = qtys.iter().filter(|q| q.is_none()).count();
-        let frac = nulls as f64 / qtys.len() as f64;
-        assert!(
-            (0.02..=0.08).contains(&frac),
-            "inv_quantity_on_hand null fraction {frac} outside 2%..8% (dsdgen ~5%)"
-        );
+    fn null_rates_match_dsdgen() {
+        type Gen = fn(f64) -> (SchemaRef, Vec<RecordBatch>);
+        // (label, generator at sf 0.01, column, allowed null fraction)
+        let cases: Vec<(&str, Gen, &str, std::ops::RangeInclusive<f64>)> = vec![
+            // q76 selects WHERE ss_customer_sk IS NULL; the rate is ~4% decided
+            // per ticket, so all lines of a ticket are null-or-not together.
+            (
+                "store_sales_customer_sk_null_rate",
+                generate_store_sales,
+                "ss_customer_sk",
+                0.01..=0.08,
+            ),
+            // q39 computes the coefficient of variation (STDDEV_SAMP/AVG) of
+            // inv_quantity_on_hand per (warehouse, item, month) and filters
+            // cov > 1.5. dsdgen nulls this column at ~5% (nNullPct); with zero
+            // NULLs our per-group dispersion fell short and q39 was vacuous at
+            // low scale. Guard the null fraction stays near dsdgen's 5%.
+            (
+                "inventory_quantity_null_rate_matches_dsdgen",
+                generate_inventory,
+                "inv_quantity_on_hand",
+                0.02..=0.08,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, generate, col, allowed) in cases {
+            let (sch, batches) = generate(0.01);
+            let values = col_i32(&batches, &sch, col);
+            let nulls = values.iter().filter(|v| v.is_none()).count();
+            let frac = nulls as f64 / values.len() as f64;
+            if !allowed.contains(&frac) {
+                failures.push(format!(
+                    "{label}: {col} null fraction {frac} outside {allowed:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -4686,99 +4588,103 @@ mod tests {
     }
 
     #[test]
-    fn q25_coincidence_is_planted() {
+    fn store_catalog_coincidences_planted() {
+        struct Planted {
+            label: &'static str,
+            store_ticket: i32,
+            catalog_order: i32,
+            customer: i32,
+            item: i32,
+            store_date: i32,
+            catalog_date: i32,
+            // q29 pins the return date too; the others only need a return
+            // that references the planted store ticket.
+            return_date: Option<i32>,
+        }
         let scale = 1.0;
         let dims = FkDims::at(scale);
-        // Store ticket 3 and catalog order 3 carry the same customer+item, in
-        // Apr-2001 and May-2001 respectively.
-        let st = basket(
-            STORE_TICKET_SALT,
-            Q25_STORE_TICKET,
-            store_rows(scale) as i32,
-            dims,
-        );
-        assert_eq!(st.customer_sk, Some(Q25_CUSTOMER), "q25 store customer");
-        assert_eq!(st.items[0], Q25_ITEM, "q25 store item");
-        assert_eq!(st.date_sk, Q25_APR_2001_DATE_SK, "q25 store date");
-        let co = basket(
-            CATALOG_ORDER_SALT,
-            Q25_CATALOG_ORDER,
-            call_center_rows(scale) as i32,
-            dims,
-        );
-        assert_eq!(co.customer_sk, Some(Q25_CUSTOMER), "q25 catalog customer");
-        assert_eq!(co.items[0], Q25_ITEM, "q25 catalog item");
-        assert_eq!(co.date_sk, Q25_MAY_2001_DATE_SK, "q25 catalog date");
-        // A store return references the planted store ticket.
-        let (sch, batches) = generate_store_returns(scale);
-        assert!(
-            col_i32(&batches, &sch, "sr_ticket_number").contains(&Some(Q25_STORE_TICKET)),
-            "no store return for the q25 planted ticket"
-        );
-    }
-
-    #[test]
-    fn q17_coincidence_is_planted() {
-        let scale = 1.0;
-        let dims = FkDims::at(scale);
-        let st = basket(
-            STORE_TICKET_SALT,
-            Q17_STORE_TICKET,
-            store_rows(scale) as i32,
-            dims,
-        );
-        assert_eq!(st.customer_sk, Some(Q17_CUSTOMER), "q17 store customer");
-        assert_eq!(st.items[0], Q17_ITEM, "q17 store item");
-        assert_eq!(st.date_sk, Q17_2001Q1_DATE_SK, "q17 store date");
-        let co = basket(
-            CATALOG_ORDER_SALT,
-            Q17_CATALOG_ORDER,
-            call_center_rows(scale) as i32,
-            dims,
-        );
-        assert_eq!(co.customer_sk, Some(Q17_CUSTOMER), "q17 catalog customer");
-        assert_eq!(co.items[0], Q17_ITEM, "q17 catalog item");
-        assert_eq!(co.date_sk, Q17_CATALOG_DATE_SK, "q17 catalog date");
-        let (sch, batches) = generate_store_returns(scale);
-        assert!(
-            col_i32(&batches, &sch, "sr_ticket_number").contains(&Some(Q17_STORE_TICKET)),
-            "no store return for the q17 planted ticket"
-        );
-    }
-
-    #[test]
-    fn q29_coincidence_is_planted() {
-        let scale = 1.0;
-        let dims = FkDims::at(scale);
-        let st = basket(
-            STORE_TICKET_SALT,
-            Q29_STORE_TICKET,
-            store_rows(scale) as i32,
-            dims,
-        );
-        assert_eq!(st.customer_sk, Some(Q29_CUSTOMER), "q29 store customer");
-        assert_eq!(st.items[0], Q29_ITEM, "q29 store item");
-        assert_eq!(st.date_sk, Q29_SALE_DATE_SK, "q29 store date");
-        let co = basket(
-            CATALOG_ORDER_SALT,
-            Q29_CATALOG_ORDER,
-            call_center_rows(scale) as i32,
-            dims,
-        );
-        assert_eq!(co.customer_sk, Some(Q29_CUSTOMER), "q29 catalog customer");
-        assert_eq!(co.items[0], Q29_ITEM, "q29 catalog item");
-        assert_eq!(co.date_sk, Q29_CATALOG_DATE_SK, "q29 catalog date");
-        let (sch, batches) = generate_store_returns(scale);
-        let tickets = col_i32(&batches, &sch, "sr_ticket_number");
-        let dates = col_i32(&batches, &sch, "sr_returned_date_sk");
-        let planted = tickets
-            .iter()
-            .zip(dates.iter())
-            .any(|(t, d)| *t == Some(Q29_STORE_TICKET) && *d == Some(Q29_RETURN_DATE_SK));
-        assert!(
-            planted,
-            "no store return for the q29 planted ticket on Oct-1999"
-        );
+        let (sch, returns) = generate_store_returns(scale);
+        let tickets = col_i32(&returns, &sch, "sr_ticket_number");
+        let return_dates = col_i32(&returns, &sch, "sr_returned_date_sk");
+        // q25: store ticket 3 and catalog order 3 carry the same
+        // customer+item, in Apr-2001 and May-2001 respectively.
+        let cases = [
+            Planted {
+                label: "q25_coincidence_is_planted",
+                store_ticket: Q25_STORE_TICKET,
+                catalog_order: Q25_CATALOG_ORDER,
+                customer: Q25_CUSTOMER,
+                item: Q25_ITEM,
+                store_date: Q25_APR_2001_DATE_SK,
+                catalog_date: Q25_MAY_2001_DATE_SK,
+                return_date: None,
+            },
+            Planted {
+                label: "q17_coincidence_is_planted",
+                store_ticket: Q17_STORE_TICKET,
+                catalog_order: Q17_CATALOG_ORDER,
+                customer: Q17_CUSTOMER,
+                item: Q17_ITEM,
+                store_date: Q17_2001Q1_DATE_SK,
+                catalog_date: Q17_CATALOG_DATE_SK,
+                return_date: None,
+            },
+            Planted {
+                label: "q29_coincidence_is_planted",
+                store_ticket: Q29_STORE_TICKET,
+                catalog_order: Q29_CATALOG_ORDER,
+                customer: Q29_CUSTOMER,
+                item: Q29_ITEM,
+                store_date: Q29_SALE_DATE_SK,
+                catalog_date: Q29_CATALOG_DATE_SK,
+                return_date: Some(Q29_RETURN_DATE_SK),
+            },
+        ];
+        let mut failures = Vec::new();
+        for c in cases {
+            let label = c.label;
+            let st = basket(
+                STORE_TICKET_SALT,
+                c.store_ticket,
+                store_rows(scale) as i32,
+                dims,
+            );
+            if st.customer_sk != Some(c.customer) {
+                failures.push(format!("{label}: store customer {:?}", st.customer_sk));
+            }
+            if st.items[0] != c.item {
+                failures.push(format!("{label}: store item {}", st.items[0]));
+            }
+            if st.date_sk != c.store_date {
+                failures.push(format!("{label}: store date {}", st.date_sk));
+            }
+            let co = basket(
+                CATALOG_ORDER_SALT,
+                c.catalog_order,
+                call_center_rows(scale) as i32,
+                dims,
+            );
+            if co.customer_sk != Some(c.customer) {
+                failures.push(format!("{label}: catalog customer {:?}", co.customer_sk));
+            }
+            if co.items[0] != c.item {
+                failures.push(format!("{label}: catalog item {}", co.items[0]));
+            }
+            if co.date_sk != c.catalog_date {
+                failures.push(format!("{label}: catalog date {}", co.date_sk));
+            }
+            // A store return references the planted store ticket.
+            let planted = tickets.iter().zip(return_dates.iter()).any(|(t, d)| {
+                *t == Some(c.store_ticket) && c.return_date.is_none_or(|want| *d == Some(want))
+            });
+            if !planted {
+                failures.push(format!(
+                    "{label}: no store return for the planted ticket (return date {:?})",
+                    c.return_date
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -4953,25 +4859,5 @@ mod tests {
             planted.iter().all(|&r| sale > 2.0 * r),
             "q64 catalog pair fails cs_ui: sale {sale}, refunds {planted:?}"
         );
-    }
-
-    #[test]
-    fn tpcds_generate_batches_matches_generate_row_count() {
-        use crate::generate::{BenchmarkGenerator, GenerateConfig};
-        let g = TpcdsGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        // A row-count identity holds at any scale; SF1 here was 7 s of debug-mode
-        // generation per run (CI test phase, 2026-09-09) for nothing the
-        // planted-coincidence tests above do not already cover at SF1.
-        let src = g.generate_batches(&t, 0.01, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

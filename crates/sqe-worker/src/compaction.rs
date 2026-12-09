@@ -937,53 +937,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_pinned_table_rejects_snapshot_mismatch() {
-        let table = local_table_with_snapshot(555);
-        let request = sample_request(vec!["s3://bucket/data/f1.parquet".to_string()], 999);
-        let ctx = SessionContext::new();
-        let err = compact_pinned_table(
-            &ctx,
-            table,
-            &request,
-            None,
-            new_upload_tracker(),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("snapshot mismatch"),
-            "error must name the mismatch: {msg}"
-        );
-        assert!(
-            msg.contains("999") && msg.contains("555"),
-            "error must cite both ids: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn compact_pinned_table_accepts_matching_snapshot_then_fails_later() {
-        // A matching snapshot id must pass the guard; the call still fails
-        // downstream because the manifest list is a placeholder path, but
-        // the error must NOT be the snapshot-mismatch error.
-        let table = local_table_with_snapshot(555);
-        let request = sample_request(vec!["s3://bucket/data/f1.parquet".to_string()], 555);
-        let ctx = SessionContext::new();
-        let err = compact_pinned_table(
-            &ctx,
-            table,
-            &request,
-            None,
-            new_upload_tracker(),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            !err.to_string().contains("snapshot mismatch"),
-            "matching snapshot must pass the pin guard: {err}"
-        );
+    async fn compact_pinned_table_snapshot_pin_table() {
+        // (label, table snapshot id, request snapshot id, expect a mismatch error)
+        let cases: [(&str, i64, i64, bool); 2] = [
+            (
+                "compact_pinned_table_rejects_snapshot_mismatch",
+                555,
+                999,
+                true,
+            ),
+            // A matching snapshot id must pass the guard; the call still fails
+            // downstream because the manifest list is a placeholder path, but
+            // the error must NOT be the snapshot-mismatch error.
+            (
+                "compact_pinned_table_accepts_matching_snapshot_then_fails_later",
+                555,
+                555,
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, table_snap, request_snap, mismatch) in cases {
+            let table = local_table_with_snapshot(table_snap);
+            let request = sample_request(
+                vec!["s3://bucket/data/f1.parquet".to_string()],
+                request_snap,
+            );
+            let ctx = SessionContext::new();
+            let err = compact_pinned_table(
+                &ctx,
+                table,
+                &request,
+                None,
+                new_upload_tracker(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string();
+            if mismatch {
+                if !msg.contains("snapshot mismatch") {
+                    failures.push(format!("{label}: error must name the mismatch: {msg}"));
+                }
+                if !(msg.contains("999") && msg.contains("555")) {
+                    failures.push(format!("{label}: error must cite both ids: {msg}"));
+                }
+            } else if msg.contains("snapshot mismatch") {
+                failures.push(format!(
+                    "{label}: matching snapshot must pass the pin guard: {msg}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---- finding 608: cancellation + orphan cleanup --------------------

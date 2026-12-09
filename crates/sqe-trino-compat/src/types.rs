@@ -11,112 +11,150 @@ mod tests {
     use arrow_schema::DataType;
 
     #[test]
-    fn test_arrow_to_trino_type_basic() {
-        assert_eq!(
-            arrow_to_trino_type(&sqe_core::variant::storage_type()),
-            "json"
-        );
-        assert_eq!(arrow_to_trino_type(&DataType::Int64), "bigint");
-        assert_eq!(arrow_to_trino_type(&DataType::Utf8), "varchar");
-        assert_eq!(arrow_to_trino_type(&DataType::Boolean), "boolean");
-        assert_eq!(arrow_to_trino_type(&DataType::Float64), "double");
-        assert_eq!(arrow_to_trino_type(&DataType::Int32), "integer");
-    }
-
-    #[test]
-    fn test_arrow_to_trino_type_timestamp() {
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Timestamp(
-                arrow_schema::TimeUnit::Microsecond,
-                None
-            )),
-            "timestamp(6)"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Timestamp(
-                arrow_schema::TimeUnit::Microsecond,
-                Some("UTC".into())
-            )),
-            "timestamp(6) with time zone"
-        );
-        for (unit, label) in [
-            (arrow_schema::TimeUnit::Second, "timestamp(0)"),
-            (arrow_schema::TimeUnit::Millisecond, "timestamp(3)"),
-            (arrow_schema::TimeUnit::Nanosecond, "timestamp(9)"),
-        ] {
-            assert_eq!(arrow_to_trino_type(&DataType::Timestamp(unit, None)), label);
-        }
-    }
-
-    #[test]
-    fn test_arrow_to_trino_type_decimal() {
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Decimal128(18, 2)),
-            "decimal(18,2)"
-        );
-    }
-
-    #[test]
-    fn test_uint64_maps_to_bigint() {
-        // count(*) / row_number() produce UInt64; Trino types those as bigint. (#4)
-        assert_eq!(arrow_to_trino_type(&DataType::UInt64), "bigint");
-    }
-
-    #[test]
-    fn test_arrow_to_trino_type_extended() {
+    fn arrow_to_trino_type_table() {
+        use arrow_schema::{Field, IntervalUnit, TimeUnit};
         use std::sync::Arc;
-        assert_eq!(arrow_to_trino_type(&DataType::Utf8View), "varchar");
-        assert_eq!(arrow_to_trino_type(&DataType::BinaryView), "varbinary");
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Time32(arrow_schema::TimeUnit::Millisecond)),
-            "time"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Time64(arrow_schema::TimeUnit::Microsecond)),
-            "time"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Duration(arrow_schema::TimeUnit::Microsecond)),
-            "interval day to second"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Interval(arrow_schema::IntervalUnit::YearMonth)),
-            "interval year to month"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Interval(arrow_schema::IntervalUnit::DayTime)),
-            "interval day to second"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::FixedSizeBinary(16)),
-            "varbinary"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::List(Arc::new(arrow_schema::Field::new(
-                "item",
+        // (label, arrow type, trino type)
+        let cases: Vec<(&str, DataType, &str)> = vec![
+            (
+                "test_arrow_to_trino_type_basic/variant",
+                sqe_core::variant::storage_type(),
+                "json",
+            ),
+            (
+                "test_arrow_to_trino_type_basic/int64",
+                DataType::Int64,
+                "bigint",
+            ),
+            (
+                "test_arrow_to_trino_type_basic/utf8",
+                DataType::Utf8,
+                "varchar",
+            ),
+            (
+                "test_arrow_to_trino_type_basic/boolean",
+                DataType::Boolean,
+                "boolean",
+            ),
+            (
+                "test_arrow_to_trino_type_basic/float64",
+                DataType::Float64,
+                "double",
+            ),
+            (
+                "test_arrow_to_trino_type_basic/int32",
                 DataType::Int32,
-                true
-            )))),
-            "array(integer)"
-        );
-        assert_eq!(
-            arrow_to_trino_type(&DataType::Map(
-                Arc::new(arrow_schema::Field::new(
-                    "entries",
-                    DataType::Struct(
-                        vec![
-                            arrow_schema::Field::new("key", DataType::Utf8, false),
-                            arrow_schema::Field::new("value", DataType::Int64, true)
-                        ]
-                        .into()
-                    ),
-                    false
-                )),
-                false
-            )),
-            "map(varchar,bigint)"
-        );
-        assert_eq!(arrow_to_trino_type(&DataType::Null), "unknown");
+                "integer",
+            ),
+            (
+                "test_arrow_to_trino_type_timestamp/us",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                "timestamp(6)",
+            ),
+            (
+                "test_arrow_to_trino_type_timestamp/us_tz",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                "timestamp(6) with time zone",
+            ),
+            (
+                "test_arrow_to_trino_type_timestamp/second",
+                DataType::Timestamp(TimeUnit::Second, None),
+                "timestamp(0)",
+            ),
+            (
+                "test_arrow_to_trino_type_timestamp/millisecond",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                "timestamp(3)",
+            ),
+            (
+                "test_arrow_to_trino_type_timestamp/nanosecond",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                "timestamp(9)",
+            ),
+            (
+                "test_arrow_to_trino_type_decimal",
+                DataType::Decimal128(18, 2),
+                "decimal(18,2)",
+            ),
+            // count(*) / row_number() produce UInt64; Trino types those as bigint. (#4)
+            ("test_uint64_maps_to_bigint", DataType::UInt64, "bigint"),
+            (
+                "test_arrow_to_trino_type_extended/utf8view",
+                DataType::Utf8View,
+                "varchar",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/binaryview",
+                DataType::BinaryView,
+                "varbinary",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/time32",
+                DataType::Time32(TimeUnit::Millisecond),
+                "time",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/time64",
+                DataType::Time64(TimeUnit::Microsecond),
+                "time",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/duration",
+                DataType::Duration(TimeUnit::Microsecond),
+                "interval day to second",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/interval_year_month",
+                DataType::Interval(IntervalUnit::YearMonth),
+                "interval year to month",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/interval_day_time",
+                DataType::Interval(IntervalUnit::DayTime),
+                "interval day to second",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/fixed_size_binary",
+                DataType::FixedSizeBinary(16),
+                "varbinary",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/list",
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                "array(integer)",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/map",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Field::new("key", DataType::Utf8, false),
+                                Field::new("value", DataType::Int64, true),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                "map(varchar,bigint)",
+            ),
+            (
+                "test_arrow_to_trino_type_extended/null",
+                DataType::Null,
+                "unknown",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, dt, want) in cases {
+            let got = arrow_to_trino_type(&dt);
+            if got != want {
+                failures.push(format!("{label}: {dt:?} -> {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Every scalar (non-nested) Arrow type SQE can put in a result.

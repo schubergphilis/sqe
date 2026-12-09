@@ -125,11 +125,59 @@ mod tests {
     use super::*;
     use sqlparser::ast::Ident;
 
+    /// An `ObjectName` made of unquoted `parts`.
+    fn name(parts: &[&str]) -> ObjectName {
+        ObjectName::from(parts.iter().map(|p| Ident::new(*p)).collect::<Vec<_>>())
+    }
+
     #[test]
-    fn fold_unquoted_ident_folds_ascii_letters_only() {
-        // `SELECT ÉTAT` resolves `État`, so that is the name to store.
-        assert_eq!(fold_unquoted_ident(&Ident::new("ÉTAT")), "État");
-        assert_eq!(fold_unquoted_ident(&Ident::new("STRASSE_Ä")), "strasse_Ä");
+    fn fold_unquoted_ident_table() {
+        // (label, ident, stored name)
+        let cases: Vec<(&str, Ident, &str)> = vec![
+            // `SELECT ÉTAT` resolves `État`, so that is the name to store.
+            (
+                "fold_unquoted_ident_folds_ascii_letters_only/etat",
+                Ident::new("ÉTAT"),
+                "État",
+            ),
+            (
+                "fold_unquoted_ident_folds_ascii_letters_only/strasse",
+                Ident::new("STRASSE_Ä"),
+                "strasse_Ä",
+            ),
+            // Unquoted -> lowercase (matches Trino + DataFusion query-side
+            // folding).
+            (
+                "fold_unquoted_ident_folds_unquoted_preserves_quoted/mixed",
+                Ident::new("testInteger"),
+                "testinteger",
+            ),
+            (
+                "fold_unquoted_ident_folds_unquoted_preserves_quoted/upper",
+                Ident::new("ALREADYUP"),
+                "alreadyup",
+            ),
+            // Already lowercase is unchanged.
+            (
+                "fold_unquoted_ident_folds_unquoted_preserves_quoted/lower",
+                Ident::new("plain"),
+                "plain",
+            ),
+            // Double-quoted -> case preserved.
+            (
+                "fold_unquoted_ident_folds_unquoted_preserves_quoted/quoted",
+                Ident::with_quote('"', "KeepMe"),
+                "KeepMe",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, ident, want) in cases {
+            let got = fold_unquoted_ident(&ident);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     proptest::proptest! {
@@ -151,128 +199,115 @@ mod tests {
     }
 
     #[test]
-    fn fold_unquoted_ident_folds_unquoted_preserves_quoted() {
-        // Unquoted -> lowercase (matches Trino + DataFusion query-side folding).
-        assert_eq!(
-            fold_unquoted_ident(&Ident::new("testInteger")),
-            "testinteger"
-        );
-        assert_eq!(fold_unquoted_ident(&Ident::new("ALREADYUP")), "alreadyup");
-        // Already lowercase is unchanged.
-        assert_eq!(fold_unquoted_ident(&Ident::new("plain")), "plain");
-        // Double-quoted -> case preserved.
-        assert_eq!(
-            fold_unquoted_ident(&Ident::with_quote('"', "KeepMe")),
-            "KeepMe"
-        );
+    fn parse_table_ref_table() {
+        // (label, parts, expected (namespace, table); None = error)
+        let cases: [(&str, &[&str], Option<(&str, &str)>); 5] = [
+            (
+                "test_parse_table_ref_one_part",
+                &["my_table"],
+                Some(("default", "my_table")),
+            ),
+            (
+                "test_parse_table_ref_two_parts",
+                &["my_schema", "my_table"],
+                Some(("my_schema", "my_table")),
+            ),
+            (
+                "test_parse_table_ref_three_parts",
+                &["my_catalog", "my_schema", "my_table"],
+                Some(("my_schema", "my_table")),
+            ),
+            ("test_parse_table_ref_empty_is_error", &[], None),
+            (
+                "test_parse_table_ref_four_parts_is_error",
+                &["a", "b", "c", "d"],
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, parts, want) in cases {
+            match (parse_table_ref(&name(parts)), want) {
+                (Ok(ident), Some((namespace, table))) => {
+                    if ident.namespace() != &NamespaceIdent::new(namespace.to_string())
+                        || ident.name() != table
+                    {
+                        failures.push(format!(
+                            "{label}: got {:?}.{}, want {namespace}.{table}",
+                            ident.namespace(),
+                            ident.name()
+                        ));
+                    }
+                }
+                (Err(_), None) => {}
+                (got, want) => failures.push(format!("{label}: got {got:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn test_parse_table_ref_one_part() {
-        let name = ObjectName::from(vec![Ident::new("my_table")]);
-        let ident = parse_table_ref(&name).unwrap();
-        assert_eq!(
-            ident.namespace(),
-            &NamespaceIdent::new("default".to_string())
-        );
-        assert_eq!(ident.name(), "my_table");
-    }
-
-    #[test]
-    fn test_parse_table_ref_two_parts() {
-        let name = ObjectName::from(vec![Ident::new("my_schema"), Ident::new("my_table")]);
-        let ident = parse_table_ref(&name).unwrap();
-        assert_eq!(
-            ident.namespace(),
-            &NamespaceIdent::new("my_schema".to_string())
-        );
-        assert_eq!(ident.name(), "my_table");
-    }
-
-    #[test]
-    fn test_parse_table_ref_three_parts() {
-        let name = ObjectName::from(vec![
-            Ident::new("my_catalog"),
-            Ident::new("my_schema"),
-            Ident::new("my_table"),
-        ]);
-        let ident = parse_table_ref(&name).unwrap();
-        assert_eq!(
-            ident.namespace(),
-            &NamespaceIdent::new("my_schema".to_string())
-        );
-        assert_eq!(ident.name(), "my_table");
-    }
-
-    #[test]
-    fn test_parse_table_ref_empty_is_error() {
-        let name = ObjectName::from(vec![] as Vec<Ident>);
-        assert!(parse_table_ref(&name).is_err());
-    }
-
-    #[test]
-    fn test_parse_table_ref_four_parts_is_error() {
-        let name = ObjectName::from(vec![
-            Ident::new("a"),
-            Ident::new("b"),
-            Ident::new("c"),
-            Ident::new("d"),
-        ]);
-        assert!(parse_table_ref(&name).is_err());
-    }
-
-    #[test]
-    fn test_catalog_qualifier_one_part_is_none() {
-        let name = ObjectName::from(vec![Ident::new("my_table")]);
-        assert_eq!(catalog_qualifier(&name), None);
-    }
-
-    #[test]
-    fn test_catalog_qualifier_two_parts_is_none() {
-        let name = ObjectName::from(vec![Ident::new("my_schema"), Ident::new("my_table")]);
-        assert_eq!(catalog_qualifier(&name), None);
-    }
-
-    #[test]
-    fn test_catalog_qualifier_three_parts_returns_catalog() {
-        let name = ObjectName::from(vec![
-            Ident::new("team_a_data"),
-            Ident::new("public"),
-            Ident::new("events"),
-        ]);
-        assert_eq!(catalog_qualifier(&name), Some("team_a_data".to_string()));
-    }
-
-    #[test]
-    fn test_catalog_qualifier_four_parts_is_none() {
-        let name = ObjectName::from(vec![
-            Ident::new("a"),
-            Ident::new("b"),
-            Ident::new("c"),
-            Ident::new("d"),
-        ]);
-        assert_eq!(catalog_qualifier(&name), None);
+    fn catalog_qualifier_table() {
+        // (label, parts, expected catalog)
+        let cases: [(&str, &[&str], Option<&str>); 4] = [
+            (
+                "test_catalog_qualifier_one_part_is_none",
+                &["my_table"],
+                None,
+            ),
+            (
+                "test_catalog_qualifier_two_parts_is_none",
+                &["my_schema", "my_table"],
+                None,
+            ),
+            (
+                "test_catalog_qualifier_three_parts_returns_catalog",
+                &["team_a_data", "public", "events"],
+                Some("team_a_data"),
+            ),
+            (
+                "test_catalog_qualifier_four_parts_is_none",
+                &["a", "b", "c", "d"],
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, parts, want) in cases {
+            let got = catalog_qualifier(&name(parts));
+            if got.as_deref() != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ─── schema_catalog_qualifier: 2-part catalog.schema ──────────────
     #[test]
-    fn test_schema_catalog_qualifier_one_part_is_none() {
-        let name = ObjectName::from(vec![Ident::new("dev_raw")]);
-        assert_eq!(schema_catalog_qualifier(&name), None);
-    }
-
-    #[test]
-    fn test_schema_catalog_qualifier_two_parts_returns_catalog() {
-        let name = ObjectName::from(vec![Ident::new("ws_team_a"), Ident::new("dev_raw")]);
-        assert_eq!(
-            schema_catalog_qualifier(&name),
-            Some("ws_team_a".to_string())
-        );
-    }
-
-    #[test]
-    fn test_schema_catalog_qualifier_three_parts_is_none() {
-        let name = ObjectName::from(vec![Ident::new("a"), Ident::new("b"), Ident::new("c")]);
-        assert_eq!(schema_catalog_qualifier(&name), None);
+    fn schema_catalog_qualifier_table() {
+        // (label, parts, expected catalog)
+        let cases: [(&str, &[&str], Option<&str>); 3] = [
+            (
+                "test_schema_catalog_qualifier_one_part_is_none",
+                &["dev_raw"],
+                None,
+            ),
+            (
+                "test_schema_catalog_qualifier_two_parts_returns_catalog",
+                &["ws_team_a", "dev_raw"],
+                Some("ws_team_a"),
+            ),
+            (
+                "test_schema_catalog_qualifier_three_parts_is_none",
+                &["a", "b", "c"],
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, parts, want) in cases {
+            let got = schema_catalog_qualifier(&name(parts));
+            if got.as_deref() != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

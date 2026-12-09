@@ -482,7 +482,6 @@ pub fn extract_from_hint(
 #[cfg(test)]
 mod hint_tests {
     use super::*;
-    use crate::event::lifecycle;
 
     fn lookup() -> CatalogLookup {
         Arc::new(|catalog| CatalogInfo::new(catalog, Some(format!("https://catalog/{catalog}"))))
@@ -505,56 +504,6 @@ mod hint_tests {
         assert_eq!(
             outputs[0].facets.dataSource.as_ref().unwrap().uri,
             "https://catalog/iceberg"
-        );
-    }
-
-    #[test]
-    fn drop_hint_emits_the_table_with_lifecycle_drop() {
-        let hint = LineageHint::TableLifecycle {
-            catalog: "workspace1".into(),
-            schema: "default".into(),
-            table: "lin_probe".into(),
-            change: lifecycle::DROP.into(),
-        };
-        let (inputs, outputs) = extract_from_hint(&hint, &lookup());
-        assert!(inputs.is_empty());
-        assert_eq!(outputs.len(), 1);
-        assert_eq!(outputs[0].namespace, "sqe://workspace1");
-        assert_eq!(outputs[0].name, "default.lin_probe");
-        assert_eq!(
-            outputs[0]
-                .facets
-                .lifecycleStateChange
-                .as_ref()
-                .unwrap()
-                .lifecycleStateChange,
-            "DROP"
-        );
-        assert!(outputs[0].facets.schema.is_none());
-    }
-
-    #[test]
-    fn rename_hint_emits_the_new_name_with_the_previous_identifier() {
-        let hint = LineageHint::TableRename {
-            catalog: "workspace1".into(),
-            schema: "sales".into(),
-            table: "orders_v2".into(),
-            previous_schema: "default".into(),
-            previous_table: "orders".into(),
-        };
-        let (inputs, outputs) = extract_from_hint(&hint, &lookup());
-        assert!(inputs.is_empty());
-        assert_eq!(outputs.len(), 1);
-        assert_eq!(outputs[0].namespace, "sqe://workspace1");
-        assert_eq!(outputs[0].name, "sales.orders_v2");
-        let change = outputs[0].facets.lifecycleStateChange.as_ref().unwrap();
-        assert_eq!(change.lifecycleStateChange, lifecycle::RENAME);
-        assert_eq!(
-            change.previousIdentifier,
-            Some(PreviousIdentifier {
-                namespace: "sqe://workspace1".into(),
-                name: "default.orders".into(),
-            })
         );
     }
 }

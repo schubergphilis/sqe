@@ -330,27 +330,95 @@ mod tests {
 
     // ── type mapping (ground truth from the live stack discriminator) ──────
     #[test]
-    fn maps_known_arrow_display_strings() {
+    fn arrow_display_to_trino_type_table() {
+        // (label, arrow display string, trino type)
         let cases = [
-            ("Boolean", "boolean"),
-            ("Int8", "tinyint"),
-            ("Int16", "smallint"),
-            ("Int32", "integer"),
-            ("Int64", "bigint"),
-            ("Float32", "real"),
-            ("Float64", "double"),
-            ("Utf8", "varchar"),
-            ("LargeUtf8", "varchar"),
-            ("Date32", "date"),
-            ("LargeBinary", "varbinary"),
-            ("Decimal128(10, 2)", "decimal(10,2)"),
-            ("Time64(µs)", "time"),
-            ("Timestamp(µs)", "timestamp(6)"),
-            ("Timestamp(µs, \"+00:00\")", "timestamp(6) with time zone"),
+            (
+                "maps_known_arrow_display_strings/Boolean",
+                "Boolean",
+                "boolean",
+            ),
+            ("maps_known_arrow_display_strings/Int8", "Int8", "tinyint"),
+            (
+                "maps_known_arrow_display_strings/Int16",
+                "Int16",
+                "smallint",
+            ),
+            ("maps_known_arrow_display_strings/Int32", "Int32", "integer"),
+            ("maps_known_arrow_display_strings/Int64", "Int64", "bigint"),
+            (
+                "maps_known_arrow_display_strings/Float32",
+                "Float32",
+                "real",
+            ),
+            (
+                "maps_known_arrow_display_strings/Float64",
+                "Float64",
+                "double",
+            ),
+            ("maps_known_arrow_display_strings/Utf8", "Utf8", "varchar"),
+            (
+                "maps_known_arrow_display_strings/LargeUtf8",
+                "LargeUtf8",
+                "varchar",
+            ),
+            ("maps_known_arrow_display_strings/Date32", "Date32", "date"),
+            (
+                "maps_known_arrow_display_strings/LargeBinary",
+                "LargeBinary",
+                "varbinary",
+            ),
+            (
+                "maps_known_arrow_display_strings/Decimal128",
+                "Decimal128(10, 2)",
+                "decimal(10,2)",
+            ),
+            (
+                "maps_known_arrow_display_strings/Time64",
+                "Time64(µs)",
+                "time",
+            ),
+            (
+                "maps_known_arrow_display_strings/Timestamp",
+                "Timestamp(µs)",
+                "timestamp(6)",
+            ),
+            (
+                "maps_known_arrow_display_strings/TimestampTz",
+                "Timestamp(µs, \"+00:00\")",
+                "timestamp(6) with time zone",
+            ),
+            (
+                "unknown_type_passes_through",
+                "SomeFutureType",
+                "SomeFutureType",
+            ),
+            (
+                "composite_types_map_to_trino_kinds/variant",
+                r#"Struct("metadata": non-null Binary, "value": non-null Binary)"#,
+                "variant",
+            ),
+            (
+                "composite_types_map_to_trino_kinds/row",
+                r#"Struct("metadata": Utf8, "value": Binary)"#,
+                "row(metadata varchar,value varbinary)",
+            ),
+            (
+                "composite_types_map_to_trino_kinds/row_extra_field",
+                r#"Struct("metadata": Binary, "value": Binary, "x": Int32)"#,
+                "row(metadata varbinary,value varbinary,x integer)",
+            ),
         ];
-        for (input, want) in cases {
-            assert_eq!(arrow_display_to_trino_type(input), want, "input {input}");
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = arrow_display_to_trino_type(input);
+            if got != want {
+                failures.push(format!(
+                    "{label}: input {input}: got {got:?}, want {want:?}"
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// `information_schema` names every type as the wire columns do, read
@@ -405,34 +473,6 @@ mod tests {
         assert_eq!(
             arrow_display_to_trino_type(&nested.to_string()),
             "array(variant)"
-        );
-    }
-
-    #[test]
-    fn unknown_type_passes_through() {
-        assert_eq!(
-            arrow_display_to_trino_type("SomeFutureType"),
-            "SomeFutureType"
-        );
-    }
-
-    #[test]
-    fn composite_types_map_to_trino_kinds() {
-        assert_eq!(
-            arrow_display_to_trino_type(
-                r#"Struct("metadata": non-null Binary, "value": non-null Binary)"#
-            ),
-            "variant"
-        );
-        assert_eq!(
-            arrow_display_to_trino_type(r#"Struct("metadata": Utf8, "value": Binary)"#),
-            "row(metadata varchar,value varbinary)"
-        );
-        assert_eq!(
-            arrow_display_to_trino_type(
-                r#"Struct("metadata": Binary, "value": Binary, "x": Int32)"#
-            ),
-            "row(metadata varbinary,value varbinary,x integer)"
         );
     }
 
@@ -517,41 +557,66 @@ mod tests {
     }
 
     #[test]
-    fn scopes_to_session_catalog_when_set() {
-        let b = tables_batch(
-            &["iceberg", "iceberg", "system", "datafusion"],
-            &["default", "sales", "jdbc", "information_schema"],
+    fn apply_info_schema_compat_scope_table() {
+        // (label, catalogs, schemas, session catalog, kept catalogs, kept schemas
+        // (None = not asserted))
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            Option<&'static str>,
+            &'static [&'static str],
+            Option<&'static [&'static str]>,
         );
-        let out = apply_info_schema_compat(vec![b], Some("iceberg"));
-        assert_eq!(catalog_values(&out[0]), vec!["iceberg", "iceberg"]);
-    }
-
-    #[test]
-    fn drops_internal_catalogs_when_no_session_catalog() {
-        let b = tables_batch(
-            &["iceberg", "system", "datafusion"],
-            &["default", "jdbc", "information_schema"],
-        );
-        let out = apply_info_schema_compat(vec![b], None);
-        assert_eq!(catalog_values(&out[0]), vec!["iceberg"]);
-    }
-
-    #[test]
-    fn keeps_polaris_system_schemas_when_no_session_catalog() {
-        // #901: `system.access` is a Polaris catalog `system`; only SQE's
-        // virtual schemas under `system` are internal.
-        let b = tables_batch(
-            &["system", "system", "system", "datafusion"],
-            &["runtime", "access", "information_schema", "public"],
-        );
-        let out = apply_info_schema_compat(vec![b], None);
-        assert_eq!(catalog_values(&out[0]), vec!["system"]);
-        let schemas = out[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(schemas.value(0), "access");
+        let cases: [Case; 3] = [
+            (
+                "scopes_to_session_catalog_when_set",
+                &["iceberg", "iceberg", "system", "datafusion"],
+                &["default", "sales", "jdbc", "information_schema"],
+                Some("iceberg"),
+                &["iceberg", "iceberg"],
+                None,
+            ),
+            (
+                "drops_internal_catalogs_when_no_session_catalog",
+                &["iceberg", "system", "datafusion"],
+                &["default", "jdbc", "information_schema"],
+                None,
+                &["iceberg"],
+                None,
+            ),
+            // #901: `system.access` is a Polaris catalog `system`; only SQE's
+            // virtual schemas under `system` are internal.
+            (
+                "keeps_polaris_system_schemas_when_no_session_catalog",
+                &["system", "system", "system", "datafusion"],
+                &["runtime", "access", "information_schema", "public"],
+                None,
+                &["system"],
+                Some(&["access"]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, catalogs, schemas, session, want_catalogs, want_schemas) in cases {
+            let b = tables_batch(catalogs, schemas);
+            let out = apply_info_schema_compat(vec![b], session);
+            let got = catalog_values(&out[0]);
+            if got != want_catalogs {
+                failures.push(format!("{label}: catalogs {got:?}, want {want_catalogs:?}"));
+            }
+            if let Some(want) = want_schemas {
+                let col = out[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let got: Vec<&str> = (0..col.len()).map(|i| col.value(i)).collect();
+                if got != want {
+                    failures.push(format!("{label}: schemas {got:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -591,15 +656,72 @@ mod tests {
     }
 
     #[test]
-    fn qualifies_unqualified_information_schema() {
-        let out = qualify(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema='gold'",
-            Some("ws_energy_co"),
-        );
-        assert_eq!(
-            out,
-            "SELECT table_name FROM \"ws_energy_co\".information_schema.tables WHERE table_schema = 'gold'"
-        );
+    fn qualify_exact_output_table() {
+        // (label, sql, session catalog, exact output)
+        let cases: [(&str, &str, Option<&str>, &str); 7] = [
+            (
+                "qualifies_unqualified_information_schema",
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='gold'",
+                Some("ws_energy_co"),
+                "SELECT table_name FROM \"ws_energy_co\".information_schema.tables WHERE table_schema = 'gold'",
+            ),
+            (
+                "leaves_identifier_substring_unchanged",
+                "SELECT * FROM my_information_schema.t",
+                Some("ws_energy_co"),
+                "SELECT * FROM my_information_schema.t",
+            ),
+            (
+                "no_session_catalog_is_noop",
+                "SELECT * FROM information_schema.tables",
+                None,
+                "SELECT * FROM information_schema.tables",
+            ),
+            (
+                "case_insensitive_preserves_original_case",
+                "SELECT * FROM INFORMATION_SCHEMA.TABLES",
+                Some("ws"),
+                "SELECT * FROM \"ws\".INFORMATION_SCHEMA.TABLES",
+            ),
+            // The X-Trino-Catalog header is attacker-controlled. A double-quote
+            // in the value must be doubled so it cannot close the quoted
+            // identifier and inject SQL into the rewritten statement. The raw
+            // breakout sequence `evil".oops` must not appear in the output.
+            (
+                "malicious_session_catalog_cannot_break_out_of_quoted_identifier",
+                "SELECT * FROM information_schema.tables",
+                Some("evil\".oops--"),
+                "SELECT * FROM \"evil\"\".oops--\".information_schema.tables",
+            ),
+            // #630: `"information_schema".tables` names the same relation as the
+            // bare form; the AST pass sees the identifier value, not the quoting.
+            (
+                "quoted_information_schema_identifier_is_qualified_too",
+                "SELECT * FROM \"information_schema\".tables",
+                Some("ws"),
+                "SELECT * FROM \"ws\".\"information_schema\".tables",
+            ),
+            // #630: a leading comment used to defeat prefix detection. It is
+            // dropped when the AST is re-serialized, the documented cost of any
+            // rewrite firing.
+            (
+                "leading_comment_does_not_block_qualification",
+                "-- list tables )\nSELECT * FROM information_schema.tables",
+                Some("ws"),
+                "SELECT * FROM \"ws\".information_schema.tables",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, session, want) in cases {
+            let out = qualify(sql, session);
+            if out != want {
+                failures.push(format!("{label}: got {out:?}, want {want:?}"));
+            }
+            if label.starts_with("malicious") && out.contains("evil\".oops") {
+                failures.push(format!("{label}: breakout present: {out}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -626,41 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn leaves_identifier_substring_unchanged() {
-        let sql = "SELECT * FROM my_information_schema.t";
-        assert_eq!(qualify(sql, Some("ws_energy_co")), sql);
-    }
-
-    #[test]
-    fn no_session_catalog_is_noop() {
-        let sql = "SELECT * FROM information_schema.tables";
-        assert_eq!(qualify(sql, None), sql);
-    }
-
-    #[test]
-    fn case_insensitive_preserves_original_case() {
-        let out = qualify("SELECT * FROM INFORMATION_SCHEMA.TABLES", Some("ws"));
-        assert_eq!(out, "SELECT * FROM \"ws\".INFORMATION_SCHEMA.TABLES");
-    }
-
-    #[test]
-    fn malicious_session_catalog_cannot_break_out_of_quoted_identifier() {
-        // The X-Trino-Catalog header is attacker-controlled. A double-quote in
-        // the value must be doubled so it cannot close the quoted identifier
-        // and inject SQL into the rewritten statement.
-        let out = qualify(
-            "SELECT * FROM information_schema.tables",
-            Some("evil\".oops--"),
-        );
-        assert_eq!(
-            out,
-            "SELECT * FROM \"evil\"\".oops--\".information_schema.tables"
-        );
-        // The raw (un-doubled) breakout sequence must not appear.
-        assert!(!out.contains("evil\".oops"), "breakout present: {out}");
-    }
-
-    #[test]
     fn qualifies_multiple_occurrences() {
         let out = qualify(
             "SELECT * FROM information_schema.tables t JOIN information_schema.columns c ON true",
@@ -672,27 +759,6 @@ mod tests {
     }
 
     // ── Adversarial inputs: comments, quoted identifiers, literals (#630) ──
-
-    #[test]
-    fn quoted_information_schema_identifier_is_qualified_too() {
-        // `"information_schema".tables` names the same relation as the bare
-        // form; the AST pass sees the identifier value, not the quoting, so
-        // it is qualified as well (the text scanner used to skip it).
-        let out = qualify("SELECT * FROM \"information_schema\".tables", Some("ws"));
-        assert_eq!(out, "SELECT * FROM \"ws\".\"information_schema\".tables");
-    }
-
-    #[test]
-    fn leading_comment_does_not_block_qualification() {
-        // A leading comment used to defeat prefix detection. It is dropped
-        // when the AST is re-serialized, which is the documented cost of any
-        // rewrite firing.
-        let out = qualify(
-            "-- list tables )\nSELECT * FROM information_schema.tables",
-            Some("ws"),
-        );
-        assert_eq!(out, "SELECT * FROM \"ws\".information_schema.tables");
-    }
 
     /// Finding 704 acceptance: `'information_schema.tables'` in a WHERE clause
     /// is a value the query compares against, not a relation, and keeps its

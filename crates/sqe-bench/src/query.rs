@@ -502,42 +502,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_query_header_extracts_metadata() {
-        let content = "-- name: Pricing Summary Report\n-- timeout: 60s\nSELECT 1;\n";
-        let (name, requires, timeout, sql) = parse_query_file(content);
-        assert_eq!(name, "Pricing Summary Report");
-        assert!(requires.is_empty());
-        assert_eq!(timeout, 60);
-        assert!(sql.contains("SELECT 1"));
+    fn parse_query_file_cases() {
+        // (label, file content, name (None = not asserted), requires, timeout,
+        // text the sql must contain)
+        let cases: [(&str, &str, Option<&str>, &[&str], u64, &str); 3] = [
+            (
+                "parse_query_header_extracts_metadata",
+                "-- name: Pricing Summary Report\n-- timeout: 60s\nSELECT 1;\n",
+                Some("Pricing Summary Report"),
+                &[],
+                60,
+                "SELECT 1",
+            ),
+            (
+                "parse_query_header_requires",
+                "-- name: Test\n-- requires: window_functions, lateral_join\nSELECT 1;\n",
+                None,
+                &["window_functions", "lateral_join"],
+                300,
+                "",
+            ),
+            (
+                "parse_query_default_timeout",
+                "SELECT 1;\n",
+                None,
+                &[],
+                300,
+                "",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, content, want_name, want_requires, want_timeout, sql_has) in cases {
+            let (name, requires, timeout, sql) = parse_query_file(content);
+            if let Some(n) = want_name {
+                if name != n {
+                    failures.push(format!("{label}: name {name:?}, want {n:?}"));
+                }
+            }
+            if requires != want_requires {
+                failures.push(format!(
+                    "{label}: requires {requires:?}, want {want_requires:?}"
+                ));
+            }
+            if timeout != want_timeout {
+                failures.push(format!("{label}: timeout {timeout}, want {want_timeout}"));
+            }
+            if !sql.contains(sql_has) {
+                failures.push(format!("{label}: sql {sql:?} lacks {sql_has:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn parse_query_header_requires() {
-        let content = "-- name: Test\n-- requires: window_functions, lateral_join\nSELECT 1;\n";
-        let (_, requires, _, _) = parse_query_file(content);
-        assert_eq!(requires, vec!["window_functions", "lateral_join"]);
-    }
-
-    #[test]
-    fn parse_query_default_timeout() {
-        let content = "SELECT 1;\n";
-        let (_, _, timeout, _) = parse_query_file(content);
-        assert_eq!(timeout, 300);
-    }
-
-    #[test]
-    fn normalize_query_id_strips_prefix_and_zeros() {
-        assert_eq!(normalize_query_id("q01"), "1");
-        assert_eq!(normalize_query_id("q1"), "1");
-        assert_eq!(normalize_query_id("1"), "1");
-        assert_eq!(normalize_query_id("22"), "22");
-    }
-
-    #[test]
-    fn normalize_query_id_keeps_dotted_ids_distinct() {
-        assert_eq!(normalize_query_id("q3.1"), "3.1");
-        assert_eq!(normalize_query_id("3.1"), "3.1");
-        assert_ne!(normalize_query_id("q3.1"), normalize_query_id("q4.2"));
+    fn normalize_query_id_cases() {
+        // (label, input, want)
+        let cases = [
+            ("normalize_query_id_strips_prefix_and_zeros/q01", "q01", "1"),
+            ("normalize_query_id_strips_prefix_and_zeros/q1", "q1", "1"),
+            ("normalize_query_id_strips_prefix_and_zeros/1", "1", "1"),
+            ("normalize_query_id_strips_prefix_and_zeros/22", "22", "22"),
+            (
+                "normalize_query_id_keeps_dotted_ids_distinct/q3.1",
+                "q3.1",
+                "3.1",
+            ),
+            (
+                "normalize_query_id_keeps_dotted_ids_distinct/3.1",
+                "3.1",
+                "3.1",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = normalize_query_id(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        if normalize_query_id("q3.1") == normalize_query_id("q4.2") {
+            failures.push("normalize_query_id_keeps_dotted_ids_distinct: q3.1 == q4.2".to_string());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

@@ -339,7 +339,17 @@ mod tests {
     }
 
     #[test]
-    fn equal_rows_in_another_order_match() {
+    fn value_diff_cases() {
+        // want: None = no diff; Some(subs) = a diff whose text contains every
+        // sub ("^x" means the text starts with "x"; an empty slice means any diff).
+        type Case = (
+            &'static str,
+            Vec<RecordBatch>,
+            Vec<RecordBatch>,
+            Option<&'static [&'static str]>,
+        );
+        let mut cases: Vec<Case> = Vec::new();
+
         let sqe = batch(vec![
             ("k", strs(vec![Some("a"), Some("b"), None])),
             ("n", Arc::new(Int64Array::from(vec![1, 2, 3])) as _),
@@ -348,18 +358,118 @@ mod tests {
             ("k", strs(vec![None, Some("b"), Some("a")])),
             ("n", Arc::new(Int64Array::from(vec![3, 2, 1])) as _),
         ]);
-        assert_eq!(value_diff(&[sqe], &[trino]), None);
-    }
+        cases.push((
+            "equal_rows_in_another_order_match",
+            vec![sqe],
+            vec![trino],
+            None,
+        ));
 
-    #[test]
-    fn decimal_scales_round_to_the_smaller_one() {
         // DataFusion avg(decimal(7,2)) -> decimal(11,6); Trino keeps (7,2).
         let sqe = batch(vec![(
             "avg",
             dec(vec![Some(12_345_000), Some(-1_004_999), None], 11, 6),
         )]);
         let trino = batch(vec![("avg", dec(vec![Some(1235), Some(-100), None], 7, 2))]);
-        assert_eq!(value_diff(&[sqe], &[trino]), None);
+        cases.push((
+            "decimal_scales_round_to_the_smaller_one",
+            vec![sqe],
+            vec![trino],
+            None,
+        ));
+
+        let sqe = batch(vec![("s", dec(vec![Some(1234)], 7, 2))]);
+        let trino = batch(vec![("s", dec(vec![Some(1235)], 7, 2))]);
+        cases.push((
+            "a_wrong_cent_is_a_value_diff",
+            vec![sqe],
+            vec![trino],
+            Some(&["SQE 12.34 vs Trino 12.35", "1 of 1 rows"]),
+        ));
+
+        let sqe = batch(vec![("c", int(100))]);
+        let trino = batch(vec![("c", dec(vec![Some(10_000)], 10, 2))]);
+        cases.push((
+            "integer_and_decimal_compare_by_value",
+            vec![sqe.clone()],
+            vec![trino],
+            None,
+        ));
+        // 100 must never equal 1.00.
+        let trino = batch(vec![("c", dec(vec![Some(100)], 10, 2))]);
+        cases.push((
+            "integer_and_decimal_compare_by_value/100_is_not_1.00",
+            vec![sqe],
+            vec![trino],
+            Some(&[]),
+        ));
+
+        let sqe = batch(vec![("f", float(1234.5678901))]);
+        let near = batch(vec![("f", float(1234.5678902))]);
+        cases.push((
+            "floats_compare_with_relative_tolerance/near",
+            vec![sqe.clone()],
+            vec![near],
+            None,
+        ));
+        let far = batch(vec![("f", float(1234.6))]);
+        cases.push((
+            "floats_compare_with_relative_tolerance/far",
+            vec![sqe.clone()],
+            vec![far],
+            Some(&[]),
+        ));
+        // A float on one side and a decimal on the other is a float column.
+        let as_dec = batch(vec![("f", dec(vec![Some(123_456_789_010)], 18, 8))]);
+        cases.push((
+            "floats_compare_with_relative_tolerance/float_vs_decimal",
+            vec![sqe],
+            vec![as_dec],
+            None,
+        ));
+
+        let sqe = batch(vec![("k", strs(vec![None]))]);
+        let trino = batch(vec![("k", strs(vec![Some("NULL")]))]);
+        cases.push(("null_only_equals_null", vec![sqe], vec![trino], Some(&[])));
+
+        let one = batch(vec![("a", strs(vec![Some("x")]))]);
+        let two = batch(vec![
+            ("a", strs(vec![Some("x")])),
+            ("b", strs(vec![Some("y")])),
+        ]);
+        cases.push((
+            "column_count_and_empty_inputs/column_count",
+            vec![one.clone()],
+            vec![two],
+            Some(&["^column count"]),
+        ));
+        cases.push((
+            "column_count_and_empty_inputs/empty_input",
+            vec![],
+            vec![one],
+            None,
+        ));
+
+        let mut failures = Vec::new();
+        for (label, sqe, trino, want) in cases {
+            let got = value_diff(&sqe, &trino);
+            match (&got, want) {
+                (None, None) => {}
+                (Some(d), Some(subs)) => {
+                    for s in subs {
+                        let hit = match s.strip_prefix('^') {
+                            Some(p) => d.starts_with(p),
+                            None => d.contains(s),
+                        };
+                        if !hit {
+                            failures.push(format!("{label}: diff {d:?} lacks {s:?}"));
+                        }
+                    }
+                }
+                _ => failures.push(format!("{label}: got {got:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -397,50 +507,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_wrong_cent_is_a_value_diff() {
-        let sqe = batch(vec![("s", dec(vec![Some(1234)], 7, 2))]);
-        let trino = batch(vec![("s", dec(vec![Some(1235)], 7, 2))]);
-        let d = value_diff(&[sqe], &[trino]).expect("12.34 vs 12.35 must differ");
-        assert!(d.contains("SQE 12.34 vs Trino 12.35"), "{d}");
-        assert!(d.contains("1 of 1 rows"), "{d}");
-    }
-
     fn int(v: i64) -> Arc<dyn Array> {
         Arc::new(Int64Array::from(vec![v]))
     }
 
     fn float(v: f64) -> Arc<dyn Array> {
         Arc::new(Float64Array::from(vec![v]))
-    }
-
-    #[test]
-    fn integer_and_decimal_compare_by_value() {
-        let sqe = batch(vec![("c", int(100))]);
-        let trino = batch(vec![("c", dec(vec![Some(10_000)], 10, 2))]);
-        assert_eq!(value_diff(std::slice::from_ref(&sqe), &[trino]), None);
-        // 100 must never equal 1.00.
-        let trino = batch(vec![("c", dec(vec![Some(100)], 10, 2))]);
-        assert!(value_diff(&[sqe], &[trino]).is_some());
-    }
-
-    #[test]
-    fn floats_compare_with_relative_tolerance() {
-        let sqe = batch(vec![("f", float(1234.5678901))]);
-        let near = batch(vec![("f", float(1234.5678902))]);
-        assert_eq!(value_diff(std::slice::from_ref(&sqe), &[near]), None);
-        let far = batch(vec![("f", float(1234.6))]);
-        assert!(value_diff(std::slice::from_ref(&sqe), &[far]).is_some());
-        // A float on one side and a decimal on the other is a float column.
-        let as_dec = batch(vec![("f", dec(vec![Some(123_456_789_010)], 18, 8))]);
-        assert_eq!(value_diff(&[sqe], &[as_dec]), None);
-    }
-
-    #[test]
-    fn null_only_equals_null() {
-        let sqe = batch(vec![("k", strs(vec![None]))]);
-        let trino = batch(vec![("k", strs(vec![Some("NULL")]))]);
-        assert!(value_diff(&[sqe], &[trino]).is_some());
     }
 
     #[test]
@@ -459,18 +531,6 @@ mod tests {
         assert!(matches!(status, CompareStatusReport::Match) && diff.is_none());
         let (status, _) = refine_status(CompareStatusReport::Match, Some(&[a]), Some(&[b]), true);
         assert!(matches!(status, CompareStatusReport::ValueDiff));
-    }
-
-    #[test]
-    fn column_count_and_empty_inputs() {
-        let one = batch(vec![("a", strs(vec![Some("x")]))]);
-        let two = batch(vec![
-            ("a", strs(vec![Some("x")])),
-            ("b", strs(vec![Some("y")])),
-        ]);
-        let diff = value_diff(std::slice::from_ref(&one), &[two]).unwrap();
-        assert!(diff.starts_with("column count"), "{diff}");
-        assert_eq!(value_diff(&[], &[one]), None);
     }
 
     #[test]

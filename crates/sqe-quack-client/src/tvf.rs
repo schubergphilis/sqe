@@ -139,39 +139,48 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_arity() {
-        let tvf = QuackQueryTvf::new();
-        let err = tvf.call(&[]).unwrap_err();
-        assert!(err.to_string().contains("quack_query expects"));
-    }
-
-    #[test]
-    fn rejects_non_string_args() {
-        let tvf = QuackQueryTvf::new();
-        let err = tvf
-            .call(&[Expr::Literal(ScalarValue::Int32(Some(1)), None), lit("x")])
-            .unwrap_err();
-        assert!(err.to_string().contains("non-null string literal"));
-    }
-
-    /// 604: a token can no longer be smuggled in as a SQL literal.
-    #[test]
-    fn rejects_token_argument_form() {
-        let tvf = QuackQueryTvf::with_policy(
-            QuackTargetPolicy::new(vec!["quack-peer:9495".into()], 1024),
-            None,
-        );
-        let err = tvf
-            .call(&[
-                lit("quack:quack-peer:9495"),
-                lit("secret-token"),
-                lit("SELECT 1"),
-            ])
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("no longer accepts a token"),
-            "{err}"
-        );
+    fn quack_query_tvf_argument_errors_table() {
+        // (label, tvf, args, text the error must contain)
+        let cases: Vec<(&str, QuackQueryTvf, Vec<Expr>, &str)> = vec![
+            (
+                "rejects_wrong_arity",
+                QuackQueryTvf::new(),
+                vec![],
+                "quack_query expects",
+            ),
+            (
+                "rejects_non_string_args",
+                QuackQueryTvf::new(),
+                vec![Expr::Literal(ScalarValue::Int32(Some(1)), None), lit("x")],
+                "non-null string literal",
+            ),
+            // 604: a token can no longer be smuggled in as a SQL literal.
+            (
+                "rejects_token_argument_form",
+                QuackQueryTvf::with_policy(
+                    QuackTargetPolicy::new(vec!["quack-peer:9495".into()], 1024),
+                    None,
+                ),
+                vec![
+                    lit("quack:quack-peer:9495"),
+                    lit("secret-token"),
+                    lit("SELECT 1"),
+                ],
+                "no longer accepts a token",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, tvf, args, want) in cases {
+            match tvf.call(&args) {
+                Ok(_) => failures.push(format!("{label}: call succeeded")),
+                Err(e) => {
+                    if !e.to_string().contains(want) {
+                        failures.push(format!("{label}: error {e} lacks {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// 604: with the default (empty) policy nothing is reachable, and with an

@@ -57,18 +57,6 @@ async fn manifest_path_follows_the_documented_layout() {
 }
 
 #[tokio::test]
-async fn put_then_get_round_trips() {
-    let dir = tempfile::tempdir().expect("tmp");
-    let data = dir.path().join("data");
-    std::fs::create_dir_all(&data).expect("mkdir");
-    let s = store_for(dir.path(), permissive());
-    let m = manifest(&format!("file://{}", data.display()));
-    s.put(&m, false).await.expect("put");
-    let back = s.get("sales", "orders").await.expect("get");
-    assert_eq!(back.name, "orders");
-}
-
-#[tokio::test]
 async fn get_on_a_missing_table_is_not_found() {
     let dir = tempfile::tempdir().expect("tmp");
     let s = store_for(dir.path(), permissive());

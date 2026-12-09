@@ -592,40 +592,35 @@ mod tests {
     }
 
     #[test]
-    fn catalog_kind_parses_all_variants() {
-        assert_eq!(
-            CatalogKind::parse("iceberg_rest"),
-            Some(CatalogKind::IcebergRest)
-        );
-        assert_eq!(CatalogKind::parse("rest"), Some(CatalogKind::IcebergRest));
-        assert_eq!(CatalogKind::parse("glue"), Some(CatalogKind::Glue));
-        assert_eq!(CatalogKind::parse("s3tables"), Some(CatalogKind::S3Tables));
-        assert_eq!(CatalogKind::parse("hms"), Some(CatalogKind::Hms));
-        assert_eq!(CatalogKind::parse("hive"), Some(CatalogKind::Hms));
-        assert_eq!(CatalogKind::parse("jdbc"), Some(CatalogKind::Jdbc));
-        assert_eq!(CatalogKind::parse("sqlite"), Some(CatalogKind::Sqlite));
-        assert_eq!(CatalogKind::parse("hadoop"), Some(CatalogKind::Hadoop));
-    }
-
-    #[test]
-    fn catalog_kind_parse_is_case_insensitive() {
-        assert_eq!(
-            CatalogKind::parse("ICEBERG_REST"),
-            Some(CatalogKind::IcebergRest)
-        );
-        assert_eq!(CatalogKind::parse("Glue"), Some(CatalogKind::Glue));
-        assert_eq!(CatalogKind::parse("HaDoOp"), Some(CatalogKind::Hadoop));
-    }
-
-    #[test]
-    fn catalog_kind_parse_rejects_unknown() {
-        assert_eq!(CatalogKind::parse("postgres"), None);
-        assert_eq!(CatalogKind::parse(""), None);
-        assert_eq!(CatalogKind::parse("not_a_backend"), None);
-    }
-
-    #[test]
-    fn catalog_kind_name_round_trip() {
+    fn catalog_kind_parse_table() {
+        let cases = [
+            // catalog_kind_parses_all_variants
+            ("iceberg_rest", Some(CatalogKind::IcebergRest)),
+            ("rest", Some(CatalogKind::IcebergRest)),
+            ("glue", Some(CatalogKind::Glue)),
+            ("s3tables", Some(CatalogKind::S3Tables)),
+            ("hms", Some(CatalogKind::Hms)),
+            ("hive", Some(CatalogKind::Hms)),
+            ("jdbc", Some(CatalogKind::Jdbc)),
+            ("sqlite", Some(CatalogKind::Sqlite)),
+            ("hadoop", Some(CatalogKind::Hadoop)),
+            // catalog_kind_parse_is_case_insensitive
+            ("ICEBERG_REST", Some(CatalogKind::IcebergRest)),
+            ("Glue", Some(CatalogKind::Glue)),
+            ("HaDoOp", Some(CatalogKind::Hadoop)),
+            // catalog_kind_parse_rejects_unknown
+            ("postgres", None),
+            ("", None),
+            ("not_a_backend", None),
+        ];
+        let mut failures = Vec::new();
+        for (input, want) in cases {
+            let got = CatalogKind::parse(input);
+            if got != want {
+                failures.push(format!("parse({input:?}): got {got:?}, want {want:?}"));
+            }
+        }
+        // catalog_kind_name_round_trip: every canonical name round-trips.
         for k in [
             CatalogKind::IcebergRest,
             CatalogKind::Glue,
@@ -635,21 +630,11 @@ mod tests {
             CatalogKind::Sqlite,
             CatalogKind::Hadoop,
         ] {
-            // Every canonical name must round-trip through parse().
-            assert_eq!(
-                CatalogKind::parse(k.name()),
-                Some(k),
-                "round-trip failed for {k:?}"
-            );
+            if CatalogKind::parse(k.name()) != Some(k) {
+                failures.push(format!("round-trip failed for {k:?}"));
+            }
         }
-    }
-
-    #[test]
-    fn secret_kind_parses_all_variants() {
-        assert_eq!(SecretKind::parse("aws"), Some(SecretKind::Aws));
-        assert_eq!(SecretKind::parse("bearer"), Some(SecretKind::Bearer));
-        assert_eq!(SecretKind::parse("basic"), Some(SecretKind::Basic));
-        assert_eq!(SecretKind::parse("oauth2"), Some(SecretKind::OAuth2));
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -682,35 +667,40 @@ mod tests {
     }
 
     #[test]
-    fn secret_kind_parse_is_case_insensitive() {
-        assert_eq!(SecretKind::parse("AWS"), Some(SecretKind::Aws));
-        assert_eq!(SecretKind::parse("Bearer"), Some(SecretKind::Bearer));
-        assert_eq!(SecretKind::parse("BASIC"), Some(SecretKind::Basic));
-    }
-
-    #[test]
-    fn secret_kind_parse_rejects_unknown() {
-        assert_eq!(SecretKind::parse("oauth"), None);
-        assert_eq!(SecretKind::parse(""), None);
-    }
-
-    #[test]
-    fn secret_kind_name_round_trip() {
+    fn secret_kind_parse_table() {
+        let cases = [
+            // secret_kind_parses_all_variants
+            ("aws", Some(SecretKind::Aws)),
+            ("bearer", Some(SecretKind::Bearer)),
+            ("basic", Some(SecretKind::Basic)),
+            ("oauth2", Some(SecretKind::OAuth2)),
+            // secret_kind_parse_is_case_insensitive
+            ("AWS", Some(SecretKind::Aws)),
+            ("Bearer", Some(SecretKind::Bearer)),
+            ("BASIC", Some(SecretKind::Basic)),
+            // secret_kind_parse_rejects_unknown
+            ("oauth", None),
+            ("", None),
+        ];
+        let mut failures = Vec::new();
+        for (input, want) in cases {
+            let got = SecretKind::parse(input);
+            if got != want {
+                failures.push(format!("parse({input:?}): got {got:?}, want {want:?}"));
+            }
+        }
+        // secret_kind_name_round_trip
         for k in [
             SecretKind::Aws,
             SecretKind::Bearer,
             SecretKind::Basic,
             SecretKind::OAuth2,
         ] {
-            assert_eq!(SecretKind::parse(k.name()), Some(k));
+            if SecretKind::parse(k.name()) != Some(k) {
+                failures.push(format!("round-trip failed for {k:?}"));
+            }
         }
-    }
-
-    #[test]
-    fn option_value_as_str_discriminates() {
-        let v = OptionValue::String("hello".to_string());
-        assert_eq!(v.as_str(), Some("hello"));
-        assert_eq!(v.as_secret_ref(), None);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -718,34 +708,5 @@ mod tests {
         let v = OptionValue::SecretRef("aws_prod".to_string());
         assert_eq!(v.as_secret_ref(), Some("aws_prod"));
         assert_eq!(v.as_str(), None);
-    }
-
-    #[test]
-    fn ast_structs_are_constructable() {
-        // Smoke test to confirm the public API shape compiles.
-        let attach = AttachStatement {
-            name: "polaris".to_string(),
-            location: "https://polaris.example.com/api/catalog".to_string(),
-            kind: CatalogKind::IcebergRest,
-            options: BTreeMap::new(),
-        };
-        assert_eq!(attach.kind, CatalogKind::IcebergRest);
-
-        let detach = DetachStatement {
-            name: "polaris".to_string(),
-        };
-        assert_eq!(detach.name, "polaris");
-
-        let create = CreateSecretStatement {
-            name: "aws_prod".to_string(),
-            kind: SecretKind::Aws,
-            options: BTreeMap::new(),
-        };
-        assert_eq!(create.kind, SecretKind::Aws);
-
-        let drop_s = DropSecretStatement {
-            name: "aws_prod".to_string(),
-        };
-        assert_eq!(drop_s.name, "aws_prod");
     }
 }

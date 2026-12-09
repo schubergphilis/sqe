@@ -97,58 +97,115 @@ mod tests {
     }
 
     #[test]
-    fn root_and_dotted_members() {
-        let doc = json!({"a": {"b": 1}});
-        assert_eq!(at(&doc, "$"), Some(doc.clone()));
-        assert_eq!(at(&doc, "$.a.b"), Some(json!(1)));
-        assert_eq!(at(&doc, "$.a.missing"), None);
-    }
-
-    #[test]
-    fn bracket_index_after_member() {
-        let doc = json!({"items": [{"name": "x"}, {"name": "y"}]});
-        assert_eq!(at(&doc, "$.items[0].name"), Some(json!("x")));
-        assert_eq!(at(&doc, "$.items[1].name"), Some(json!("y")));
-        assert_eq!(at(&doc, "$.items[2].name"), None);
-    }
-
-    #[test]
-    fn bracket_index_at_root_and_nested() {
-        let doc = json!([[1, 2], [3, 4]]);
-        assert_eq!(at(&doc, "$[1][0]"), Some(json!(3)));
-        assert_eq!(at(&doc, "$[ 0 ]"), Some(json!([1, 2])));
-    }
-
-    #[test]
-    fn quoted_member_keeps_dots_and_spaces() {
-        let doc = json!({"a.b": {"c d": true}});
-        assert_eq!(at(&doc, r#"$["a.b"]["c d"]"#), Some(json!(true)));
-        assert_eq!(at(&doc, "$['a.b']['c d']"), Some(json!(true)));
-    }
-
-    #[test]
-    fn index_on_object_and_member_on_array_are_null() {
-        let doc = json!({"o": {"0": 1}, "a": [1]});
-        assert_eq!(at(&doc, "$.o[0]"), None);
-        assert_eq!(at(&doc, r#"$.a["0"]"#), None);
-    }
-
-    #[test]
-    fn legacy_forms_still_resolve() {
-        let doc = json!({"items": [{"name": "x"}], "o": {"0": "zero"}});
-        assert_eq!(at(&doc, "$.items.0.name"), Some(json!("x")));
-        assert_eq!(at(&doc, "items.0.name"), Some(json!("x")));
-        assert_eq!(at(&doc, "$.o.0"), Some(json!("zero")));
-        assert_eq!(at(&doc, ""), Some(doc.clone()));
-        assert_eq!(at(&doc, "$."), Some(doc.clone()));
-    }
-
-    #[test]
-    fn malformed_paths_are_null() {
-        let doc = json!({"a": [1]});
-        assert_eq!(at(&doc, "$.a[0"), None);
-        assert_eq!(at(&doc, "$.a[x]"), None);
-        assert_eq!(at(&doc, "$.a[-1]"), None);
-        assert_eq!(at(&doc, "$a"), None);
+    fn paths_match_trino() {
+        let obj = json!({"a": {"b": 1}});
+        let items = json!({"items": [{"name": "x"}, {"name": "y"}]});
+        let nested = json!([[1, 2], [3, 4]]);
+        let quoted = json!({"a.b": {"c d": true}});
+        let mixed = json!({"o": {"0": 1}, "a": [1]});
+        let legacy = json!({"items": [{"name": "x"}], "o": {"0": "zero"}});
+        let arr = json!({"a": [1]});
+        // (label, doc, path, expected)
+        let cases: Vec<(&str, &Value, &str, Option<Value>)> = vec![
+            ("root_and_dotted_members/root", &obj, "$", Some(obj.clone())),
+            ("root_and_dotted_members/a.b", &obj, "$.a.b", Some(json!(1))),
+            ("root_and_dotted_members/missing", &obj, "$.a.missing", None),
+            (
+                "bracket_index_after_member/0",
+                &items,
+                "$.items[0].name",
+                Some(json!("x")),
+            ),
+            (
+                "bracket_index_after_member/1",
+                &items,
+                "$.items[1].name",
+                Some(json!("y")),
+            ),
+            (
+                "bracket_index_after_member/out_of_range",
+                &items,
+                "$.items[2].name",
+                None,
+            ),
+            (
+                "bracket_index_at_root_and_nested/nested",
+                &nested,
+                "$[1][0]",
+                Some(json!(3)),
+            ),
+            (
+                "bracket_index_at_root_and_nested/spaces",
+                &nested,
+                "$[ 0 ]",
+                Some(json!([1, 2])),
+            ),
+            (
+                "quoted_member_keeps_dots_and_spaces/double",
+                &quoted,
+                r#"$["a.b"]["c d"]"#,
+                Some(json!(true)),
+            ),
+            (
+                "quoted_member_keeps_dots_and_spaces/single",
+                &quoted,
+                "$['a.b']['c d']",
+                Some(json!(true)),
+            ),
+            (
+                "index_on_object_and_member_on_array_are_null/index_on_object",
+                &mixed,
+                "$.o[0]",
+                None,
+            ),
+            (
+                "index_on_object_and_member_on_array_are_null/member_on_array",
+                &mixed,
+                r#"$.a["0"]"#,
+                None,
+            ),
+            (
+                "legacy_forms_still_resolve/dollar_dotted_index",
+                &legacy,
+                "$.items.0.name",
+                Some(json!("x")),
+            ),
+            (
+                "legacy_forms_still_resolve/no_dollar",
+                &legacy,
+                "items.0.name",
+                Some(json!("x")),
+            ),
+            (
+                "legacy_forms_still_resolve/object_numeric_key",
+                &legacy,
+                "$.o.0",
+                Some(json!("zero")),
+            ),
+            (
+                "legacy_forms_still_resolve/empty",
+                &legacy,
+                "",
+                Some(legacy.clone()),
+            ),
+            (
+                "legacy_forms_still_resolve/dollar_dot",
+                &legacy,
+                "$.",
+                Some(legacy.clone()),
+            ),
+            ("malformed_paths_are_null/unclosed", &arr, "$.a[0", None),
+            ("malformed_paths_are_null/non_numeric", &arr, "$.a[x]", None),
+            ("malformed_paths_are_null/negative", &arr, "$.a[-1]", None),
+            ("malformed_paths_are_null/no_dot", &arr, "$a", None),
+        ];
+        let mut failures = Vec::new();
+        for (label, doc, path, want) in cases {
+            let got = at(doc, path);
+            if got != want {
+                failures.push(format!("{label}: {path}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

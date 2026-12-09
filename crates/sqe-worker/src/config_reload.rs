@@ -466,40 +466,47 @@ prometheus_port = {prometheus_port}
         SqeConfig::load(f.path().to_str().unwrap()).expect("minimal worker config")
     }
 
-    /// `[worker.memory] flight_budget` is counted in `configured_need_bytes` at
-    /// startup, so the worker already reserves headroom for encoded Flight
-    /// frames. It has to reach the service that charges them, or the reservation
-    /// pays for a budget nothing draws from (issue #407).
+    /// Both budgets must reach the service that charges them (issue #407).
+    ///
+    /// - `[worker.memory] flight_budget` is counted in `configured_need_bytes`
+    ///   at startup, so the worker already reserves headroom for encoded Flight
+    ///   frames; unless it is forwarded, the reservation pays for a budget
+    ///   nothing draws from. Default is a tenth of the worker memory limit.
+    /// - `[worker.memory] scan_budget` was counted the same way and reached no
+    ///   `ByteBudget`, so every `do_get` derived a private half-pool budget and
+    ///   N scans held N budgets. Default is a fifth of the worker memory limit.
     #[test]
-    fn resolve_forwards_the_flight_budget() {
+    fn resolve_forwards_budgets_table() {
         let cfg = minimal_cfg(50052, 9090);
         let budgets = resolve_memory_budgets(&cfg).expect("resolve");
-        // Default is a tenth of the worker memory limit.
-        assert_eq!(
-            budgets.flight_budget_bytes,
-            budgets.memory_limit_bytes / 10,
-            "flight budget must be resolved from worker.memory, not dropped"
-        );
-        assert!(
-            budgets.budget_granularity_bytes > 0,
-            "granularity is needed to build the ByteBudget"
-        );
-    }
-
-    /// Same shape as the flight budget, found the same way: `[worker.memory]
-    /// scan_budget` was counted in `configured_need_bytes` and reached no
-    /// `ByteBudget`, so every `do_get` derived a private half-pool budget and
-    /// N scans held N budgets (issue #407).
-    #[test]
-    fn resolve_forwards_the_scan_budget() {
-        let cfg = minimal_cfg(50052, 9090);
-        let budgets = resolve_memory_budgets(&cfg).expect("resolve");
-        // Default is a fifth of the worker memory limit.
-        assert_eq!(
-            budgets.scan_budget_bytes,
-            budgets.memory_limit_bytes / 5,
-            "scan budget must be resolved from worker.memory, not dropped"
-        );
+        // (label, resolved, expected)
+        let cases = [
+            (
+                "resolve_forwards_the_flight_budget",
+                budgets.flight_budget_bytes,
+                budgets.memory_limit_bytes / 10,
+            ),
+            (
+                "resolve_forwards_the_scan_budget",
+                budgets.scan_budget_bytes,
+                budgets.memory_limit_bytes / 5,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!(
+                    "{label}: budget must be resolved from worker.memory, not dropped: got {got}, want {want}"
+                ));
+            }
+        }
+        if budgets.budget_granularity_bytes == 0 {
+            failures.push(
+                "resolve_forwards_the_flight_budget: granularity is needed to build the ByteBudget"
+                    .to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

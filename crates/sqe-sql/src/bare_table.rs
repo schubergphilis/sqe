@@ -85,121 +85,106 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_bare_table() {
-        let out = rewrite_bare_table("TABLE nation");
-        assert_eq!(out, "SELECT * FROM nation");
-        assert!(parses(&out));
+    fn rewrite_bare_table_exact_table() {
+        let cases = [
+            (
+                "rewrites_bare_table",
+                "TABLE nation",
+                "SELECT * FROM nation",
+            ),
+            (
+                "rewrites_bare_table_with_limit",
+                "TABLE nation LIMIT 10",
+                "SELECT * FROM nation LIMIT 10",
+            ),
+            (
+                "rewrites_bare_table_with_order_by",
+                "TABLE nation ORDER BY 1",
+                "SELECT * FROM nation ORDER BY 1",
+            ),
+            (
+                "rewrites_qualified_bare_table",
+                "TABLE tpch.sf1.nation",
+                "SELECT * FROM tpch.sf1.nation",
+            ),
+            (
+                "preserves_leading_whitespace",
+                "  TABLE nation",
+                "  SELECT * FROM nation",
+            ),
+            // Adversarial inputs: comments, quoted identifiers, literals (#630)
+            (
+                "leading_line_comment_is_skipped_and_preserved",
+                "-- pick everything\nTABLE nation",
+                "-- pick everything\nSELECT * FROM nation",
+            ),
+            (
+                "leading_block_comment_is_skipped_and_preserved",
+                "/* table ) */ TABLE nation LIMIT 1",
+                "/* table ) */ SELECT * FROM nation LIMIT 1",
+            ),
+            (
+                "quoted_table_named_table_is_the_target",
+                "TABLE \"table\"",
+                "SELECT * FROM \"table\"",
+            ),
+            (
+                "close_paren_inside_quoted_identifier_and_comment",
+                "TABLE \"a)b\" -- )",
+                "SELECT * FROM \"a)b\" -- )",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = rewrite_bare_table(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if !parses(&got) {
+                failures.push(format!("{label}: output does not parse: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn rewrites_bare_table_with_limit() {
-        let out = rewrite_bare_table("TABLE nation LIMIT 10");
-        assert_eq!(out, "SELECT * FROM nation LIMIT 10");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn rewrites_bare_table_with_order_by() {
-        let out = rewrite_bare_table("TABLE nation ORDER BY 1");
-        assert_eq!(out, "SELECT * FROM nation ORDER BY 1");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn rewrites_qualified_bare_table() {
-        let out = rewrite_bare_table("TABLE tpch.sf1.nation");
-        assert_eq!(out, "SELECT * FROM tpch.sf1.nation");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn preserves_leading_whitespace() {
-        let out = rewrite_bare_table("  TABLE nation");
-        assert_eq!(out, "  SELECT * FROM nation");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn create_table_is_untouched() {
-        // Parses as-is, so it is never rewritten.
-        let sql = "CREATE TABLE t (a int)";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    #[test]
-    fn drop_table_is_untouched() {
-        let sql = "DROP TABLE t";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    #[test]
-    fn show_create_table_is_untouched() {
-        let sql = "SHOW CREATE TABLE t";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    #[test]
-    fn select_with_table_alias_is_untouched() {
-        // `TABLE` appears but not as the first token; and this parses anyway.
-        let sql = "SELECT * FROM my_table";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    #[test]
-    fn no_table_keyword_is_untouched() {
-        let sql = "SELECT a, b FROM t WHERE a = 1";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    #[test]
-    fn unrelated_parse_error_keeps_original() {
-        // Not a leading-TABLE shape; no rewrite makes it parse, so the original
-        // is returned and the downstream planner surfaces its own error.
-        let sql = "TABLE";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    // ── Adversarial inputs: comments, quoted identifiers, literals (#630) ──
-
-    #[test]
-    fn leading_line_comment_is_skipped_and_preserved() {
-        let out = rewrite_bare_table("-- pick everything\nTABLE nation");
-        assert_eq!(out, "-- pick everything\nSELECT * FROM nation");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn leading_block_comment_is_skipped_and_preserved() {
-        let out = rewrite_bare_table("/* table ) */ TABLE nation LIMIT 1");
-        assert_eq!(out, "/* table ) */ SELECT * FROM nation LIMIT 1");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn quoted_table_named_table_is_the_target() {
-        let out = rewrite_bare_table("TABLE \"table\"");
-        assert_eq!(out, "SELECT * FROM \"table\"");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn quoted_column_named_table_is_untouched() {
-        // Parses as-is: `"table"` is an identifier, not the keyword.
-        let sql = "SELECT \"table\" FROM t";
-        assert_eq!(rewrite_bare_table(sql), sql);
-    }
-
-    #[test]
-    fn close_paren_inside_quoted_identifier_and_comment() {
-        let out = rewrite_bare_table("TABLE \"a)b\" -- )");
-        assert_eq!(out, "SELECT * FROM \"a)b\" -- )");
-        assert!(parses(&out));
-    }
-
-    #[test]
-    fn table_keyword_inside_literal_is_untouched() {
-        let sql = "SELECT 'table t' AS s";
-        assert_eq!(rewrite_bare_table(sql), sql);
+    fn rewrite_bare_table_unchanged_table() {
+        let cases = [
+            // Parses as-is, so it is never rewritten.
+            ("create_table_is_untouched", "CREATE TABLE t (a int)"),
+            ("drop_table_is_untouched", "DROP TABLE t"),
+            ("show_create_table_is_untouched", "SHOW CREATE TABLE t"),
+            // `TABLE` appears but not as the first token; and this parses anyway.
+            (
+                "select_with_table_alias_is_untouched",
+                "SELECT * FROM my_table",
+            ),
+            (
+                "no_table_keyword_is_untouched",
+                "SELECT a, b FROM t WHERE a = 1",
+            ),
+            // Not a leading-TABLE shape; no rewrite makes it parse, so the
+            // original is returned and the downstream planner surfaces its own
+            // error.
+            ("unrelated_parse_error_keeps_original", "TABLE"),
+            // Parses as-is: `"table"` is an identifier, not the keyword. (#630)
+            (
+                "quoted_column_named_table_is_untouched",
+                "SELECT \"table\" FROM t",
+            ),
+            (
+                "table_keyword_inside_literal_is_untouched",
+                "SELECT 'table t' AS s",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let got = rewrite_bare_table(sql);
+            if got != sql {
+                failures.push(format!("{label}: got {got:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     mod props {

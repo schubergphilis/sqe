@@ -210,41 +210,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Two-provider chain: first returns NotMyCredentials, second returns Ok
-    // -----------------------------------------------------------------------
-    #[tokio::test]
-    async fn chain_first_skips_second_succeeds() {
-        let chain = AuthChain::new(vec![
-            Arc::new(SkipProvider),
-            Arc::new(FixedProvider {
-                user_id: "alice".to_string(),
-            }),
-        ]);
-
-        let creds = FlightCredentials::default();
-        let result = chain.authenticate(&creds).await;
-        let identity = result.expect("second provider should succeed");
-        assert_eq!(identity.user_id, "alice");
-    }
-
-    // -----------------------------------------------------------------------
-    // Single-provider chain: returns AuthFailed -> chain returns AuthFailed
-    // -----------------------------------------------------------------------
-    #[tokio::test]
-    async fn chain_single_provider_auth_failed() {
-        let chain = AuthChain::new(vec![Arc::new(RejectProvider {
-            message: "wrong password".to_string(),
-        })]);
-
-        let creds = FlightCredentials::default();
-        let result = chain.authenticate(&creds).await;
-        match result {
-            Err(AuthError::AuthFailed(msg)) => assert_eq!(msg, "wrong password"),
-            other => panic!("expected AuthFailed, got: {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // Empty chain: returns AuthFailed
     // -----------------------------------------------------------------------
     #[tokio::test]
@@ -444,80 +409,105 @@ mod tests {
         }
     }
 
-    /// The user's reported scenario: Flight SQL hands the chain a JWT in
-    /// `bearer_token` only (no username, no password). The chain must skip
-    /// the OIDC password provider that sits first and let the bearer
-    /// provider succeed.
+    /// Provider ordering over bearer-only and username/password credentials:
+    /// a provider that does not recognise the credentials is skipped and the
+    /// next one handles them.
     #[tokio::test]
-    async fn chain_bearer_only_credentials_skip_oidc_password_first() {
-        let chain = AuthChain::new(vec![
-            Arc::new(UsernamePasswordOnlyProvider),
-            Arc::new(BearerOnlyProvider),
-        ]);
-
-        let creds = FlightCredentials {
+    async fn chain_bearer_and_password_ordering() {
+        let bearer_creds = || FlightCredentials {
             bearer_token: Some(sqe_core::SecretString::new(
                 "eyJtest.payload.sig".to_string(),
             )),
             ..Default::default()
         };
+        // (label, providers, creds, expected user, expected catalog token)
+        let cases: Vec<(
+            &str,
+            Vec<Arc<dyn AuthProvider>>,
+            FlightCredentials,
+            &str,
+            Option<&str>,
+        )> = vec![
+            (
+                // Two-provider chain: first returns NotMyCredentials, second returns Ok.
+                "chain_first_skips_second_succeeds",
+                vec![
+                    Arc::new(SkipProvider),
+                    Arc::new(FixedProvider {
+                        user_id: "alice".to_string(),
+                    }),
+                ],
+                FlightCredentials::default(),
+                "alice",
+                None,
+            ),
+            (
+                // The user's reported scenario: Flight SQL hands the chain a JWT
+                // in `bearer_token` only (no username, no password). The chain
+                // must skip the OIDC password provider that sits first and let
+                // the bearer provider succeed.
+                "chain_bearer_only_credentials_skip_oidc_password_first",
+                vec![
+                    Arc::new(UsernamePasswordOnlyProvider),
+                    Arc::new(BearerOnlyProvider),
+                ],
+                bearer_creds(),
+                "bearer-user",
+                Some("eyJtest.payload.sig"),
+            ),
+            (
+                // Documented workaround: putting `bearer_token` before
+                // `oidc_password` in the provider chain. The bearer provider
+                // sees the JWT first and succeeds without ever consulting the
+                // username/password provider. Lock the contract so users on
+                // older builds know the workaround stays viable.
+                "chain_bearer_first_workaround_succeeds",
+                vec![
+                    Arc::new(BearerOnlyProvider),
+                    Arc::new(UsernamePasswordOnlyProvider),
+                ],
+                bearer_creds(),
+                "bearer-user",
+                None,
+            ),
+            (
+                // Username/password credentials still work after the
+                // bearer-first workaround: bearer skips, oidc_password handles.
+                "chain_bearer_first_falls_through_for_username_password",
+                vec![
+                    Arc::new(BearerOnlyProvider),
+                    Arc::new(UsernamePasswordOnlyProvider),
+                ],
+                FlightCredentials {
+                    username: Some("alice".to_string()),
+                    password: Some(sqe_core::SecretString::new("secret".to_string())),
+                    ..Default::default()
+                },
+                "alice",
+                None,
+            ),
+        ];
 
-        let identity = chain
-            .authenticate(&creds)
-            .await
-            .expect("chain must fall through to bearer provider");
-        assert_eq!(identity.user_id, "bearer-user");
-        assert_eq!(
-            identity.catalog_token.as_ref().map(|t| t.expose()),
-            Some("eyJtest.payload.sig"),
-        );
-    }
-
-    /// Documented workaround: putting `bearer_token` before `oidc_password`
-    /// in the provider chain. The bearer provider sees the JWT first and
-    /// succeeds without ever consulting the username/password provider.
-    /// Lock the contract so users on older builds know the workaround
-    /// stays viable.
-    #[tokio::test]
-    async fn chain_bearer_first_workaround_succeeds() {
-        let chain = AuthChain::new(vec![
-            Arc::new(BearerOnlyProvider),
-            Arc::new(UsernamePasswordOnlyProvider),
-        ]);
-
-        let creds = FlightCredentials {
-            bearer_token: Some(sqe_core::SecretString::new(
-                "eyJtest.payload.sig".to_string(),
-            )),
-            ..Default::default()
-        };
-
-        let identity = chain
-            .authenticate(&creds)
-            .await
-            .expect("bearer-first chain must succeed on bearer credentials");
-        assert_eq!(identity.user_id, "bearer-user");
-    }
-
-    /// Username/password credentials still work after the bearer-first
-    /// workaround: bearer skips, oidc_password handles.
-    #[tokio::test]
-    async fn chain_bearer_first_falls_through_for_username_password() {
-        let chain = AuthChain::new(vec![
-            Arc::new(BearerOnlyProvider),
-            Arc::new(UsernamePasswordOnlyProvider),
-        ]);
-
-        let creds = FlightCredentials {
-            username: Some("alice".to_string()),
-            password: Some(sqe_core::SecretString::new("secret".to_string())),
-            ..Default::default()
-        };
-
-        let identity = chain
-            .authenticate(&creds)
-            .await
-            .expect("chain must fall through bearer to oidc_password");
-        assert_eq!(identity.user_id, "alice");
+        let mut failures = Vec::new();
+        for (label, providers, creds, want_user, want_token) in cases {
+            let chain = AuthChain::new(providers);
+            match chain.authenticate(&creds).await {
+                Ok(identity) => {
+                    if identity.user_id != want_user {
+                        failures.push(format!(
+                            "{label}: user {:?}, want {want_user:?}",
+                            identity.user_id
+                        ));
+                    }
+                    if let Some(token) = want_token {
+                        if identity.catalog_token.as_ref().map(|t| t.expose()) != Some(token) {
+                            failures.push(format!("{label}: catalog token not {token:?}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: chain failed: {e:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

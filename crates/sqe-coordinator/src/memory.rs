@@ -271,89 +271,135 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pressure_green_at_zero() {
-        assert_eq!(MemoryPressure::from_usage(0, 1000), MemoryPressure::Green);
+    fn pressure_bands_table() {
+        // (label, used, limit, want)
+        let cases = [
+            (
+                "test_pressure_green_at_zero",
+                0,
+                1000,
+                MemoryPressure::Green,
+            ),
+            (
+                "test_pressure_green_below_70",
+                690,
+                1000,
+                MemoryPressure::Green,
+            ),
+            (
+                "test_pressure_yellow_at_70",
+                700,
+                1000,
+                MemoryPressure::Yellow,
+            ),
+            (
+                "test_pressure_yellow_at_84",
+                840,
+                1000,
+                MemoryPressure::Yellow,
+            ),
+            (
+                "test_pressure_orange_at_85",
+                850,
+                1000,
+                MemoryPressure::Orange,
+            ),
+            (
+                "test_pressure_orange_at_94",
+                940,
+                1000,
+                MemoryPressure::Orange,
+            ),
+            ("test_pressure_red_at_95", 950, 1000, MemoryPressure::Red),
+            ("test_pressure_red_at_100", 1000, 1000, MemoryPressure::Red),
+            // Can happen briefly before spill kicks in
+            (
+                "test_pressure_red_over_limit",
+                1100,
+                1000,
+                MemoryPressure::Red,
+            ),
+            // Unlimited pool should always be Green
+            (
+                "test_pressure_green_for_zero_limit",
+                999,
+                0,
+                MemoryPressure::Green,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, used, limit, want) in cases {
+            let got = MemoryPressure::from_usage(used, limit);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn test_pressure_green_below_70() {
-        assert_eq!(MemoryPressure::from_usage(690, 1000), MemoryPressure::Green);
-    }
-
-    #[test]
-    fn test_pressure_yellow_at_70() {
-        assert_eq!(
-            MemoryPressure::from_usage(700, 1000),
-            MemoryPressure::Yellow
-        );
-    }
-
-    #[test]
-    fn test_pressure_yellow_at_84() {
-        assert_eq!(
-            MemoryPressure::from_usage(840, 1000),
-            MemoryPressure::Yellow
-        );
-    }
-
-    #[test]
-    fn test_pressure_orange_at_85() {
-        assert_eq!(
-            MemoryPressure::from_usage(850, 1000),
-            MemoryPressure::Orange
-        );
-    }
-
-    #[test]
-    fn test_pressure_orange_at_94() {
-        assert_eq!(
-            MemoryPressure::from_usage(940, 1000),
-            MemoryPressure::Orange
-        );
-    }
-
-    #[test]
-    fn test_pressure_red_at_95() {
-        assert_eq!(MemoryPressure::from_usage(950, 1000), MemoryPressure::Red);
-    }
-
-    #[test]
-    fn test_pressure_red_at_100() {
-        assert_eq!(MemoryPressure::from_usage(1000, 1000), MemoryPressure::Red);
-    }
-
-    #[test]
-    fn test_pressure_red_over_limit() {
-        // Can happen briefly before spill kicks in
-        assert_eq!(MemoryPressure::from_usage(1100, 1000), MemoryPressure::Red);
-    }
-
-    #[test]
-    fn test_pressure_green_for_zero_limit() {
-        // Unlimited pool should always be Green
-        assert_eq!(MemoryPressure::from_usage(999, 0), MemoryPressure::Green);
-    }
-
-    #[test]
-    fn test_admits_new_query() {
-        assert!(MemoryPressure::Green.admits_new_query());
-        assert!(MemoryPressure::Yellow.admits_new_query());
-        assert!(MemoryPressure::Orange.admits_new_query());
-        assert!(!MemoryPressure::Red.admits_new_query());
-    }
-
-    #[test]
-    fn test_gauge_values() {
-        assert_eq!(MemoryPressure::Green.as_gauge(), 0.0);
-        assert_eq!(MemoryPressure::Yellow.as_gauge(), 1.0);
-        assert_eq!(MemoryPressure::Orange.as_gauge(), 2.0);
-        assert_eq!(MemoryPressure::Red.as_gauge(), 3.0);
-    }
-
-    #[test]
-    fn test_display() {
-        assert_eq!(format!("{}", MemoryPressure::Green), "green");
-        assert_eq!(format!("{}", MemoryPressure::Red), "red");
+    fn pressure_enum_mappings_table() {
+        let d = |v: &dyn std::fmt::Debug| format!("{v:?}");
+        // (label, got, want), both rendered with Debug
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "test_admits_new_query (green)",
+                d(&MemoryPressure::Green.admits_new_query()),
+                d(&true),
+            ),
+            (
+                "test_admits_new_query (yellow)",
+                d(&MemoryPressure::Yellow.admits_new_query()),
+                d(&true),
+            ),
+            (
+                "test_admits_new_query (orange)",
+                d(&MemoryPressure::Orange.admits_new_query()),
+                d(&true),
+            ),
+            (
+                "test_admits_new_query (red)",
+                d(&MemoryPressure::Red.admits_new_query()),
+                d(&false),
+            ),
+            (
+                "test_gauge_values (green)",
+                d(&MemoryPressure::Green.as_gauge()),
+                d(&0.0f64),
+            ),
+            (
+                "test_gauge_values (yellow)",
+                d(&MemoryPressure::Yellow.as_gauge()),
+                d(&1.0f64),
+            ),
+            (
+                "test_gauge_values (orange)",
+                d(&MemoryPressure::Orange.as_gauge()),
+                d(&2.0f64),
+            ),
+            (
+                "test_gauge_values (red)",
+                d(&MemoryPressure::Red.as_gauge()),
+                d(&3.0f64),
+            ),
+            (
+                "test_display (green)",
+                format!("{}", MemoryPressure::Green),
+                "green".to_string(),
+            ),
+            (
+                "test_display (red)",
+                format!("{}", MemoryPressure::Red),
+                "red".to_string(),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

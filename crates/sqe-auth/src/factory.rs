@@ -363,12 +363,13 @@ mod tests {
     use crate::provider::FlightCredentials;
 
     // -----------------------------------------------------------------------
-    // Anonymous provider via factory
+    // Chains built from the providers array (anonymous, OIDC password, both)
+    // and from the legacy keycloak fields
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn build_chain_with_anonymous_provider() {
-        let config = AuthConfig {
+    async fn build_chain_table() {
+        let config_with = |providers: Vec<AuthProviderConfig>| AuthConfig {
             keycloak_url: String::new(),
             realm: String::new(),
             client_id: String::new(),
@@ -378,139 +379,88 @@ mod tests {
             ssl_verification: true,
             tls_skip_verify: false,
             roles_claim: "realm_access.roles".to_string(),
-            providers: vec![AuthProviderConfig::Anonymous {
-                user: "dev-user".to_string(),
-                roles: vec!["admin".to_string()],
-            }],
+            providers,
             role_mappings: HashMap::new(),
             external: None,
             admin_roles: Vec::new(),
             refresh_roles: Vec::new(),
         };
-
-        let chain = build_auth_chain(&config).await.expect("should build chain");
-        assert_eq!(chain.len(), 1);
-
-        let identity = chain
-            .authenticate(&FlightCredentials::default())
-            .await
-            .expect("anonymous should always succeed");
-        assert_eq!(identity.user_id, "dev-user");
-        assert_eq!(identity.roles, vec!["admin"]);
-    }
-
-    // -----------------------------------------------------------------------
-    // OIDC password provider via factory (construction only, no network)
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn build_chain_with_oidc_provider() {
-        let config = AuthConfig {
-            keycloak_url: String::new(),
-            realm: String::new(),
-            client_id: String::new(),
-            client_secret: sqe_core::SecretString::default(),
-            token_endpoint: String::new(),
-            token_refresh_buffer_secs: 60,
-            ssl_verification: true,
-            tls_skip_verify: false,
+        let oidc_password = || AuthProviderConfig::OidcPassword {
+            token_url: "http://localhost:8080/token".to_string(),
+            client_id: "sqe".to_string(),
+            client_secret: "secret".to_string(),
             roles_claim: "realm_access.roles".to_string(),
-            providers: vec![AuthProviderConfig::OidcPassword {
-                token_url: "http://localhost:8080/token".to_string(),
-                client_id: "sqe".to_string(),
-                client_secret: "secret".to_string(),
-                roles_claim: "realm_access.roles".to_string(),
-                subject_claim: "sub".to_string(),
-                email_claim: String::new(),
-                groups_claim: String::new(),
-                fallthrough_on_reject: false,
-            }],
-            role_mappings: HashMap::new(),
-            external: None,
-            admin_roles: Vec::new(),
-            refresh_roles: Vec::new(),
+            subject_claim: "sub".to_string(),
+            email_claim: String::new(),
+            groups_claim: String::new(),
+            fallthrough_on_reject: false,
         };
-
-        let chain = build_auth_chain(&config).await.expect("should build chain");
-        assert_eq!(chain.len(), 1);
-    }
-
-    // -----------------------------------------------------------------------
-    // Multi-provider chain
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn build_chain_multi_provider() {
-        let config = AuthConfig {
-            keycloak_url: String::new(),
-            realm: String::new(),
-            client_id: String::new(),
-            client_secret: sqe_core::SecretString::default(),
-            token_endpoint: String::new(),
-            token_refresh_buffer_secs: 60,
-            ssl_verification: true,
-            tls_skip_verify: false,
-            roles_claim: "realm_access.roles".to_string(),
-            providers: vec![
-                AuthProviderConfig::OidcPassword {
-                    token_url: "http://localhost:8080/token".to_string(),
-                    client_id: "sqe".to_string(),
-                    client_secret: "secret".to_string(),
-                    roles_claim: "realm_access.roles".to_string(),
-                    subject_claim: "sub".to_string(),
-                    email_claim: String::new(),
-                    groups_claim: String::new(),
-                    fallthrough_on_reject: false,
+        // (label, config, expected chain length, expected default-credentials
+        // identity as (user, roles) when the chain is asked to authenticate)
+        let cases: Vec<(&str, AuthConfig, usize, Option<(&str, Vec<&str>)>)> = vec![
+            (
+                // Anonymous provider via factory.
+                "build_chain_with_anonymous_provider",
+                config_with(vec![AuthProviderConfig::Anonymous {
+                    user: "dev-user".to_string(),
+                    roles: vec!["admin".to_string()],
+                }]),
+                1,
+                Some(("dev-user", vec!["admin"])),
+            ),
+            (
+                // OIDC password provider via factory (construction only, no network).
+                "build_chain_with_oidc_provider",
+                config_with(vec![oidc_password()]),
+                1,
+                None,
+            ),
+            (
+                // Multi-provider chain. With empty credentials, OIDC returns
+                // NotMyCredentials and anonymous catches everything.
+                "build_chain_multi_provider",
+                config_with(vec![
+                    oidc_password(),
+                    AuthProviderConfig::Anonymous {
+                        user: "fallback".to_string(),
+                        roles: vec!["public".to_string()],
+                    },
+                ]),
+                2,
+                Some(("fallback", vec!["public"])),
+            ),
+            (
+                // Legacy fallback (no providers array).
+                "build_chain_legacy_fallback",
+                AuthConfig {
+                    keycloak_url: "http://localhost:8080".to_string(),
+                    realm: "test".to_string(),
+                    client_id: "sqe-client".to_string(),
+                    client_secret: sqe_core::SecretString::new("secret".to_string()),
+                    ssl_verification: false,
+                    ..config_with(Vec::new())
                 },
-                AuthProviderConfig::Anonymous {
-                    user: "fallback".to_string(),
-                    roles: vec!["public".to_string()],
-                },
-            ],
-            role_mappings: HashMap::new(),
-            external: None,
-            admin_roles: Vec::new(),
-            refresh_roles: Vec::new(),
-        };
+                1,
+                None,
+            ),
+        ];
 
-        let chain = build_auth_chain(&config).await.expect("should build chain");
-        assert_eq!(chain.len(), 2);
-
-        // With empty credentials, OIDC should return NotMyCredentials,
-        // and anonymous should catch everything.
-        let identity = chain
-            .authenticate(&FlightCredentials::default())
-            .await
-            .expect("anonymous fallback should succeed");
-        assert_eq!(identity.user_id, "fallback");
-    }
-
-    // -----------------------------------------------------------------------
-    // Legacy fallback (no providers array)
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn build_chain_legacy_fallback() {
-        let config = AuthConfig {
-            keycloak_url: "http://localhost:8080".to_string(),
-            realm: "test".to_string(),
-            client_id: "sqe-client".to_string(),
-            client_secret: sqe_core::SecretString::new("secret".to_string()),
-            token_endpoint: String::new(),
-            token_refresh_buffer_secs: 60,
-            ssl_verification: false,
-            tls_skip_verify: false,
-            roles_claim: "realm_access.roles".to_string(),
-            providers: Vec::new(),
-            role_mappings: HashMap::new(),
-            external: None,
-            admin_roles: Vec::new(),
-            refresh_roles: Vec::new(),
-        };
-
-        let chain = build_auth_chain(&config).await.expect("should build chain");
-        assert_eq!(chain.len(), 1);
-        assert!(!chain.is_empty());
+        let mut failures = Vec::new();
+        for (label, config, want_len, want_identity) in cases {
+            let chain = build_auth_chain(&config).await.expect("should build chain");
+            if chain.len() != want_len || chain.is_empty() {
+                failures.push(format!("{label}: len {}, want {want_len}", chain.len()));
+            }
+            if let Some((user, roles)) = want_identity {
+                match chain.authenticate(&FlightCredentials::default()).await {
+                    Ok(identity) if identity.user_id == user && identity.roles == roles => {}
+                    other => {
+                        failures.push(format!("{label}: got {other:?}, want {user:?} {roles:?}"))
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------

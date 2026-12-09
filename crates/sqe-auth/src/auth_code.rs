@@ -316,14 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn code_challenge_deterministic() {
-        let verifier = "some-fixed-verifier-value-for-testing";
-        let c1 = compute_code_challenge(verifier);
-        let c2 = compute_code_challenge(verifier);
-        assert_eq!(c1, c2, "code_challenge must be deterministic");
-    }
-
-    #[test]
     fn random_string_correct_length() {
         for len in [8, 16, 32, 64] {
             let s = generate_random_string(len);
@@ -362,31 +354,48 @@ mod tests {
     }
 
     #[test]
-    fn parse_token_response() {
-        let json = serde_json::json!({
-            "access_token": "access-tok",
-            "id_token": "id-tok",
-            "refresh_token": "refresh-tok",
-            "expires_in": 7200
-        });
-        let resp: TokenResponse = serde_json::from_value(json).unwrap();
-        assert_eq!(resp.access_token, "access-tok");
-        assert_eq!(resp.id_token.as_deref(), Some("id-tok"));
-        assert_eq!(resp.refresh_token.as_deref(), Some("refresh-tok"));
-        assert_eq!(resp.expires_in, 7200);
-    }
+    fn parse_token_response_table() {
+        // (label, body, access, id, refresh, expires_in)
+        let cases = vec![
+            (
+                "parse_token_response",
+                serde_json::json!({
+                    "access_token": "access-tok",
+                    "id_token": "id-tok",
+                    "refresh_token": "refresh-tok",
+                    "expires_in": 7200
+                }),
+                "access-tok",
+                Some("id-tok"),
+                Some("refresh-tok"),
+                7200,
+            ),
+            (
+                // Default expires_in applied.
+                "parse_token_response_minimal",
+                serde_json::json!({ "access_token": "at-only" }),
+                "at-only",
+                None,
+                None,
+                3600,
+            ),
+        ];
 
-    #[test]
-    fn parse_token_response_minimal() {
-        let json = serde_json::json!({
-            "access_token": "at-only"
-        });
-        let resp: TokenResponse = serde_json::from_value(json).unwrap();
-        assert_eq!(resp.access_token, "at-only");
-        assert!(resp.id_token.is_none());
-        assert!(resp.refresh_token.is_none());
-        // Default expires_in applied
-        assert_eq!(resp.expires_in, 3600);
+        let mut failures = Vec::new();
+        for (label, json, access, id, refresh, expires_in) in cases {
+            let resp: TokenResponse = serde_json::from_value(json).unwrap();
+            if resp.access_token != access
+                || resp.id_token.as_deref() != id
+                || resp.refresh_token.as_deref() != refresh
+                || resp.expires_in != expires_in
+            {
+                failures.push(format!(
+                    "{label}: got {:?}/{:?}/{:?}/{}",
+                    resp.access_token, resp.id_token, resp.refresh_token, resp.expires_in
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
 

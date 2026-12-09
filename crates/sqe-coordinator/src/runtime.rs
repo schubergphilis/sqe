@@ -225,30 +225,27 @@ mod tests {
     }
 
     #[test]
-    fn test_default_memory_limit_applied() {
-        let config = config_no_spill("8GB");
-        let runtime =
-            build_coordinator_runtime(&config, &StorageConfig::default()).expect("should build");
-
-        // 8GB = 8 * 1024^3 = 8_589_934_592 bytes
-        let expected_bytes = 8 * 1024 * 1024 * 1024;
-        match runtime.memory_pool.memory_limit() {
-            MemoryLimit::Finite(limit) => assert_eq!(limit, expected_bytes),
-            _ => panic!("Expected Finite memory limit"),
+    fn coordinator_memory_limit_table() {
+        // (label, configured limit, want pool limit in bytes)
+        let cases = [
+            // 8GB = 8 * 1024^3 = 8_589_934_592 bytes
+            ("test_default_memory_limit_applied", "8GB", 8u64 << 30),
+            ("test_custom_memory_limit_512mb", "512MB", 512 * 1024 * 1024),
+        ];
+        let mut failures = Vec::new();
+        for (label, limit, want_bytes) in cases {
+            let config = config_no_spill(limit);
+            let runtime = build_coordinator_runtime(&config, &StorageConfig::default())
+                .unwrap_or_else(|e| panic!("{label}: should build: {e:?}"));
+            match runtime.memory_pool.memory_limit() {
+                MemoryLimit::Finite(got) if got as u64 == want_bytes => {}
+                MemoryLimit::Finite(got) => {
+                    failures.push(format!("{label}: got {got} bytes, want {want_bytes}"))
+                }
+                _ => failures.push(format!("{label}: expected a Finite memory limit")),
+            }
         }
-    }
-
-    #[test]
-    fn test_custom_memory_limit_512mb() {
-        let config = config_no_spill("512MB");
-        let runtime = build_coordinator_runtime(&config, &StorageConfig::default())
-            .expect("should build with 512MB limit");
-
-        let expected_bytes = 512 * 1024 * 1024;
-        match runtime.memory_pool.memory_limit() {
-            MemoryLimit::Finite(limit) => assert_eq!(limit, expected_bytes),
-            _ => panic!("Expected Finite memory limit"),
-        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

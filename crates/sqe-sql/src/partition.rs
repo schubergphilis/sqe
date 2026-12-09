@@ -424,74 +424,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passthrough_when_clause_absent() {
-        let sql = "CREATE TABLE t (id BIGINT)";
-        assert_eq!(normalize_partitioned_by(sql), sql);
+    fn normalize_partitioned_by_unchanged_table() {
+        let cases = [
+            (
+                "passthrough_when_clause_absent",
+                "CREATE TABLE t (id BIGINT)",
+            ),
+            // A Hive `CREATE EXTERNAL TABLE`'s `PARTITIONED BY (col type)`
+            // clause must survive untouched: rewriting it to `PARTITION BY`
+            // sends a typed column def into the Iceberg transform-expression
+            // grammar, which does not accept it (`dt string` is not a valid
+            // expression), breaking a statement sqlparser-rs already parses
+            // correctly on its own.
+            (
+                "create_external_table_partitioned_by_is_left_untouched",
+                "CREATE EXTERNAL TABLE t (id BIGINT) PARTITIONED BY (dt STRING) \
+                 LOCATION 's3://bucket/t/'",
+            ),
+            // A leading comment must not defeat the `CREATE EXTERNAL TABLE`
+            // detection, the same way `looks_like_create_external_table` in
+            // `sqe-cli::embedded` skips comments before its own prefix check.
+            (
+                "create_external_table_partitioned_by_survives_a_leading_comment",
+                "-- a comment\nCREATE EXTERNAL TABLE t (id BIGINT) \
+                 PARTITIONED BY (dt STRING) LOCATION 's3://bucket/t/'",
+            ),
+            (
+                "does_not_corrupt_identifiers_with_partitioned_substring",
+                "CREATE TABLE my_partitioned_table (id BIGINT)",
+            ),
+            (
+                "does_not_rewrite_inside_string_literal",
+                "CREATE TABLE t (id BIGINT) COMMENT 'a partitioned by table'",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let got = normalize_partitioned_by(sql);
+            if got != sql {
+                failures.push(format!("{label}: got {got:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn rewrites_uppercase_keyword() {
-        let sql = "CREATE TABLE t (id BIGINT, ts TIMESTAMP) PARTITIONED BY (day(ts))";
-        let out = normalize_partitioned_by(sql);
-        assert!(out.contains("PARTITION BY (day(ts))"));
-        assert!(!out.contains("PARTITIONED"));
-    }
-
-    #[test]
-    fn rewrites_lowercase_keyword() {
-        let sql = "create table t (id bigint, ts timestamp) partitioned by (day(ts))";
-        let out = normalize_partitioned_by(sql);
-        assert!(out.contains("PARTITION BY (day(ts))"));
-        assert!(!out.to_lowercase().contains("partitioned"));
-    }
-
-    #[test]
-    fn rewrites_mixed_case_keyword() {
-        let sql = "CREATE TABLE t (id BIGINT) PartiTioned bY (id)";
-        let out = normalize_partitioned_by(sql);
-        assert!(out.contains("PARTITION BY (id)"));
-    }
-
-    /// A Hive `CREATE EXTERNAL TABLE`'s `PARTITIONED BY (col type)` clause
-    /// must survive untouched: rewriting it to `PARTITION BY` sends a typed
-    /// column def into the Iceberg transform-expression grammar, which does
-    /// not accept it (`dt string` is not a valid expression), breaking a
-    /// statement sqlparser-rs already parses correctly on its own.
-    #[test]
-    fn create_external_table_partitioned_by_is_left_untouched() {
-        let sql = "CREATE EXTERNAL TABLE t (id BIGINT) PARTITIONED BY (dt STRING) \
-                    LOCATION 's3://bucket/t/'";
-        assert_eq!(normalize_partitioned_by(sql), sql);
-    }
-
-    /// A leading comment must not defeat the `CREATE EXTERNAL TABLE`
-    /// detection, the same way `looks_like_create_external_table` in
-    /// `sqe-cli::embedded` skips comments before its own prefix check.
-    #[test]
-    fn create_external_table_partitioned_by_survives_a_leading_comment() {
-        let sql = "-- a comment\nCREATE EXTERNAL TABLE t (id BIGINT) \
-                    PARTITIONED BY (dt STRING) LOCATION 's3://bucket/t/'";
-        assert_eq!(normalize_partitioned_by(sql), sql);
-    }
-
-    #[test]
-    fn does_not_corrupt_identifiers_with_partitioned_substring() {
-        let sql = "CREATE TABLE my_partitioned_table (id BIGINT)";
-        assert_eq!(normalize_partitioned_by(sql), sql);
-    }
-
-    #[test]
-    fn does_not_rewrite_inside_string_literal() {
-        let sql = "CREATE TABLE t (id BIGINT) COMMENT 'a partitioned by table'";
-        assert_eq!(normalize_partitioned_by(sql), sql);
-    }
-
-    #[test]
-    fn handles_multiple_columns() {
-        let sql = "CREATE TABLE t (id BIGINT, ts TIMESTAMP, region STRING) \
-                   PARTITIONED BY (day(ts), bucket(8, id), region)";
-        let out = normalize_partitioned_by(sql);
-        assert!(out.contains("PARTITION BY (day(ts), bucket(8, id), region)"));
+    fn normalize_partitioned_by_contains_table() {
+        // (label, input, output must contain, lowercased output must lack)
+        let cases: [(&str, &str, &str, Option<&str>); 4] = [
+            (
+                "rewrites_uppercase_keyword",
+                "CREATE TABLE t (id BIGINT, ts TIMESTAMP) PARTITIONED BY (day(ts))",
+                "PARTITION BY (day(ts))",
+                Some("partitioned"),
+            ),
+            (
+                "rewrites_lowercase_keyword",
+                "create table t (id bigint, ts timestamp) partitioned by (day(ts))",
+                "PARTITION BY (day(ts))",
+                Some("partitioned"),
+            ),
+            (
+                "rewrites_mixed_case_keyword",
+                "CREATE TABLE t (id BIGINT) PartiTioned bY (id)",
+                "PARTITION BY (id)",
+                None,
+            ),
+            (
+                "handles_multiple_columns",
+                "CREATE TABLE t (id BIGINT, ts TIMESTAMP, region STRING) \
+                 PARTITIONED BY (day(ts), bucket(8, id), region)",
+                "PARTITION BY (day(ts), bucket(8, id), region)",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want, lacks) in cases {
+            let out = normalize_partitioned_by(sql);
+            if !out.contains(want) {
+                failures.push(format!("{label}: {out:?} lacks {want:?}"));
+            }
+            if let Some(bad) = lacks {
+                if out.to_lowercase().contains(bad) {
+                    failures.push(format!("{label}: {out:?} still has {bad:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn normalize(sql: &str) -> String {
@@ -502,17 +521,37 @@ mod tests {
         Parser::parse_sql(&GenericDialect {}, sql).is_ok()
     }
 
-    /// `PARTITIONED BY (...) TBLPROPERTIES (...)` is the Spark order; the
-    /// rewritten `PARTITION BY` must follow `TBLPROPERTIES` for sqlparser.
     #[test]
-    fn tblproperties_after_partitioned_by_moves_in_front() {
-        let sql = "CREATE TABLE t (id BIGINT, region STRING) PARTITIONED BY (region) \
-                   TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')";
-        assert_eq!(
-            normalize(sql),
-            "CREATE TABLE t (id BIGINT, region STRING) \
-             TBLPROPERTIES ('write.delete.mode' = 'merge-on-read') PARTITION BY (region)"
-        );
+    fn normalize_and_reorder_exact_table() {
+        let cases = [
+            // `PARTITIONED BY (...) TBLPROPERTIES (...)` is the Spark order;
+            // the rewritten `PARTITION BY` must follow `TBLPROPERTIES` for
+            // sqlparser.
+            (
+                "tblproperties_after_partitioned_by_moves_in_front",
+                "CREATE TABLE t (id BIGINT, region STRING) PARTITIONED BY (region) \
+                 TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')",
+                "CREATE TABLE t (id BIGINT, region STRING) \
+                 TBLPROPERTIES ('write.delete.mode' = 'merge-on-read') PARTITION BY (region)",
+            ),
+            // Clause text moves whole: quote-doubled strings, the transform
+            // list and the query after `AS` reach the parser unchanged.
+            (
+                "moved_clauses_keep_their_text",
+                "CREATE TABLE t PARTITIONED BY (bucket(4, id)) LOCATION 's3://it''s' \
+                 TBLPROPERTIES ('k' = 'a''b') AS SELECT 1 AS id",
+                "CREATE TABLE t LOCATION 's3://it''s' TBLPROPERTIES ('k' = 'a''b') \
+                 PARTITION BY (bucket(4, id)) AS SELECT 1 AS id",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = normalize(sql);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -540,19 +579,6 @@ mod tests {
         })
         .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    /// Clause text moves whole: quote-doubled strings, the transform list and
-    /// the query after `AS` reach the parser unchanged.
-    #[test]
-    fn moved_clauses_keep_their_text() {
-        let sql = "CREATE TABLE t PARTITIONED BY (bucket(4, id)) LOCATION 's3://it''s' \
-                   TBLPROPERTIES ('k' = 'a''b') AS SELECT 1 AS id";
-        assert_eq!(
-            normalize(sql),
-            "CREATE TABLE t LOCATION 's3://it''s' TBLPROPERTIES ('k' = 'a''b') \
-             PARTITION BY (bucket(4, id)) AS SELECT 1 AS id"
-        );
     }
 
     /// sqlparser keeps `COMMENT`, `WITH (...)` and `TBLPROPERTIES` in one
@@ -646,24 +672,32 @@ mod tests {
     }
 
     #[test]
-    fn sql_that_parses_is_left_alone() {
-        let sql = "CREATE TABLE t (id BIGINT) TBLPROPERTIES ('a' = 'b') PARTITION BY (id)";
-        assert_eq!(reorder_create_table_clauses(sql), sql);
-    }
-
-    /// Only `USING iceberg` is dropped. Another provider keeps its parse error
-    /// rather than silently becoming an Iceberg table.
-    #[test]
-    fn other_providers_are_not_dropped() {
-        let sql = "CREATE TABLE t (id BIGINT) USING delta";
-        assert_eq!(reorder_create_table_clauses(sql), sql);
-    }
-
-    #[test]
-    fn unknown_clause_leaves_the_statement_as_written() {
-        let sql = "CREATE TABLE t (id BIGINT) PARTITION BY (id) STORED AS PARQUET \
-                   TBLPROPERTIES ('a' = 'b')";
-        assert_eq!(reorder_create_table_clauses(sql), sql);
+    fn reorder_create_table_clauses_unchanged_table() {
+        let cases = [
+            (
+                "sql_that_parses_is_left_alone",
+                "CREATE TABLE t (id BIGINT) TBLPROPERTIES ('a' = 'b') PARTITION BY (id)",
+            ),
+            // Only `USING iceberg` is dropped. Another provider keeps its
+            // parse error rather than silently becoming an Iceberg table.
+            (
+                "other_providers_are_not_dropped",
+                "CREATE TABLE t (id BIGINT) USING delta",
+            ),
+            (
+                "unknown_clause_leaves_the_statement_as_written",
+                "CREATE TABLE t (id BIGINT) PARTITION BY (id) STORED AS PARQUET \
+                 TBLPROPERTIES ('a' = 'b')",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let got = reorder_create_table_clauses(sql);
+            if got != sql {
+                failures.push(format!("{label}: got {got:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The `rewrite_data_files_distributed_parity` IT's DDL, through the whole

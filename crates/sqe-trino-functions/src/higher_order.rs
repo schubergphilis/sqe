@@ -504,68 +504,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_match_matches_trino() {
-        assert_eq!(
-            one_bool("SELECT all_match(make_array(2, 4, 6), x -> x % 2 = 0)").await,
-            Some(true)
-        );
-        assert_eq!(
-            one_bool("SELECT all_match(make_array(2, 3, 4), x -> x % 2 = 0)").await,
-            Some(false)
-        );
-        // Empty array: vacuously true. `array_filter` is a DataFusion built-in
-        // (always registered); the Trino `filter` alias is not set up in this
-        // module's isolated test context.
-        assert_eq!(
-            one_bool("SELECT all_match(array_filter(make_array(1), x -> x > 9), x -> x > 0)").await,
-            Some(true)
-        );
-        // No false, but a NULL predicate result: NULL.
-        assert_eq!(
-            one_bool("SELECT all_match(make_array(2, CAST(NULL AS bigint)), x -> x % 2 = 0)").await,
-            None
-        );
-        // A false element dominates a NULL: false.
-        assert_eq!(
-            one_bool("SELECT all_match(make_array(3, CAST(NULL AS bigint)), x -> x % 2 = 0)").await,
-            Some(false)
-        );
-    }
-
-    #[tokio::test]
-    async fn none_match_matches_trino() {
-        assert_eq!(
-            one_bool("SELECT none_match(make_array(1, 3, 5), x -> x % 2 = 0)").await,
-            Some(true)
-        );
-        assert_eq!(
-            one_bool("SELECT none_match(make_array(1, 2, 3), x -> x % 2 = 0)").await,
-            Some(false)
-        );
-        // A true element dominates a NULL: false.
-        assert_eq!(
-            one_bool("SELECT none_match(make_array(2, CAST(NULL AS bigint)), x -> x % 2 = 0)")
-                .await,
-            Some(false)
-        );
-        // No true, but a NULL predicate result: NULL.
-        assert_eq!(
-            one_bool("SELECT none_match(make_array(1, CAST(NULL AS bigint)), x -> x % 2 = 0)")
-                .await,
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn primary_names_resolve() {
-        assert_eq!(
-            one_bool("SELECT array_all_match(make_array(2, 4), x -> x % 2 = 0)").await,
-            Some(true)
-        );
-        assert_eq!(
-            one_bool("SELECT array_none_match(make_array(1, 3), x -> x % 2 = 0)").await,
-            Some(true)
-        );
+    async fn match_predicates_match_trino() {
+        // (label, sql, expected)
+        let cases: [(&str, &str, Option<bool>); 11] = [
+            (
+                "all_match_matches_trino/all_true",
+                "SELECT all_match(make_array(2, 4, 6), x -> x % 2 = 0)",
+                Some(true),
+            ),
+            (
+                "all_match_matches_trino/one_false",
+                "SELECT all_match(make_array(2, 3, 4), x -> x % 2 = 0)",
+                Some(false),
+            ),
+            // Empty array: vacuously true. `array_filter` is a DataFusion built-in
+            // (always registered); the Trino `filter` alias is not set up in this
+            // module's isolated test context.
+            (
+                "all_match_matches_trino/empty",
+                "SELECT all_match(array_filter(make_array(1), x -> x > 9), x -> x > 0)",
+                Some(true),
+            ),
+            // No false, but a NULL predicate result: NULL.
+            (
+                "all_match_matches_trino/null_result",
+                "SELECT all_match(make_array(2, CAST(NULL AS bigint)), x -> x % 2 = 0)",
+                None,
+            ),
+            // A false element dominates a NULL: false.
+            (
+                "all_match_matches_trino/false_beats_null",
+                "SELECT all_match(make_array(3, CAST(NULL AS bigint)), x -> x % 2 = 0)",
+                Some(false),
+            ),
+            (
+                "none_match_matches_trino/none_true",
+                "SELECT none_match(make_array(1, 3, 5), x -> x % 2 = 0)",
+                Some(true),
+            ),
+            (
+                "none_match_matches_trino/one_true",
+                "SELECT none_match(make_array(1, 2, 3), x -> x % 2 = 0)",
+                Some(false),
+            ),
+            // A true element dominates a NULL: false.
+            (
+                "none_match_matches_trino/true_beats_null",
+                "SELECT none_match(make_array(2, CAST(NULL AS bigint)), x -> x % 2 = 0)",
+                Some(false),
+            ),
+            // No true, but a NULL predicate result: NULL.
+            (
+                "none_match_matches_trino/null_result",
+                "SELECT none_match(make_array(1, CAST(NULL AS bigint)), x -> x % 2 = 0)",
+                None,
+            ),
+            (
+                "primary_names_resolve/array_all_match",
+                "SELECT array_all_match(make_array(2, 4), x -> x % 2 = 0)",
+                Some(true),
+            ),
+            (
+                "primary_names_resolve/array_none_match",
+                "SELECT array_none_match(make_array(1, 3), x -> x % 2 = 0)",
+                Some(true),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = one_bool(sql).await;
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     async fn one_i64(sql: &str) -> Option<i64> {
@@ -585,56 +597,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reduce_folds_left() {
-        // Sum. finish is identity.
-        assert_eq!(
-            one_i64(
-                "SELECT reduce(make_array(1, 2, 3, 4), CAST(0 AS bigint), (s, x) -> s + x, s -> s)"
-            )
-            .await,
-            Some(10)
-        );
-        // Sum then double in the finish lambda: (1+2+3) * 2 = 12.
-        assert_eq!(
-            one_i64(
-                "SELECT reduce(make_array(1, 2, 3), CAST(0 AS bigint), (s, x) -> s + x, s -> s * 2)"
-            )
-            .await,
-            Some(12)
-        );
-    }
-
-    #[tokio::test]
-    async fn reduce_empty_array_returns_finish_of_init() {
-        // Empty array: no combine steps, so finish is applied to the initial state.
-        assert_eq!(
-            one_i64(
-                "SELECT reduce(array_filter(make_array(1), x -> x > 9), CAST(7 AS bigint), (s, x) -> s + x, s -> s * 10)"
-            )
-            .await,
-            Some(70)
-        );
-    }
-
-    #[tokio::test]
-    async fn reduce_null_array_is_null() {
-        assert_eq!(
-            one_i64(
-                "SELECT reduce(CAST(NULL AS bigint[]), CAST(0 AS bigint), (s, x) -> s + x, s -> s)"
-            )
-            .await,
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn reduce_primary_name_resolves() {
-        assert_eq!(
-            one_i64(
-                "SELECT array_reduce(make_array(2, 3), CAST(1 AS bigint), (s, x) -> s * x, s -> s)"
-            )
-            .await,
-            Some(6)
-        );
+    async fn reduce_cases() {
+        // (label, sql, expected)
+        let cases: [(&str, &str, Option<i64>); 5] = [
+            // Sum. finish is identity.
+            (
+                "reduce_folds_left/sum",
+                "SELECT reduce(make_array(1, 2, 3, 4), CAST(0 AS bigint), (s, x) -> s + x, s -> s)",
+                Some(10),
+            ),
+            // Sum then double in the finish lambda: (1+2+3) * 2 = 12.
+            (
+                "reduce_folds_left/finish_doubles",
+                "SELECT reduce(make_array(1, 2, 3), CAST(0 AS bigint), (s, x) -> s + x, s -> s * 2)",
+                Some(12),
+            ),
+            // Empty array: no combine steps, so finish is applied to the initial state.
+            (
+                "reduce_empty_array_returns_finish_of_init",
+                "SELECT reduce(array_filter(make_array(1), x -> x > 9), CAST(7 AS bigint), (s, x) -> s + x, s -> s * 10)",
+                Some(70),
+            ),
+            (
+                "reduce_null_array_is_null",
+                "SELECT reduce(CAST(NULL AS bigint[]), CAST(0 AS bigint), (s, x) -> s + x, s -> s)",
+                None,
+            ),
+            (
+                "reduce_primary_name_resolves",
+                "SELECT array_reduce(make_array(2, 3), CAST(1 AS bigint), (s, x) -> s * x, s -> s)",
+                Some(6),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = one_i64(sql).await;
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

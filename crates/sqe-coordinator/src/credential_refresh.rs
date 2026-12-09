@@ -508,54 +508,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fragments_needing_refresh_expired() {
-        let tracker = CredentialRefreshTracker::with_refresh_buffer(300);
-
-        // Credential expires in 2 minutes — within the 5-minute buffer
-        tracker
-            .register(
-                "frag-soon".to_string(),
-                "http://w1:50052".to_string(),
-                Some(Utc::now() + Duration::seconds(120)),
-            )
-            .await;
-
-        let needing = tracker.fragments_needing_refresh().await;
-        assert_eq!(needing.len(), 1);
-        assert_eq!(needing[0].fragment_id, "frag-soon");
-    }
-
-    #[tokio::test]
-    async fn test_fragments_needing_refresh_not_yet() {
-        let tracker = CredentialRefreshTracker::with_refresh_buffer(300);
-
-        // Credential expires in 1 hour — well outside the 5-minute buffer
-        tracker
-            .register(
-                "frag-safe".to_string(),
-                "http://w1:50052".to_string(),
-                Some(Utc::now() + Duration::hours(1)),
-            )
-            .await;
-
-        let needing = tracker.fragments_needing_refresh().await;
-        assert!(needing.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_fragments_without_expiry_not_refreshed() {
-        let tracker = CredentialRefreshTracker::with_refresh_buffer(300);
-
-        tracker
-            .register(
-                "frag-no-expiry".to_string(),
-                "http://w1:50052".to_string(),
+    async fn fragments_needing_refresh_table() {
+        // (label, fragment id, seconds until expiry (None = no expiry), want ids needing refresh)
+        let cases: Vec<(&str, &str, Option<i64>, Vec<&str>)> = vec![
+            // Credential expires in 2 minutes: within the 5-minute buffer
+            (
+                "test_fragments_needing_refresh_expired",
+                "frag-soon",
+                Some(120),
+                vec!["frag-soon"],
+            ),
+            // Credential expires in 1 hour: well outside the 5-minute buffer
+            (
+                "test_fragments_needing_refresh_not_yet",
+                "frag-safe",
+                Some(3600),
+                vec![],
+            ),
+            (
+                "test_fragments_without_expiry_not_refreshed",
+                "frag-no-expiry",
                 None,
-            )
-            .await;
-
-        let needing = tracker.fragments_needing_refresh().await;
-        assert!(needing.is_empty());
+                vec![],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, id, expires_in, want) in cases {
+            let tracker = CredentialRefreshTracker::with_refresh_buffer(300);
+            tracker
+                .register(
+                    id.to_string(),
+                    "http://w1:50052".to_string(),
+                    expires_in.map(|s| Utc::now() + Duration::seconds(s)),
+                )
+                .await;
+            let needing = tracker.fragments_needing_refresh().await;
+            let got: Vec<&str> = needing.iter().map(|f| f.fragment_id.as_str()).collect();
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
@@ -641,7 +634,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_push_to_unreachable_worker_returns_error() {
+    async fn push_to_unreachable_worker_table() {
         let creds = RefreshableCredentials {
             fragment_id: "frag-001".to_string(),
             access_key_id: "AKID".to_string(),
@@ -650,26 +643,24 @@ mod tests {
             expiry: Utc::now() + Duration::hours(1),
         };
 
-        let result = push_credentials_to_worker("http://127.0.0.1:19999", &creds, "", None).await;
-        assert!(result.is_err(), "push to unreachable worker should fail");
-    }
-
-    #[tokio::test]
-    async fn test_push_to_unreachable_worker_with_secret_returns_error() {
-        let creds = RefreshableCredentials {
-            fragment_id: "frag-001".to_string(),
-            access_key_id: "AKID".to_string(),
-            secret_access_key: "SECRET".to_string(),
-            session_token: "TOKEN".to_string(),
-            expiry: Utc::now() + Duration::hours(1),
-        };
-
-        let result =
-            push_credentials_to_worker("http://127.0.0.1:19999", &creds, "shared-secret", None).await;
-        assert!(
-            result.is_err(),
-            "push to unreachable worker should fail even with a secret set"
-        );
+        // (label, shared secret): every push to an unreachable worker must fail,
+        // even with a secret set.
+        let cases = [
+            ("test_push_to_unreachable_worker_returns_error", ""),
+            (
+                "test_push_to_unreachable_worker_with_secret_returns_error",
+                "shared-secret",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, secret) in cases {
+            let result =
+                push_credentials_to_worker("http://127.0.0.1:19999", &creds, secret, None).await;
+            if result.is_ok() {
+                failures.push(format!("{label}: push to unreachable worker succeeded"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]

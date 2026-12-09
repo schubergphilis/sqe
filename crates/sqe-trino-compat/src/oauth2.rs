@@ -284,32 +284,41 @@ mod tests {
     }
 
     #[test]
-    fn token_poll_response_pending_serializes() {
-        let resp = TokenPollResponse::Pending {
-            next_uri: "https://sqe:8080/oauth2/token/abc".to_string(),
-        };
-        let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains("nextUri"));
-        assert!(json.contains("abc"));
-    }
-
-    #[test]
-    fn token_poll_response_complete_serializes() {
-        let resp = TokenPollResponse::Complete {
-            token: "eyJ...".to_string(),
-        };
-        let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains("\"token\""));
-        assert!(json.contains("eyJ..."));
-    }
-
-    #[test]
-    fn token_poll_response_error_serializes() {
-        let resp = TokenPollResponse::Error {
-            error: "user denied".to_string(),
-        };
-        let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains("\"error\""));
+    fn token_poll_response_serializes_table() {
+        // (label, response, substrings the JSON must contain)
+        let cases: [(&str, TokenPollResponse, &[&str]); 3] = [
+            (
+                "token_poll_response_pending_serializes",
+                TokenPollResponse::Pending {
+                    next_uri: "https://sqe:8080/oauth2/token/abc".to_string(),
+                },
+                &["nextUri", "abc"],
+            ),
+            (
+                "token_poll_response_complete_serializes",
+                TokenPollResponse::Complete {
+                    token: "eyJ...".to_string(),
+                },
+                &["\"token\"", "eyJ..."],
+            ),
+            (
+                "token_poll_response_error_serializes",
+                TokenPollResponse::Error {
+                    error: "user denied".to_string(),
+                },
+                &["\"error\""],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, resp, needles) in cases {
+            let json = serde_json::to_string(&resp).unwrap();
+            for needle in needles {
+                if !json.contains(needle) {
+                    failures.push(format!("{label}: {json} lacks {needle}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -347,50 +356,52 @@ mod tests {
     }
 
     #[test]
-    fn verify_state_accepts_matching_state() {
-        let store = PendingAuthStore::new(Duration::from_secs(60));
-        // Keyed by `state`, with the same `state` stored as the CSRF token.
-        store.insert_pending(
-            "good-state",
-            "verifier-1".to_string(),
-            "good-state".to_string(),
-            String::new(),
-        );
-
-        let result = verify_state_and_take_verifier(&store, "good-state");
-        assert_eq!(result, Ok("verifier-1".to_string()));
-    }
-
-    #[test]
-    fn verify_state_rejects_forged_state() {
-        let store = PendingAuthStore::new(Duration::from_secs(60));
-        // Lookup key and stored CSRF token deliberately diverge to exercise the
-        // mismatch branch: the entry is found by key but its stored `state`
-        // does not match the value used to look it up.
-        store.insert_pending(
-            "lookup-key",
-            "verifier-2".to_string(),
-            "real-state".to_string(),
-            String::new(),
-        );
-
-        let result = verify_state_and_take_verifier(&store, "lookup-key");
-        assert!(result.is_err(), "mismatched state must be rejected");
-    }
-
-    #[test]
-    fn verify_state_rejects_unknown_state() {
-        let store = PendingAuthStore::new(Duration::from_secs(60));
-        store.insert_pending(
-            "good-state",
-            "verifier-3".to_string(),
-            "good-state".to_string(),
-            String::new(),
-        );
-
-        // An attacker-supplied state that was never issued misses the store.
-        let result = verify_state_and_take_verifier(&store, "forged-state");
-        assert!(result.is_err(), "unknown state must be rejected");
+    fn verify_state_table() {
+        // (label, store key, verifier, stored csrf state, lookup state,
+        // expected verifier (None = must be rejected))
+        let cases: [(&str, &str, &str, &str, &str, Option<&str>); 3] = [
+            // Keyed by `state`, with the same `state` stored as the CSRF token.
+            (
+                "verify_state_accepts_matching_state",
+                "good-state",
+                "verifier-1",
+                "good-state",
+                "good-state",
+                Some("verifier-1"),
+            ),
+            // Lookup key and stored CSRF token deliberately diverge to exercise
+            // the mismatch branch: the entry is found by key but its stored
+            // `state` does not match the value used to look it up.
+            (
+                "verify_state_rejects_forged_state",
+                "lookup-key",
+                "verifier-2",
+                "real-state",
+                "lookup-key",
+                None,
+            ),
+            // An attacker-supplied state that was never issued misses the store.
+            (
+                "verify_state_rejects_unknown_state",
+                "good-state",
+                "verifier-3",
+                "good-state",
+                "forged-state",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, key, verifier, csrf, lookup, want) in cases {
+            let store = PendingAuthStore::new(Duration::from_secs(60));
+            store.insert_pending(key, verifier.to_string(), csrf.to_string(), String::new());
+            let result = verify_state_and_take_verifier(&store, lookup);
+            match (want, &result) {
+                (Some(v), Ok(got)) if got == v => {}
+                (None, Err(_)) => {}
+                _ => failures.push(format!("{label}: got {result:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// #709: the browser sees only `state == poll_key(auth_id)`; that value

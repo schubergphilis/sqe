@@ -429,23 +429,65 @@ mod tests {
     }
 
     #[test]
-    fn test_catalogs_table_schema() {
+    fn catalogs_table_schema() {
+        let mut failures: Vec<String> = Vec::new();
+
+        // test_catalogs_table_schema
         let table = build_catalogs_table(&["my_warehouse".to_string()]).unwrap();
         let schema = table.schema();
-        assert_eq!(schema.fields().len(), 2);
-        assert_eq!(schema.field(0).name(), "catalog_name");
-        assert_eq!(schema.field(1).name(), "connector_id");
+        if schema.fields().len() != 2 {
+            failures.push("schema: column count".to_string());
+        }
+        if schema.field(0).name() != "catalog_name" {
+            failures.push("schema: column 0 name".to_string());
+        }
+        if schema.field(1).name() != "connector_id" {
+            failures.push("schema: column 1 name".to_string());
+        }
+
+        // test_catalogs_table_column_types
+        let table = build_catalogs_table(&["test".to_string()]).unwrap();
+        let schema = table.schema();
+        if *schema.field(0).data_type() != DataType::Utf8 {
+            failures.push("types: column 0".to_string());
+        }
+        if *schema.field(1).data_type() != DataType::Utf8 {
+            failures.push("types: column 1".to_string());
+        }
+
+        // test_catalogs_table_builds_for_any_warehouse_name
+        for name in &["warehouse1", "my-wh", "", "test-warehouse"] {
+            if build_catalogs_table(&[name.to_string()]).is_err() {
+                failures.push(format!("build fails for warehouse name '{name}'"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 
     #[test]
-    fn test_catalogs_table_builds_for_any_warehouse_name() {
-        for name in &["warehouse1", "my-wh", "", "test-warehouse"] {
-            let result = build_catalogs_table(&[name.to_string()]);
-            assert!(
-                result.is_ok(),
-                "build_catalogs_table should succeed for warehouse name '{name}'"
-            );
+    fn namespace_to_string_joins_levels() {
+        let mut failures: Vec<String> = Vec::new();
+        let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+            (
+                "test_namespace_to_string_single_level",
+                vec!["my_schema"],
+                "my_schema",
+            ),
+            (
+                "test_namespace_to_string_multi_level",
+                vec!["level1", "level2"],
+                "level1.level2",
+            ),
+        ];
+        for (label, levels, want) in cases {
+            let ns =
+                NamespaceIdent::from_vec(levels.iter().map(|s| s.to_string()).collect()).unwrap();
+            let got = MetadataSchemaProvider::namespace_to_string(&ns);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
         }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 
     #[test]
@@ -455,32 +497,5 @@ mod tests {
             build_catalogs_table(&["main_warehouse".to_string(), "ws_energy_co".to_string()])
                 .unwrap();
         assert_eq!(table.schema().fields().len(), 2);
-    }
-
-    #[test]
-    fn test_catalogs_table_column_types() {
-        let table = build_catalogs_table(&["test".to_string()]).unwrap();
-        let schema = table.schema();
-        assert_eq!(*schema.field(0).data_type(), DataType::Utf8);
-        assert_eq!(*schema.field(1).data_type(), DataType::Utf8);
-    }
-
-    #[test]
-    fn test_namespace_to_string_single_level() {
-        let ns = NamespaceIdent::new("my_schema".to_string());
-        assert_eq!(
-            MetadataSchemaProvider::namespace_to_string(&ns),
-            "my_schema"
-        );
-    }
-
-    #[test]
-    fn test_namespace_to_string_multi_level() {
-        let ns =
-            NamespaceIdent::from_vec(vec!["level1".to_string(), "level2".to_string()]).unwrap();
-        assert_eq!(
-            MetadataSchemaProvider::namespace_to_string(&ns),
-            "level1.level2"
-        );
     }
 }

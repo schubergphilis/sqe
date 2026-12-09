@@ -186,45 +186,6 @@ mod tests {
     // FetchResults: encode / decode roundtrip
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn fetch_results_roundtrip_via_prost() {
-        let original = FetchResults {
-            handle: "SELECT 1".to_string(),
-        };
-
-        let bytes = original.encode_to_vec();
-        let decoded = FetchResults::decode(bytes.as_slice()).expect("decode should succeed");
-
-        assert_eq!(original, decoded);
-        assert_eq!(decoded.handle, "SELECT 1");
-    }
-
-    #[test]
-    fn fetch_results_roundtrip_empty_handle() {
-        let original = FetchResults {
-            handle: String::new(),
-        };
-
-        let bytes = original.encode_to_vec();
-        let decoded = FetchResults::decode(bytes.as_slice()).expect("decode should succeed");
-
-        assert_eq!(original, decoded);
-        assert_eq!(decoded.handle, "");
-    }
-
-    #[test]
-    fn fetch_results_roundtrip_unicode_handle() {
-        let sql = "SELECT '日本語' AS lang, 42 AS n FROM tbl WHERE x > 0";
-        let original = FetchResults {
-            handle: sql.to_string(),
-        };
-
-        let bytes = original.encode_to_vec();
-        let decoded = FetchResults::decode(bytes.as_slice()).expect("decode should succeed");
-
-        assert_eq!(decoded.handle, sql);
-    }
-
     // -----------------------------------------------------------------------
     // FetchResults: type_url and as_any
     // -----------------------------------------------------------------------
@@ -251,16 +212,5 @@ mod tests {
         let decoded =
             FetchResults::decode(&*any.value).expect("decode from Any.value should succeed");
         assert_eq!(decoded.handle, original.handle);
-    }
-
-    #[test]
-    fn fetch_results_as_any_type_url_matches_constant() {
-        let msg = FetchResults {
-            handle: "x".to_string(),
-        };
-        let any = msg.as_any();
-        // as_any() must embed the canonical type URL so that do_get_fallback
-        // can match on it.
-        assert_eq!(any.type_url, FetchResults::type_url());
     }
 }

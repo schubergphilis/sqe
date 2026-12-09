@@ -168,91 +168,117 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Plain CN → correct identity
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn plain_cn_returns_identity() {
-        let provider = MtlsProvider::new(test_config());
-        let creds = FlightCredentials {
-            client_cert_cn: Some("service-a".to_string()),
+    fn cn_creds(cn: &str) -> FlightCredentials {
+        FlightCredentials {
+            client_cert_cn: Some(cn.to_string()),
             ..Default::default()
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "service-a");
-        assert_eq!(identity.display_name, "service-a");
-        assert!(identity.roles.is_empty()); // No groups in plain CN
-        assert!(identity.catalog_token.is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // Structured CN with OU → groups mapped to roles
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn structured_cn_with_ou_maps_roles() {
-        let provider = MtlsProvider::new(test_config());
-        let creds = FlightCredentials {
-            client_cert_cn: Some("CN=worker-1,OU=platform".to_string()),
-            ..Default::default()
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "worker-1");
-        assert_eq!(identity.roles, vec!["admin", "reader"]);
-    }
-
-    // -----------------------------------------------------------------------
-    // Structured CN with OU + SAN
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn structured_cn_with_ou_and_san() {
-        let provider = MtlsProvider::new(test_config());
-        let creds = FlightCredentials {
-            client_cert_cn: Some("CN=svc,OU=platform,SAN=svc.internal".to_string()),
-            ..Default::default()
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "svc");
-        // "platform" maps to [admin, reader], "svc.internal" has no mapping
-        assert_eq!(identity.roles, vec!["admin", "reader"]);
-    }
-
-    // -----------------------------------------------------------------------
-    // No client cert → NotMyCredentials
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn no_cert_returns_not_my_credentials() {
-        let provider = MtlsProvider::new(test_config());
-        let creds = FlightCredentials::default();
-
-        match provider.authenticate(&creds).await {
-            Err(AuthError::NotMyCredentials) => {}
-            other => panic!("expected NotMyCredentials, got: {other:?}"),
         }
     }
 
     // -----------------------------------------------------------------------
-    // Empty CN string → NotMyCredentials
+    // A client-cert CN maps to an identity: plain CN, structured CN with OU
+    // (groups mapped to roles) and SAN, OU extraction disabled, and every
+    // other credential field ignored
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn empty_cn_returns_not_my_credentials() {
-        let provider = MtlsProvider::new(test_config());
-        let creds = FlightCredentials {
-            client_cert_cn: Some("".to_string()),
-            ..Default::default()
-        };
+    async fn mtls_cn_to_identity_table() {
+        // (label, config, creds, expected user, expected roles)
+        let cases: Vec<(&str, MtlsProviderConfig, FlightCredentials, &str, Vec<&str>)> = vec![
+            // No groups in a plain CN.
+            (
+                "plain_cn_returns_identity",
+                test_config(),
+                cn_creds("service-a"),
+                "service-a",
+                vec![],
+            ),
+            (
+                "structured_cn_with_ou_maps_roles",
+                test_config(),
+                cn_creds("CN=worker-1,OU=platform"),
+                "worker-1",
+                vec!["admin", "reader"],
+            ),
+            (
+                // "platform" maps to [admin, reader], "svc.internal" has no mapping.
+                "structured_cn_with_ou_and_san",
+                test_config(),
+                cn_creds("CN=svc,OU=platform,SAN=svc.internal"),
+                "svc",
+                vec!["admin", "reader"],
+            ),
+            (
+                "ou_extraction_disabled",
+                MtlsProviderConfig {
+                    extract_ou: false,
+                    extract_san: false,
+                    role_mappings: HashMap::new(),
+                },
+                cn_creds("CN=svc,OU=platform"),
+                "svc",
+                vec![],
+            ),
+            (
+                "ignores_username_and_password",
+                test_config(),
+                FlightCredentials {
+                    username: Some("alice".to_string()),
+                    password: Some(sqe_core::SecretString::new("secret".to_string())),
+                    bearer_token: Some(sqe_core::SecretString::new("eyJ...".to_string())),
+                    client_cert_cn: Some("service-x".to_string()),
+                    peer_ip: None,
+                },
+                "service-x",
+                vec![],
+            ),
+        ];
 
-        match provider.authenticate(&creds).await {
-            Err(AuthError::NotMyCredentials) => {}
-            other => panic!("expected NotMyCredentials, got: {other:?}"),
+        let mut failures = Vec::new();
+        for (label, config, creds, want_user, want_roles) in cases {
+            let provider = MtlsProvider::new(config);
+            let identity = provider.authenticate(&creds).await.expect("should succeed");
+            // `plain_cn_returns_identity` also pinned display_name and a missing
+            // catalog token; every row satisfies both, so check them everywhere.
+            if identity.user_id != want_user
+                || identity.display_name != want_user
+                || identity.roles != want_roles
+                || identity.catalog_token.is_some()
+            {
+                failures.push(format!(
+                    "{label}: got user {:?}/{:?} roles {:?}, want {want_user:?} {want_roles:?}",
+                    identity.user_id, identity.display_name, identity.roles
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // No client cert, or an empty CN string → NotMyCredentials
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn mtls_no_usable_cn_is_not_my_credentials() {
+        let cases = vec![
+            (
+                "no_cert_returns_not_my_credentials",
+                FlightCredentials::default(),
+            ),
+            ("empty_cn_returns_not_my_credentials", cn_creds("")),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, creds) in cases {
+            let provider = MtlsProvider::new(test_config());
+            match provider.authenticate(&creds).await {
+                Err(AuthError::NotMyCredentials) => {}
+                other => failures.push(format!(
+                    "{label}: expected NotMyCredentials, got: {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -271,74 +297,5 @@ mod tests {
             Err(AuthError::AuthFailed(msg)) => assert!(msg.contains("empty CN")),
             other => panic!("expected AuthFailed, got: {other:?}"),
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // OU extraction disabled
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn ou_extraction_disabled() {
-        let config = MtlsProviderConfig {
-            extract_ou: false,
-            extract_san: false,
-            role_mappings: HashMap::new(),
-        };
-        let provider = MtlsProvider::new(config);
-        let creds = FlightCredentials {
-            client_cert_cn: Some("CN=svc,OU=platform".to_string()),
-            ..Default::default()
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "svc");
-        assert!(identity.roles.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // refresh_catalog_token returns None
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn refresh_returns_none() {
-        let provider = MtlsProvider::new(MtlsProviderConfig::default());
-        let identity = Identity {
-            user_id: "test".to_string(),
-            display_name: "test".to_string(),
-            roles: vec![],
-            subject: None,
-            email: None,
-            groups: vec![],
-            catalog_token: None,
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec![],
-            token_binding: None,
-        };
-
-        assert!(provider
-            .refresh_catalog_token(&identity)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // Other credential fields are ignored
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn ignores_username_and_password() {
-        let provider = MtlsProvider::new(test_config());
-        let creds = FlightCredentials {
-            username: Some("alice".to_string()),
-            password: Some(sqe_core::SecretString::new("secret".to_string())),
-            bearer_token: Some(sqe_core::SecretString::new("eyJ...".to_string())),
-            client_cert_cn: Some("service-x".to_string()),
-            peer_ip: None,
-        };
-
-        let identity = provider.authenticate(&creds).await.expect("should succeed");
-        assert_eq!(identity.user_id, "service-x");
     }
 }

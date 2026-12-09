@@ -325,232 +325,258 @@ mod tests {
     // ---- decide_sort unit tests ----
 
     #[test]
-    fn test_strict_always_keeps() {
-        assert!(decide_sort(
-            SortMode::Strict,
-            MemoryPressure::Green,
-            false,
-            false
-        ));
-        assert!(decide_sort(
-            SortMode::Strict,
-            MemoryPressure::Red,
-            false,
-            false
-        ));
-        assert!(decide_sort(
-            SortMode::Strict,
-            MemoryPressure::Orange,
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn test_partition_only_keeps_partition_sort() {
-        assert!(decide_sort(
-            SortMode::PartitionOnly,
-            MemoryPressure::Green,
-            true,
-            false
-        ));
-        assert!(decide_sort(
-            SortMode::PartitionOnly,
-            MemoryPressure::Red,
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn test_partition_only_strips_non_partition() {
-        assert!(!decide_sort(
-            SortMode::PartitionOnly,
-            MemoryPressure::Green,
-            false,
-            false
-        ));
-        assert!(!decide_sort(
-            SortMode::PartitionOnly,
-            MemoryPressure::Red,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn test_adaptive_green_keeps_all() {
-        assert!(decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Green,
-            false,
-            false
-        ));
-        assert!(decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Green,
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn test_adaptive_pressure_keeps_partition_sort() {
-        assert!(decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Yellow,
-            true,
-            false
-        ));
-        assert!(decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Orange,
-            true,
-            false
-        ));
-        assert!(decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Red,
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn test_adaptive_pressure_strips_non_partition() {
-        assert!(!decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Yellow,
-            false,
-            false
-        ));
-        assert!(!decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Orange,
-            false,
-            false
-        ));
-        assert!(!decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Red,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn test_topk_always_kept() {
-        // TopK (fetch=true) should always be kept regardless of mode/pressure
-        assert!(decide_sort(
-            SortMode::Adaptive,
-            MemoryPressure::Red,
-            false,
-            true
-        ));
-        assert!(decide_sort(
-            SortMode::PartitionOnly,
-            MemoryPressure::Green,
-            false,
-            true
-        ));
-        assert!(decide_sort(
-            SortMode::Strict,
-            MemoryPressure::Red,
-            false,
-            true
-        ));
+    fn decide_sort_table() {
+        use MemoryPressure::*;
+        use SortMode::*;
+        // (label, mode, pressure, is_partition_sort, has_fetch, want_kept)
+        let cases = [
+            (
+                "test_strict_always_keeps",
+                Strict,
+                Green,
+                false,
+                false,
+                true,
+            ),
+            ("test_strict_always_keeps", Strict, Red, false, false, true),
+            (
+                "test_strict_always_keeps",
+                Strict,
+                Orange,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_partition_only_keeps_partition_sort",
+                PartitionOnly,
+                Green,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_partition_only_keeps_partition_sort",
+                PartitionOnly,
+                Red,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_partition_only_strips_non_partition",
+                PartitionOnly,
+                Green,
+                false,
+                false,
+                false,
+            ),
+            (
+                "test_partition_only_strips_non_partition",
+                PartitionOnly,
+                Red,
+                false,
+                false,
+                false,
+            ),
+            (
+                "test_adaptive_green_keeps_all",
+                Adaptive,
+                Green,
+                false,
+                false,
+                true,
+            ),
+            (
+                "test_adaptive_green_keeps_all",
+                Adaptive,
+                Green,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_adaptive_pressure_keeps_partition_sort",
+                Adaptive,
+                Yellow,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_adaptive_pressure_keeps_partition_sort",
+                Adaptive,
+                Orange,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_adaptive_pressure_keeps_partition_sort",
+                Adaptive,
+                Red,
+                true,
+                false,
+                true,
+            ),
+            (
+                "test_adaptive_pressure_strips_non_partition",
+                Adaptive,
+                Yellow,
+                false,
+                false,
+                false,
+            ),
+            (
+                "test_adaptive_pressure_strips_non_partition",
+                Adaptive,
+                Orange,
+                false,
+                false,
+                false,
+            ),
+            (
+                "test_adaptive_pressure_strips_non_partition",
+                Adaptive,
+                Red,
+                false,
+                false,
+                false,
+            ),
+            // TopK (fetch=true) should always be kept regardless of mode/pressure
+            ("test_topk_always_kept", Adaptive, Red, false, true, true),
+            (
+                "test_topk_always_kept",
+                PartitionOnly,
+                Green,
+                false,
+                true,
+                true,
+            ),
+            ("test_topk_always_kept", Strict, Red, false, true, true),
+        ];
+        let mut failures = Vec::new();
+        for (label, mode, pressure, is_partition_sort, has_fetch, want) in cases {
+            let got = decide_sort(mode, pressure, is_partition_sort, has_fetch);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ---- apply_adaptive_sort integration tests ----
 
     #[test]
-    fn test_strict_mode_no_op() {
-        let schema = test_schema();
-        let input = make_memory_plan(schema);
-        let plan = make_sort_plan(input, &["name"], None);
-
-        let (result, decisions) =
-            apply_adaptive_sort(plan.clone(), SortMode::Strict, MemoryPressure::Red, None);
-
-        // Strict mode skips the tree walk entirely
-        assert!(decisions.is_empty());
-        // Plan should be unchanged (same Arc)
-        assert!(Arc::ptr_eq(&result, &plan));
-    }
-
-    #[test]
-    fn test_partition_only_strips_non_partition_sort() {
-        let schema = test_schema();
-        let input = make_memory_plan(schema);
-        let plan = make_sort_plan(input.clone(), &["name"], None);
-
-        let (result, decisions) =
-            apply_adaptive_sort(plan, SortMode::PartitionOnly, MemoryPressure::Green, None);
-
-        // "name" is not a partition column (no IcebergScanExec in the tree)
-        assert_eq!(decisions.len(), 1);
-        assert!(!decisions[0].kept);
-        // Result should be the input (sort stripped)
-        assert_eq!(result.name(), "LazyMemoryExec");
-    }
-
-    #[test]
-    fn test_adaptive_green_keeps_sort() {
-        let schema = test_schema();
-        let input = make_memory_plan(schema);
-        let plan = make_sort_plan(input, &["name"], None);
-
-        let (result, decisions) =
-            apply_adaptive_sort(plan, SortMode::Adaptive, MemoryPressure::Green, None);
-
-        assert_eq!(decisions.len(), 1);
-        assert!(decisions[0].kept);
-        assert_eq!(result.name(), "SortExec");
-    }
-
-    #[test]
-    fn test_adaptive_yellow_strips_non_partition() {
-        let schema = test_schema();
-        let input = make_memory_plan(schema);
-        let plan = make_sort_plan(input, &["name"], None);
-
-        let (result, decisions) =
-            apply_adaptive_sort(plan, SortMode::Adaptive, MemoryPressure::Yellow, None);
-
-        assert_eq!(decisions.len(), 1);
-        assert!(!decisions[0].kept);
-        assert_eq!(result.name(), "LazyMemoryExec");
-    }
-
-    #[test]
-    fn test_topk_always_kept_in_plan() {
-        let schema = test_schema();
-        let input = make_memory_plan(schema);
-        let plan = make_sort_plan(input, &["name"], Some(100));
-
-        let (result, decisions) =
-            apply_adaptive_sort(plan, SortMode::Adaptive, MemoryPressure::Red, None);
-
-        assert_eq!(decisions.len(), 1);
-        assert!(decisions[0].kept);
-        // DataFusion names SortExec with LIMIT as "SortExec(TopK)"
-        assert!(
-            result.name().starts_with("SortExec"),
-            "Expected SortExec, got {}",
-            result.name()
-        );
-    }
-
-    #[test]
-    fn test_no_sort_in_plan() {
-        let schema = test_schema();
-        let plan = make_memory_plan(schema);
-
-        let (result, decisions) =
-            apply_adaptive_sort(plan.clone(), SortMode::Adaptive, MemoryPressure::Red, None);
-
-        assert!(decisions.is_empty());
-        assert!(Arc::ptr_eq(&result, &plan));
+    fn apply_adaptive_sort_table() {
+        // Name check: (expected, is_prefix). DataFusion names SortExec with
+        // LIMIT as "SortExec(TopK)", so the TopK row matches on the prefix.
+        type NameCheck = Option<(&'static str, bool)>;
+        // (label, mode, pressure, plan has a sort, sort fetch, want kept per decision,
+        //  want result name, want the plan returned unchanged (same Arc))
+        let cases: Vec<(
+            &str,
+            SortMode,
+            MemoryPressure,
+            bool,
+            Option<usize>,
+            Vec<bool>,
+            NameCheck,
+            bool,
+        )> = vec![
+            // Strict mode skips the tree walk entirely; plan unchanged (same Arc)
+            (
+                "test_strict_mode_no_op",
+                SortMode::Strict,
+                MemoryPressure::Red,
+                true,
+                None,
+                vec![],
+                None,
+                true,
+            ),
+            // "name" is not a partition column (no IcebergScanExec in the tree);
+            // result should be the input (sort stripped)
+            (
+                "test_partition_only_strips_non_partition_sort",
+                SortMode::PartitionOnly,
+                MemoryPressure::Green,
+                true,
+                None,
+                vec![false],
+                Some(("LazyMemoryExec", false)),
+                false,
+            ),
+            (
+                "test_adaptive_green_keeps_sort",
+                SortMode::Adaptive,
+                MemoryPressure::Green,
+                true,
+                None,
+                vec![true],
+                Some(("SortExec", false)),
+                false,
+            ),
+            (
+                "test_adaptive_yellow_strips_non_partition",
+                SortMode::Adaptive,
+                MemoryPressure::Yellow,
+                true,
+                None,
+                vec![false],
+                Some(("LazyMemoryExec", false)),
+                false,
+            ),
+            (
+                "test_topk_always_kept_in_plan",
+                SortMode::Adaptive,
+                MemoryPressure::Red,
+                true,
+                Some(100),
+                vec![true],
+                Some(("SortExec", true)),
+                false,
+            ),
+            (
+                "test_no_sort_in_plan",
+                SortMode::Adaptive,
+                MemoryPressure::Red,
+                false,
+                None,
+                vec![],
+                None,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, mode, pressure, with_sort, fetch, want_kept, want_name, want_same_arc) in cases
+        {
+            let input = make_memory_plan(test_schema());
+            let plan = if with_sort {
+                make_sort_plan(input, &["name"], fetch)
+            } else {
+                input
+            };
+            let (result, decisions) = apply_adaptive_sort(plan.clone(), mode, pressure, None);
+            let got_kept: Vec<bool> = decisions.iter().map(|d| d.kept).collect();
+            if got_kept != want_kept {
+                failures.push(format!("{label}: kept {got_kept:?}, want {want_kept:?}"));
+            }
+            if let Some((name, prefix)) = want_name {
+                let ok = if prefix {
+                    result.name().starts_with(name)
+                } else {
+                    result.name() == name
+                };
+                if !ok {
+                    failures.push(format!("{label}: plan {}, want {name}", result.name()));
+                }
+            }
+            if want_same_arc && !Arc::ptr_eq(&result, &plan) {
+                failures.push(format!("{label}: plan was rewritten, want unchanged"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

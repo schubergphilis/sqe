@@ -490,6 +490,23 @@ mod batch_source_tests {
 mod sweep_tests {
     use super::*;
 
+    #[test]
+    fn unknown_table_errors() {
+        let mut failures = Vec::new();
+        for (label, suite, table) in [
+            ("ssb::test_unknown_table_errors", "ssb", "no_such_table"),
+            ("tpch::test_unknown_table_errors", "tpch", "nonexistent"),
+        ] {
+            let g = get_generator(suite).unwrap();
+            if g.generate_table(table, 1.0, "/tmp", &Default::default())
+                .is_ok()
+            {
+                failures.push(format!("{label}: unknown table {table:?} generated"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// Generate every table of every benchmark at small scale. Any ColVal
     /// variant that does not match its declared field type panics in
     /// cols_to_arrays (or the equivalent builder), so this sweep catches

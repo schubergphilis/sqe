@@ -1293,126 +1293,672 @@ mod tests {
         assert!(msg.contains("allow_local_paths"), "got: {msg}");
     }
 
+    /// Credential resolution for GCS: a caller's inline key suppresses the
+    /// engine path fallback; an inline path is not a caller credential.
     #[test]
-    fn gcs_inline_key_suppresses_engine_path_fallback() {
-        // BITES the pre-fix bug: an attacker supplies a junk inline
-        // `gcs_service_account_key` (which opens the policy gate) WHILE the
-        // engine has `gcs_service_account_path` configured. The connection
-        // must use ONLY the inline key — never the engine's path.
-        let args = FileTvfArgs {
-            path: "gs://victim-bucket/x.csv".to_string(),
-            gcs_service_account_key: Some("{\"type\":\"service_account\"}".to_string()),
-            ..Default::default()
-        };
-        let storage = StorageConfig {
-            gcs_service_account_path: "/var/secrets/engine-sa.json".to_string(),
-            ..StorageConfig::default()
-        };
-        let creds = resolve_gcs_credentials(&args, &storage);
-        assert_eq!(
-            creds.service_account_path, "",
-            "engine GCS service-account PATH must NOT be used when the call \
-             carries an inline key (gate carve-out invariant)"
-        );
-        assert_eq!(
-            creds.service_account_key, "{\"type\":\"service_account\"}",
-            "only the caller's inline key may be attached"
-        );
+    fn gcs_credentials_resolution() {
+        // (label, args, storage, want service_account_path, want service_account_key)
+        let rows: Vec<(&str, FileTvfArgs, StorageConfig, &str, &str)> = vec![
+            // BITES the pre-fix bug: an attacker supplies a junk inline
+            // `gcs_service_account_key` (which opens the policy gate) WHILE the
+            // engine has `gcs_service_account_path` configured. The connection
+            // must use ONLY the inline key, never the engine's path
+            // (gate carve-out invariant).
+            (
+                "gcs_inline_key_suppresses_engine_path_fallback",
+                FileTvfArgs {
+                    path: "gs://victim-bucket/x.csv".to_string(),
+                    gcs_service_account_key: Some("{\"type\":\"service_account\"}".to_string()),
+                    ..Default::default()
+                },
+                StorageConfig {
+                    gcs_service_account_path: "/var/secrets/engine-sa.json".to_string(),
+                    ..StorageConfig::default()
+                },
+                "",
+                "{\"type\":\"service_account\"}",
+            ),
+            // Legit engine-credentialed read (gate opened by prefix/role/trust,
+            // not by inline creds): engine path is used as before.
+            (
+                "gcs_no_inline_key_falls_back_to_engine_path",
+                FileTvfArgs {
+                    path: "gs://staging/x.csv".to_string(),
+                    ..Default::default()
+                },
+                StorageConfig {
+                    gcs_service_account_path: "/var/secrets/engine-sa.json".to_string(),
+                    ..StorageConfig::default()
+                },
+                "/var/secrets/engine-sa.json",
+                "",
+            ),
+            // An inline `gcs_service_account_path` is NOT a caller credential
+            // (it names a file on the engine's filesystem) and does NOT open
+            // the gate, so it must not trigger exclusivity: the caller path
+            // wins and the engine inline key is not attached.
+            (
+                "gcs_inline_path_does_not_suppress_engine_key",
+                FileTvfArgs {
+                    path: "gs://b/x.csv".to_string(),
+                    gcs_service_account_path: Some("/tmp/caller.json".to_string()),
+                    ..Default::default()
+                },
+                StorageConfig {
+                    gcs_service_account_key: "engine-inline-key".to_string(),
+                    ..StorageConfig::default()
+                },
+                "/tmp/caller.json",
+                "",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, args, storage, want_path, want_key) in rows {
+            let creds = resolve_gcs_credentials(&args, &storage);
+            if creds.service_account_path != want_path {
+                failures.push(format!(
+                    "{label}: service_account_path = {:?}, want {want_path:?}",
+                    creds.service_account_path
+                ));
+            }
+            if creds.service_account_key != want_key {
+                failures.push(format!(
+                    "{label}: service_account_key = {:?}, want {want_key:?}",
+                    creds.service_account_key
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Credential resolution for Azure: any inline credential suppresses the
+    /// engine's other credential; with none inline the engine's both apply.
+    #[test]
+    fn azure_credentials_resolution() {
+        // (label, args, storage, want access_key, want sas_token)
+        let rows: Vec<(&str, FileTvfArgs, StorageConfig, &str, &str)> = vec![
+            // BITES the pre-fix bug: a SAS-only call opens the policy gate while
+            // the engine `azure_access_key` would still fall back and be
+            // attached. The connection must carry ONLY the caller's SAS token.
+            (
+                "azure_sas_only_call_suppresses_engine_access_key",
+                FileTvfArgs {
+                    path: "azure://container/x.csv".to_string(),
+                    azure_sas_token: Some("sv=2021-08-06&sig=junk".to_string()),
+                    ..Default::default()
+                },
+                StorageConfig {
+                    azure_access_key: "ENGINE-ACCOUNT-KEY".to_string(),
+                    ..StorageConfig::default()
+                },
+                "",
+                "sv=2021-08-06&sig=junk",
+            ),
+            // The engine SAS must not leak in next to a caller access key.
+            (
+                "azure_inline_access_key_suppresses_engine_sas",
+                FileTvfArgs {
+                    path: "azure://c/x.csv".to_string(),
+                    azure_access_key: Some("CALLER-KEY".to_string()),
+                    ..Default::default()
+                },
+                StorageConfig {
+                    azure_sas_token: "engine-sas".to_string(),
+                    azure_access_key: "engine-key".to_string(),
+                    ..StorageConfig::default()
+                },
+                "CALLER-KEY",
+                "",
+            ),
+            (
+                "azure_no_inline_creds_falls_back_to_engine",
+                FileTvfArgs {
+                    path: "azure://c/x.csv".to_string(),
+                    ..Default::default()
+                },
+                StorageConfig {
+                    azure_access_key: "engine-key".to_string(),
+                    azure_sas_token: "engine-sas".to_string(),
+                    ..StorageConfig::default()
+                },
+                "engine-key",
+                "engine-sas",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, args, storage, want_key, want_sas) in rows {
+            let creds = resolve_azure_credentials(&args, &storage);
+            if creds.access_key != want_key {
+                failures.push(format!(
+                    "{label}: access_key = {:?}, want {want_key:?}",
+                    creds.access_key
+                ));
+            }
+            if creds.sas_token != want_sas {
+                failures.push(format!(
+                    "{label}: sas_token = {:?}, want {want_sas:?}",
+                    creds.sas_token
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn gcs_no_inline_key_falls_back_to_engine_path() {
-        // Legit engine-credentialed read (gate opened by prefix/role/trust,
-        // not by inline creds): engine path is used as before.
-        let args = FileTvfArgs {
-            path: "gs://staging/x.csv".to_string(),
-            ..Default::default()
-        };
-        let storage = StorageConfig {
-            gcs_service_account_path: "/var/secrets/engine-sa.json".to_string(),
-            ..StorageConfig::default()
-        };
-        let creds = resolve_gcs_credentials(&args, &storage);
-        assert_eq!(creds.service_account_path, "/var/secrets/engine-sa.json");
-        assert_eq!(creds.service_account_key, "");
+    fn path_scheme_detection() {
+        type Row<'a> = (&'a str, fn(&str) -> bool, Vec<(&'a str, bool)>);
+        let rows: Vec<Row> = vec![
+            (
+                "s3_path_detection",
+                is_s3_path,
+                vec![
+                    ("s3://bucket/file", true),
+                    ("s3a://bucket/file", true),
+                    ("/local/file", false),
+                    ("relative/file", false),
+                ],
+            ),
+            (
+                "http_path_detection",
+                is_http_path,
+                vec![
+                    ("https://example.com/file.parquet", true),
+                    ("http://internal/data.csv", true),
+                    ("/local/file", false),
+                    ("s3://bucket/file", false),
+                    ("hf://datasets/x/y/f", false),
+                ],
+            ),
+            (
+                "hf_path_detection",
+                is_hf_path,
+                vec![
+                    ("hf://datasets/squad/plain/train.parquet", true),
+                    ("https://huggingface.co/...", false),
+                    ("/local/file", false),
+                ],
+            ),
+            (
+                "azure_path_detection",
+                is_azure_path,
+                vec![
+                    (
+                        "abfss://container@account.dfs.core.windows.net/path/file.parquet",
+                        true,
+                    ),
+                    (
+                        "abfs://container@account.dfs.core.windows.net/path/file.parquet",
+                        true,
+                    ),
+                    ("azure://container/path/file.parquet", true),
+                    ("az://container/path/file.parquet", true),
+                    ("s3://bucket/file", false),
+                    ("https://example.com/file", false),
+                    ("/local/file", false),
+                ],
+            ),
+            (
+                "gcs_path_detection",
+                is_gcs_path,
+                vec![
+                    ("gs://bucket/path/file.parquet", true),
+                    ("gcs://bucket/path/file.parquet", true),
+                    ("s3://bucket/file", false),
+                    ("https://storage.googleapis.com/...", false),
+                    ("/local/file", false),
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, detect, inputs) in rows {
+            for (input, want) in inputs {
+                let got = detect(input);
+                if got != want {
+                    failures.push(format!("{label}: {input:?} got {got}, want {want}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Expected outcome of `rewrite_hf_urls_in_sql`.
+    enum SqlWant<'a> {
+        /// Output equals this string.
+        Exact(&'a str),
+        /// Output equals the input and borrows it (no allocation).
+        Borrowed(&'a str),
+        /// Output contains every string in the first slice and none in the second.
+        Has(&'a [&'a str], &'a [&'a str]),
+        /// Rewriting fails with a message containing this text.
+        Rejects(&'a str),
+        /// Rewriting must succeed without panicking; the content is not pinned.
+        NoPanic,
     }
 
     #[test]
-    fn gcs_inline_path_does_not_suppress_engine_key() {
-        // An inline `gcs_service_account_path` is NOT a caller credential
-        // (it names a file on the engine's filesystem) and does NOT open the
-        // gate, so it must not trigger exclusivity — engine inline key still
-        // applies when no inline path is given. Here the call provides only
-        // an inline path; engine has an inline key. Path (caller) wins, as
-        // before — but crucially the call never opened the gate.
-        let args = FileTvfArgs {
-            path: "gs://b/x.csv".to_string(),
-            gcs_service_account_path: Some("/tmp/caller.json".to_string()),
-            ..Default::default()
-        };
-        let storage = StorageConfig {
-            gcs_service_account_key: "engine-inline-key".to_string(),
-            ..StorageConfig::default()
-        };
-        let creds = resolve_gcs_credentials(&args, &storage);
-        assert_eq!(creds.service_account_path, "/tmp/caller.json");
-        assert_eq!(creds.service_account_key, "");
+    fn rewrite_hf_urls_in_sql_table() {
+        let rows: Vec<(&str, &str, SqlWant)> = vec![
+            (
+                "rewrite_hf_urls_in_sql_no_op_when_absent",
+                "SELECT 1",
+                SqlWant::Borrowed("SELECT 1"),
+            ),
+            (
+                "rewrite_hf_urls_in_sql_substitutes_select_from",
+                "SELECT count(*) FROM 'hf://datasets/foo/bar/data.csv'",
+                SqlWant::Exact(
+                    "SELECT count(*) FROM 'https://huggingface.co/datasets/foo/bar/resolve/main/data.csv'",
+                ),
+            ),
+            (
+                "rewrite_hf_urls_in_sql_handles_revision_param",
+                "SELECT * FROM 'hf://datasets/foo/bar/data.parquet?revision=v1'",
+                SqlWant::Exact(
+                    "SELECT * FROM 'https://huggingface.co/datasets/foo/bar/resolve/v1/data.parquet'",
+                ),
+            ),
+            (
+                "rewrite_hf_urls_in_sql_leaves_other_strings_alone",
+                "SELECT 'foo', name FROM t WHERE name = 'O''Brien'",
+                SqlWant::Exact("SELECT 'foo', name FROM t WHERE name = 'O''Brien'"),
+            ),
+            (
+                "rewrite_hf_urls_in_sql_multiple_occurrences",
+                "SELECT * FROM 'hf://datasets/a/b/x.csv' UNION ALL \
+                 SELECT * FROM 'hf://datasets/a/b/y.csv'",
+                SqlWant::Has(
+                    &[
+                        "https://huggingface.co/datasets/a/b/resolve/main/x.csv",
+                        "https://huggingface.co/datasets/a/b/resolve/main/y.csv",
+                    ],
+                    &["hf://"],
+                ),
+            ),
+            (
+                "rewrite_hf_urls_in_sql_rejects_malformed",
+                "SELECT * FROM 'hf://malformed'",
+                SqlWant::Rejects("malformed HuggingFace URL"),
+            ),
+            // Models have no /datasets/ prefix in the resolved URL.
+            (
+                "rewrite_hf_urls_in_sql_models_and_spaces_kinds (models)",
+                "SELECT * FROM 'hf://models/openai/clip-vit/config.json'",
+                SqlWant::Has(
+                    &["https://huggingface.co/openai/clip-vit/resolve/main/config.json"],
+                    &[],
+                ),
+            ),
+            (
+                "rewrite_hf_urls_in_sql_models_and_spaces_kinds (spaces)",
+                "SELECT * FROM 'hf://spaces/team/demo/app.py'",
+                SqlWant::Has(
+                    &["https://huggingface.co/spaces/team/demo/resolve/main/app.py"],
+                    &[],
+                ),
+            ),
+            // Let DataFusion's parser raise the error rather than silently
+            // truncating. The rewriter must not panic.
+            (
+                "rewrite_hf_urls_in_sql_unterminated_string_passes_through",
+                "SELECT * FROM 'hf://datasets/foo/bar/data.csv",
+                SqlWant::NoPanic,
+            ),
+            // The user-facing query that motivated V12.1: a quoted hf:// URL
+            // with @~parquet revision and a real file path.
+            (
+                "rewrite_hf_urls_in_sql_at_tilde_parquet_full_path",
+                "SELECT * FROM 'hf://datasets/foo/bar@~parquet/default/train/0.parquet'",
+                SqlWant::Has(
+                    &["https://huggingface.co/datasets/foo/bar/resolve/refs%2Fconvert%2Fparquet/default/train/0.parquet"],
+                    &[],
+                ),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            let res = rewrite_hf_urls_in_sql(sql);
+            match (want, res) {
+                (SqlWant::Exact(w), Ok(out)) => {
+                    if out != w {
+                        failures.push(format!("{label}: got {out}, want {w}"));
+                    }
+                }
+                (SqlWant::Borrowed(w), Ok(out)) => {
+                    if out != w || !matches!(out, std::borrow::Cow::Borrowed(_)) {
+                        failures.push(format!("{label}: expected borrowed {w}, got {out:?}"));
+                    }
+                }
+                (SqlWant::Has(has, absent), Ok(out)) => {
+                    for h in has {
+                        if !out.contains(h) {
+                            failures.push(format!("{label}: missing {h} in {out}"));
+                        }
+                    }
+                    for a in absent {
+                        if out.contains(a) {
+                            failures.push(format!("{label}: unexpected {a} in {out}"));
+                        }
+                    }
+                }
+                (SqlWant::NoPanic, Ok(_)) => {}
+                (SqlWant::Rejects(m), Err(e)) => {
+                    let msg = format!("{e}");
+                    if !msg.contains(m) {
+                        failures.push(format!(
+                            "{label}: expected error containing {m:?}, got {msg}"
+                        ));
+                    }
+                }
+                (_, Ok(out)) => failures.push(format!("{label}: expected an error, got {out}")),
+                (_, Err(e)) => failures.push(format!("{label}: unexpected error {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Expected outcome of `resolve_hf_url`.
+    enum HfWant<'a> {
+        Url(&'a str),
+        Rejected,
+        /// The URL contains at least one of these fragments.
+        ContainsAny(&'a [&'a str]),
     }
 
     #[test]
-    fn azure_sas_only_call_suppresses_engine_access_key() {
-        // BITES the pre-fix bug: a SAS-only call opens the policy gate while
-        // the engine `azure_access_key` would still fall back and be
-        // attached. The connection must carry ONLY the caller's SAS token.
-        let args = FileTvfArgs {
-            path: "azure://container/x.csv".to_string(),
-            azure_sas_token: Some("sv=2021-08-06&sig=junk".to_string()),
-            ..Default::default()
-        };
-        let storage = StorageConfig {
-            azure_access_key: "ENGINE-ACCOUNT-KEY".to_string(),
-            ..StorageConfig::default()
-        };
-        let creds = resolve_azure_credentials(&args, &storage);
-        assert_eq!(
-            creds.access_key, "",
-            "engine Azure access_key must NOT be attached when the call \
-             supplies an inline SAS token (gate carve-out invariant)"
-        );
-        assert_eq!(creds.sas_token, "sv=2021-08-06&sig=junk");
+    fn resolve_hf_url_table() {
+        let rows: Vec<(&str, &str, HfWant)> = vec![
+            (
+                "hf_dataset_resolves_with_default_revision",
+                "hf://datasets/squad/plain/train.parquet",
+                HfWant::Url("https://huggingface.co/datasets/squad/plain/resolve/main/train.parquet"),
+            ),
+            (
+                "hf_dataset_with_explicit_revision",
+                "hf://datasets/squad/plain/train.parquet?revision=v1.0.0",
+                HfWant::Url(
+                    "https://huggingface.co/datasets/squad/plain/resolve/v1.0.0/train.parquet",
+                ),
+            ),
+            (
+                "hf_model_path_uses_no_prefix",
+                "hf://models/bert-base/uncased/config.json",
+                HfWant::Url("https://huggingface.co/bert-base/uncased/resolve/main/config.json"),
+            ),
+            (
+                "hf_spaces_path_uses_spaces_prefix",
+                "hf://spaces/org/space/file.txt",
+                HfWant::Url("https://huggingface.co/spaces/org/space/resolve/main/file.txt"),
+            ),
+            (
+                "hf_unknown_kind_returns_none",
+                "hf://things/org/name/file",
+                HfWant::Rejected,
+            ),
+            // owner/name with no in-repo file path.
+            (
+                "hf_missing_file_path_returns_none",
+                "hf://datasets/squad/plain",
+                HfWant::Rejected,
+            ),
+            (
+                "hf_empty_revision_is_rejected",
+                "hf://datasets/squad/plain/train.parquet?revision=",
+                HfWant::Rejected,
+            ),
+            // Catch typos like `?rev=` instead of silently defaulting to `main`.
+            (
+                "hf_unknown_query_param_is_rejected",
+                "hf://datasets/squad/plain/train.parquet?rev=v1.0",
+                HfWant::Rejected,
+            ),
+            (
+                "resolve_hf_url_inline_revision_at_sign",
+                "hf://datasets/foo/bar@v1.0/data.parquet",
+                HfWant::Url("https://huggingface.co/datasets/foo/bar/resolve/v1.0/data.parquet"),
+            ),
+            // The auto-generated parquet view lives on `refs/convert/parquet`;
+            // the slashes need URL-encoding so HuggingFace serves the right
+            // branch ref.
+            (
+                "resolve_hf_url_tilde_parquet_view",
+                "hf://datasets/datasets-examples/doc-formats-csv-1@~parquet/default/train/0000.parquet",
+                HfWant::Url(
+                    "https://huggingface.co/datasets/datasets-examples/doc-formats-csv-1/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet",
+                ),
+            ),
+            // The @<rev> spec is "everything until the next /"; refs with
+            // slashes need URL-encoding by the user or the ?revision form.
+            // Document this by asserting the simple split-once behaviour.
+            (
+                "resolve_hf_url_inline_revision_with_slash_is_url_encoded",
+                "hf://datasets/foo/bar@refs/heads/dev/data.parquet",
+                HfWant::ContainsAny(&["/resolve/refs/", "/resolve/refs%2Fheads%2Fdev/"]),
+            ),
+            // Both inline and query revision -> reject so the user sees the
+            // typo rather than silent precedence.
+            (
+                "resolve_hf_url_at_revision_and_query_revision_conflict_rejected",
+                "hf://datasets/foo/bar@v1.0/data.parquet?revision=v2.0",
+                HfWant::Rejected,
+            ),
+            // `@` with empty revision is a typo not a default. Reject.
+            (
+                "resolve_hf_url_empty_at_sign_rejected",
+                "hf://datasets/foo/bar@/data.parquet",
+                HfWant::Rejected,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in rows {
+            let got = resolve_hf_url(input);
+            match (want, got) {
+                (HfWant::Url(w), Some(g)) => {
+                    if g != w {
+                        failures.push(format!("{label}: got {g}, want {w}"));
+                    }
+                }
+                (HfWant::Rejected, None) => {}
+                (HfWant::ContainsAny(any), Some(g)) => {
+                    if !any.iter().any(|a| g.contains(a)) {
+                        failures.push(format!("{label}: resolved URL was {g}"));
+                    }
+                }
+                (HfWant::Rejected, Some(g)) => {
+                    failures.push(format!("{label}: got {g}, want None"))
+                }
+                (_, None) => failures.push(format!("{label}: got None")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn azure_inline_access_key_suppresses_engine_sas() {
-        let args = FileTvfArgs {
-            path: "azure://c/x.csv".to_string(),
-            azure_access_key: Some("CALLER-KEY".to_string()),
-            ..Default::default()
-        };
-        let storage = StorageConfig {
-            azure_sas_token: "engine-sas".to_string(),
-            azure_access_key: "engine-key".to_string(),
-            ..StorageConfig::default()
-        };
-        let creds = resolve_azure_credentials(&args, &storage);
-        assert_eq!(creds.access_key, "CALLER-KEY");
-        assert_eq!(creds.sas_token, "", "engine SAS must not leak in");
+    fn rewrite_hf_path_in_place_table() {
+        // Outcome: Ok(path starts with) / Ok(path equals) / Err(contains)
+        enum Want<'a> {
+            Starts(&'a str),
+            Same(&'a str),
+            Err(&'a str),
+        }
+        let rows: Vec<(&str, &str, Want)> = vec![
+            (
+                "rewrite_hf_path_in_place_resolves",
+                "hf://datasets/squad/plain/train.parquet",
+                Want::Starts("https://huggingface.co/datasets/squad/"),
+            ),
+            (
+                "rewrite_hf_path_in_place_leaves_https_untouched",
+                "https://example.com/file.parquet",
+                Want::Same("https://example.com/file.parquet"),
+            ),
+            (
+                "rewrite_hf_path_in_place_errors_on_malformed_hf_url",
+                "hf://datasets/just-an-org",
+                Want::Err("malformed HuggingFace URL"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, path, want) in rows {
+            let mut args = FileTvfArgs {
+                path: path.to_string(),
+                ..Default::default()
+            };
+            let r = rewrite_hf_path_in_place("read_parquet", &mut args);
+            match (want, r) {
+                (Want::Starts(p), Ok(())) => {
+                    if !args.path.starts_with(p) {
+                        failures.push(format!("{label}: path {}", args.path));
+                    }
+                }
+                (Want::Same(p), Ok(())) => {
+                    if args.path != p {
+                        failures.push(format!("{label}: path {}", args.path));
+                    }
+                }
+                (Want::Err(m), Err(e)) => {
+                    if !e.to_string().contains(m) {
+                        failures.push(format!("{label}: error {e}"));
+                    }
+                }
+                (_, Ok(())) => failures.push(format!("{label}: expected an error")),
+                (_, Err(e)) => failures.push(format!("{label}: unexpected error {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Argument lists that parse. Each row renders the parsed path, S3
+    /// credentials, region and the (key, value) pairs handed to the
+    /// format-specific callback; `accept` names the one key the callback
+    /// takes (`*` = every key, empty = none).
     #[test]
-    fn azure_no_inline_creds_falls_back_to_engine() {
-        let args = FileTvfArgs {
-            path: "azure://c/x.csv".to_string(),
-            ..Default::default()
-        };
-        let storage = StorageConfig {
-            azure_access_key: "engine-key".to_string(),
-            azure_sas_token: "engine-sas".to_string(),
-            ..StorageConfig::default()
-        };
-        let creds = resolve_azure_credentials(&args, &storage);
-        assert_eq!(creds.access_key, "engine-key");
-        assert_eq!(creds.sas_token, "engine-sas");
+    fn parse_file_tvf_args_accepts() {
+        let rows: Vec<(&str, Vec<Expr>, &str, &str)> = vec![
+            (
+                "parse_path_only",
+                vec![make_str_literal("/local/file.csv")],
+                "",
+                "/local/file.csv|None|None|None|[]",
+            ),
+            (
+                "parse_with_s3_credentials",
+                vec![
+                    make_str_literal("s3://b/f.csv"),
+                    make_named_arg("access_key", "AKID"),
+                    make_named_arg("secret_key", "SECRET"),
+                    make_named_arg("endpoint", "http://minio:9000"),
+                    make_named_arg("region", "eu-west-1"),
+                ],
+                "",
+                "s3://b/f.csv|Some(\"AKID\")|Some(\"SECRET\")|Some(\"eu-west-1\")|[]",
+            ),
+            (
+                "parse_routes_format_specific_args_to_extra",
+                vec![
+                    make_str_literal("/local/file.csv"),
+                    make_named_arg("delimiter", ","),
+                    make_named_arg("has_header", "true"),
+                ],
+                "*",
+                "/local/file.csv|None|None|None|[(\"delimiter\", \",\"), (\"has_header\", \"true\")]",
+            ),
+            // DF54: positional 'key=value' literal arguments.
+            (
+                "positional_key_value_literal_parses_s3_creds",
+                vec![
+                    datafusion_expr::lit("s3://bucket/data/*.parquet"),
+                    datafusion_expr::lit("access_key=AKIA123"),
+                    datafusion_expr::lit("secret_key=sekret"),
+                    datafusion_expr::lit("region=eu-west-1"),
+                ],
+                "",
+                "s3://bucket/data/*.parquet|Some(\"AKIA123\")|Some(\"sekret\")|Some(\"eu-west-1\")|[]",
+            ),
+            (
+                "positional_value_may_contain_equals",
+                vec![
+                    datafusion_expr::lit("s3://b/x.parquet"),
+                    datafusion_expr::lit("secret_key=ab==cd=="),
+                ],
+                "",
+                "s3://b/x.parquet|None|Some(\"ab==cd==\")|None|[]",
+            ),
+            (
+                "positional_unknown_key_goes_to_extra_callback",
+                vec![
+                    datafusion_expr::lit("/x.csv"),
+                    datafusion_expr::lit("delimiter=;"),
+                ],
+                "delimiter",
+                "/x.csv|None|None|None|[(\"delimiter\", \";\")]",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, exprs, accept, want) in rows {
+            let mut seen: Vec<(String, String)> = Vec::new();
+            let res = parse_file_tvf_args("read_csv", &exprs, |k, v| {
+                if accept == "*" || accept == k {
+                    seen.push((k.to_string(), v.to_string()));
+                    true
+                } else {
+                    false
+                }
+            });
+            let got = match res {
+                Ok(a) => format!(
+                    "{}|{:?}|{:?}|{:?}|{:?}",
+                    a.path, a.access_key, a.secret_key, a.region, seen
+                ),
+                Err(e) => format!("error: {e}"),
+            };
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Argument lists that must be refused (the format callback takes nothing);
+    /// a row may also pin text the error must contain.
+    #[test]
+    fn parse_file_tvf_args_rejects() {
+        let rows: Vec<(&str, Vec<Expr>, Option<&str>)> = vec![
+            // #46
+            ("parse_no_args_errors", vec![], None),
+            // #46
+            (
+                "parse_non_string_path_errors",
+                vec![Expr::Literal(ScalarValue::Int64(Some(42)), None)],
+                None,
+            ),
+            (
+                "parse_unknown_named_arg_errors_when_extra_rejects",
+                vec![make_str_literal("/f.csv"), make_named_arg("nonsense", "x")],
+                Some("nonsense"),
+            ),
+            (
+                "positional_non_kv_literal_errors",
+                vec![
+                    datafusion_expr::lit("/x.parquet"),
+                    datafusion_expr::lit("notakeyvalue"),
+                ],
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, exprs, contains) in rows {
+            match parse_file_tvf_args("read_csv", &exprs, |_, _| false) {
+                Ok(_) => failures.push(format!("{label}: expected an error")),
+                Err(e) => {
+                    if let Some(c) = contains {
+                        if !e.to_string().contains(c) {
+                            failures.push(format!("{label}: error {e} lacks {c:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1429,230 +1975,11 @@ mod tests {
     }
 
     #[test]
-    fn s3_path_detection() {
-        assert!(is_s3_path("s3://bucket/file"));
-        assert!(is_s3_path("s3a://bucket/file"));
-        assert!(!is_s3_path("/local/file"));
-        assert!(!is_s3_path("relative/file"));
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_no_op_when_absent() {
-        let sql = "SELECT 1";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert_eq!(out, sql);
-        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_substitutes_select_from() {
-        let sql = "SELECT count(*) FROM 'hf://datasets/foo/bar/data.csv'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert_eq!(
-            out,
-            "SELECT count(*) FROM 'https://huggingface.co/datasets/foo/bar/resolve/main/data.csv'"
-        );
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_handles_revision_param() {
-        let sql = "SELECT * FROM 'hf://datasets/foo/bar/data.parquet?revision=v1'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert_eq!(
-            out,
-            "SELECT * FROM 'https://huggingface.co/datasets/foo/bar/resolve/v1/data.parquet'"
-        );
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_leaves_other_strings_alone() {
-        let sql = "SELECT 'foo', name FROM t WHERE name = 'O''Brien'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert_eq!(out, sql);
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_multiple_occurrences() {
-        let sql = "SELECT * FROM 'hf://datasets/a/b/x.csv' UNION ALL \
-                   SELECT * FROM 'hf://datasets/a/b/y.csv'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert!(out.contains("https://huggingface.co/datasets/a/b/resolve/main/x.csv"));
-        assert!(out.contains("https://huggingface.co/datasets/a/b/resolve/main/y.csv"));
-        assert!(!out.contains("hf://"));
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_rejects_malformed() {
-        let sql = "SELECT * FROM 'hf://malformed'";
-        let err = rewrite_hf_urls_in_sql(sql).unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("malformed HuggingFace URL"),
-            "expected malformed-URL error, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_models_and_spaces_kinds() {
-        // Models have no /datasets/ prefix in the resolved URL.
-        let sql = "SELECT * FROM 'hf://models/openai/clip-vit/config.json'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert!(out.contains("https://huggingface.co/openai/clip-vit/resolve/main/config.json"));
-
-        let sql = "SELECT * FROM 'hf://spaces/team/demo/app.py'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert!(out.contains("https://huggingface.co/spaces/team/demo/resolve/main/app.py"));
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_unterminated_string_passes_through() {
-        // Let DataFusion's parser raise the error rather than silently
-        // truncating. The rewriter must not panic.
-        let sql = "SELECT * FROM 'hf://datasets/foo/bar/data.csv";
-        let _out = rewrite_hf_urls_in_sql(sql).unwrap();
-        // No assertion on content; we just want this to not panic.
-    }
-
-    #[test]
-    fn resolve_hf_url_inline_revision_at_sign() {
-        let out = resolve_hf_url("hf://datasets/foo/bar@v1.0/data.parquet").unwrap();
-        assert_eq!(
-            out,
-            "https://huggingface.co/datasets/foo/bar/resolve/v1.0/data.parquet"
-        );
-    }
-
-    #[test]
-    fn resolve_hf_url_tilde_parquet_view() {
-        // The auto-generated parquet view lives on `refs/convert/parquet`.
-        // The slashes need URL-encoding so HuggingFace serves the right
-        // branch ref.
-        let out = resolve_hf_url(
-            "hf://datasets/datasets-examples/doc-formats-csv-1@~parquet/default/train/0000.parquet",
-        )
-        .unwrap();
-        assert_eq!(
-            out,
-            "https://huggingface.co/datasets/datasets-examples/doc-formats-csv-1/resolve/refs%2Fconvert%2Fparquet/default/train/0000.parquet"
-        );
-    }
-
-    #[test]
-    fn resolve_hf_url_inline_revision_with_slash_is_url_encoded() {
-        // A revision name like `refs/heads/dev` arrives URL-encoded so
-        // HuggingFace's path parser sees one path segment for the branch
-        // ref. Otherwise the slashes would split the URL into the wrong
-        // shape.
-        let out = resolve_hf_url("hf://datasets/foo/bar@refs/heads/dev/data.parquet").unwrap();
-        // The first slash after the @-revision belongs to the path, not
-        // the revision name. Our parser is conservative: stop at the next
-        // path segment.
-        // Actually the @<rev> spec is "everything until the next /"; refs
-        // with slashes need URL-encoding by the user or the ?revision form.
-        // Document this by asserting the simple split-once behaviour.
-        assert!(
-            out.contains("/resolve/refs/") || out.contains("/resolve/refs%2Fheads%2Fdev/"),
-            "rejected behaviour ok; resolved URL was: {out}"
-        );
-    }
-
-    #[test]
-    fn resolve_hf_url_at_revision_and_query_revision_conflict_rejected() {
-        // Both inline and query revision -> reject so the user sees the
-        // typo rather than silent precedence.
-        let out = resolve_hf_url("hf://datasets/foo/bar@v1.0/data.parquet?revision=v2.0");
-        assert!(
-            out.is_none(),
-            "conflicting revisions must reject; got {out:?}"
-        );
-    }
-
-    #[test]
-    fn resolve_hf_url_empty_at_sign_rejected() {
-        // `@` with empty revision is a typo not a default. Reject.
-        assert!(resolve_hf_url("hf://datasets/foo/bar@/data.parquet").is_none());
-    }
-
-    #[test]
-    fn rewrite_hf_urls_in_sql_at_tilde_parquet_full_path() {
-        // The user-facing query that motivated V12.1: a quoted hf:// URL
-        // with @~parquet revision and a real file path.
-        let sql = "SELECT * FROM 'hf://datasets/foo/bar@~parquet/default/train/0.parquet'";
-        let out = rewrite_hf_urls_in_sql(sql).unwrap();
-        assert!(
-            out.contains("https://huggingface.co/datasets/foo/bar/resolve/refs%2Fconvert%2Fparquet/default/train/0.parquet"),
-            "rewritten SQL was: {out}"
-        );
-    }
-
-    #[test]
     fn bucket_extraction() {
         assert_eq!(extract_bucket("s3://bucket/file"), Some("bucket"));
         assert_eq!(extract_bucket("s3a://bucket/path/file"), Some("bucket"));
         assert_eq!(extract_bucket("s3:///file"), None);
         assert_eq!(extract_bucket("/local/file"), None);
-    }
-
-    #[test]
-    fn parse_path_only() {
-        let exprs = vec![make_str_literal("/local/file.csv")];
-        let args = parse_file_tvf_args("read_csv", &exprs, |_, _| false).unwrap();
-        assert_eq!(args.path, "/local/file.csv");
-        assert!(args.access_key.is_none());
-    }
-
-    #[test]
-    fn parse_with_s3_credentials() {
-        let exprs = vec![
-            make_str_literal("s3://b/f.csv"),
-            make_named_arg("access_key", "AKID"),
-            make_named_arg("secret_key", "SECRET"),
-            make_named_arg("endpoint", "http://minio:9000"),
-            make_named_arg("region", "eu-west-1"),
-        ];
-        let args = parse_file_tvf_args("read_csv", &exprs, |_, _| false).unwrap();
-        assert_eq!(args.access_key.as_deref(), Some("AKID"));
-        assert_eq!(args.region.as_deref(), Some("eu-west-1"));
-    }
-
-    #[test]
-    fn parse_routes_format_specific_args_to_extra() {
-        let exprs = vec![
-            make_str_literal("/local/file.csv"),
-            make_named_arg("delimiter", ","),
-            make_named_arg("has_header", "true"),
-        ];
-        let mut seen = Vec::new();
-        let args = parse_file_tvf_args("read_csv", &exprs, |k, v| {
-            seen.push((k.to_string(), v.to_string()));
-            true
-        })
-        .unwrap();
-        assert_eq!(args.path, "/local/file.csv");
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0], ("delimiter".to_string(), ",".to_string()));
-        assert_eq!(seen[1], ("has_header".to_string(), "true".to_string()));
-    }
-
-    #[test]
-    fn parse_unknown_named_arg_errors_when_extra_rejects() {
-        let exprs = vec![make_str_literal("/f.csv"), make_named_arg("nonsense", "x")];
-        let result = parse_file_tvf_args("read_csv", &exprs, |_, _| false);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("nonsense"));
-    }
-
-    #[test]
-    fn parse_no_args_errors() {
-        let result = parse_file_tvf_args("read_csv", &[], |_, _| false);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_non_string_path_errors() {
-        let exprs = vec![Expr::Literal(ScalarValue::Int64(Some(42)), None)];
-        let result = parse_file_tvf_args("read_csv", &exprs, |_, _| false);
-        assert!(result.is_err());
     }
 
     #[test]
@@ -1693,40 +2020,9 @@ mod tests {
     // V10 httpfs + HF URL resolution
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn http_path_detection() {
-        assert!(is_http_path("https://example.com/file.parquet"));
-        assert!(is_http_path("http://internal/data.csv"));
-        assert!(!is_http_path("/local/file"));
-        assert!(!is_http_path("s3://bucket/file"));
-        assert!(!is_http_path("hf://datasets/x/y/f"));
-    }
-
-    #[test]
-    fn hf_path_detection() {
-        assert!(is_hf_path("hf://datasets/squad/plain/train.parquet"));
-        assert!(!is_hf_path("https://huggingface.co/..."));
-        assert!(!is_hf_path("/local/file"));
-    }
-
     // -----------------------------------------------------------------------
     // Azure ADLS Gen2 / Blob URL parsing
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn azure_path_detection() {
-        assert!(is_azure_path(
-            "abfss://container@account.dfs.core.windows.net/path/file.parquet"
-        ));
-        assert!(is_azure_path(
-            "abfs://container@account.dfs.core.windows.net/path/file.parquet"
-        ));
-        assert!(is_azure_path("azure://container/path/file.parquet"));
-        assert!(is_azure_path("az://container/path/file.parquet"));
-        assert!(!is_azure_path("s3://bucket/file"));
-        assert!(!is_azure_path("https://example.com/file"));
-        assert!(!is_azure_path("/local/file"));
-    }
 
     #[test]
     fn azure_extract_container_account_from_abfss() {
@@ -1773,15 +2069,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn gcs_path_detection() {
-        assert!(is_gcs_path("gs://bucket/path/file.parquet"));
-        assert!(is_gcs_path("gcs://bucket/path/file.parquet"));
-        assert!(!is_gcs_path("s3://bucket/file"));
-        assert!(!is_gcs_path("https://storage.googleapis.com/..."));
-        assert!(!is_gcs_path("/local/file"));
-    }
-
-    #[test]
     fn gcs_extract_bucket() {
         assert_eq!(
             extract_gcs_bucket("gs://my-bucket/key.parquet"),
@@ -1790,155 +2077,5 @@ mod tests {
         assert_eq!(extract_gcs_bucket("gcs://b/x"), Some("b"));
         assert_eq!(extract_gcs_bucket("gs://"), None);
         assert_eq!(extract_gcs_bucket("s3://bucket/key"), None);
-    }
-
-    #[test]
-    fn hf_dataset_resolves_with_default_revision() {
-        let r = resolve_hf_url("hf://datasets/squad/plain/train.parquet").unwrap();
-        assert_eq!(
-            r,
-            "https://huggingface.co/datasets/squad/plain/resolve/main/train.parquet"
-        );
-    }
-
-    #[test]
-    fn hf_dataset_with_explicit_revision() {
-        let r = resolve_hf_url("hf://datasets/squad/plain/train.parquet?revision=v1.0.0").unwrap();
-        assert_eq!(
-            r,
-            "https://huggingface.co/datasets/squad/plain/resolve/v1.0.0/train.parquet"
-        );
-    }
-
-    #[test]
-    fn hf_model_path_uses_no_prefix() {
-        let r = resolve_hf_url("hf://models/bert-base/uncased/config.json").unwrap();
-        assert_eq!(
-            r,
-            "https://huggingface.co/bert-base/uncased/resolve/main/config.json"
-        );
-    }
-
-    #[test]
-    fn hf_spaces_path_uses_spaces_prefix() {
-        let r = resolve_hf_url("hf://spaces/org/space/file.txt").unwrap();
-        assert_eq!(
-            r,
-            "https://huggingface.co/spaces/org/space/resolve/main/file.txt"
-        );
-    }
-
-    #[test]
-    fn hf_unknown_kind_returns_none() {
-        assert!(resolve_hf_url("hf://things/org/name/file").is_none());
-    }
-
-    #[test]
-    fn hf_missing_file_path_returns_none() {
-        // owner/name with no in-repo file path.
-        assert!(resolve_hf_url("hf://datasets/squad/plain").is_none());
-    }
-
-    #[test]
-    fn hf_empty_revision_is_rejected() {
-        assert!(resolve_hf_url("hf://datasets/squad/plain/train.parquet?revision=").is_none());
-    }
-
-    #[test]
-    fn hf_unknown_query_param_is_rejected() {
-        // Catch typos like `?rev=` instead of silently defaulting to `main`.
-        assert!(resolve_hf_url("hf://datasets/squad/plain/train.parquet?rev=v1.0").is_none());
-    }
-
-    #[test]
-    fn rewrite_hf_path_in_place_resolves() {
-        let mut args = FileTvfArgs {
-            path: "hf://datasets/squad/plain/train.parquet".to_string(),
-            ..Default::default()
-        };
-        rewrite_hf_path_in_place("read_parquet", &mut args).unwrap();
-        assert!(args
-            .path
-            .starts_with("https://huggingface.co/datasets/squad/"));
-    }
-
-    #[test]
-    fn rewrite_hf_path_in_place_leaves_https_untouched() {
-        let mut args = FileTvfArgs {
-            path: "https://example.com/file.parquet".to_string(),
-            ..Default::default()
-        };
-        rewrite_hf_path_in_place("read_parquet", &mut args).unwrap();
-        assert_eq!(args.path, "https://example.com/file.parquet");
-    }
-
-    #[test]
-    fn rewrite_hf_path_in_place_errors_on_malformed_hf_url() {
-        let mut args = FileTvfArgs {
-            path: "hf://datasets/just-an-org".to_string(),
-            ..Default::default()
-        };
-        let r = rewrite_hf_path_in_place("read_parquet", &mut args);
-        assert!(r.is_err());
-        assert!(r
-            .unwrap_err()
-            .to_string()
-            .contains("malformed HuggingFace URL"));
-    }
-
-    // -----------------------------------------------------------------------
-    // DF54: positional 'key=value' literal arguments
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn positional_key_value_literal_parses_s3_creds() {
-        let exprs = vec![
-            datafusion_expr::lit("s3://bucket/data/*.parquet"),
-            datafusion_expr::lit("access_key=AKIA123"),
-            datafusion_expr::lit("secret_key=sekret"),
-            datafusion_expr::lit("region=eu-west-1"),
-        ];
-        let args = parse_file_tvf_args("read_parquet", &exprs, |_, _| false).unwrap();
-        assert_eq!(args.path, "s3://bucket/data/*.parquet");
-        assert_eq!(args.access_key.as_deref(), Some("AKIA123"));
-        assert_eq!(args.secret_key.as_deref(), Some("sekret"));
-        assert_eq!(args.region.as_deref(), Some("eu-west-1"));
-    }
-
-    #[test]
-    fn positional_value_may_contain_equals() {
-        let exprs = vec![
-            datafusion_expr::lit("s3://b/x.parquet"),
-            datafusion_expr::lit("secret_key=ab==cd=="),
-        ];
-        let args = parse_file_tvf_args("read_parquet", &exprs, |_, _| false).unwrap();
-        assert_eq!(args.secret_key.as_deref(), Some("ab==cd=="));
-    }
-
-    #[test]
-    fn positional_unknown_key_goes_to_extra_callback() {
-        let mut seen: Option<String> = None;
-        let exprs = vec![
-            datafusion_expr::lit("/x.csv"),
-            datafusion_expr::lit("delimiter=;"),
-        ];
-        let _ = parse_file_tvf_args("read_csv", &exprs, |k, v| {
-            if k == "delimiter" {
-                seen = Some(v.to_string());
-                true
-            } else {
-                false
-            }
-        });
-        assert_eq!(seen.as_deref(), Some(";"));
-    }
-
-    #[test]
-    fn positional_non_kv_literal_errors() {
-        let exprs = vec![
-            datafusion_expr::lit("/x.parquet"),
-            datafusion_expr::lit("notakeyvalue"),
-        ];
-        assert!(parse_file_tvf_args("read_parquet", &exprs, |_, _| false).is_err());
     }
 }

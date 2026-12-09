@@ -1456,101 +1456,124 @@ mod tests {
     }
 
     #[test]
-    fn summary_json_empty_is_empty_object() {
-        assert_eq!(summary_json(&HashMap::new()), "{}");
-    }
-
-    #[test]
-    fn summary_json_quotes_and_backslashes_roundtrip() {
-        let pairs = [("copy.run", r#"C:\load\"x""#), (r#"k"ey\"#, r#"a\"b\\"#)];
-        let (_, parsed) = summary_roundtrip(&pairs);
-        for (k, v) in pairs {
-            assert_eq!(parsed.get(k).map(String::as_str), Some(v));
+    fn summary_json_table() {
+        // (label, pairs, chars that must not appear raw, exact output if fixed)
+        let rows: Vec<(&str, Vec<(&str, &str)>, Vec<char>, Option<&str>)> = vec![
+            (
+                "summary_json_empty_is_empty_object",
+                vec![],
+                vec![],
+                Some("{}"),
+            ),
+            (
+                "summary_json_quotes_and_backslashes_roundtrip",
+                vec![("copy.run", r#"C:\load\"x""#), (r#"k"ey\"#, r#"a\"b\\"#)],
+                vec![],
+                None,
+            ),
+            (
+                "summary_json_control_characters_roundtrip",
+                vec![("a", "line1\nline2\ttab\r"), ("b", "\u{1}\u{1f}x\u{0}")],
+                vec!['\n', '\u{1}'],
+                None,
+            ),
+            (
+                "summary_json_non_ascii_roundtrip",
+                vec![("café", "é"), ("lang", "日本語"), ("emoji", "🦀")],
+                vec![],
+                None,
+            ),
+            (
+                // keys must be in byte order
+                "summary_json_keys_are_sorted",
+                vec![("zeta", "1"), ("alpha", "2"), ("mid", "3"), ("Beta", "4")],
+                vec![],
+                Some(r#"{"Beta":"4","alpha":"2","mid":"3","zeta":"1"}"#),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, pairs, forbidden, exact) in rows {
+            let (out, parsed) = summary_roundtrip(&pairs);
+            for c in forbidden {
+                if out.contains(c) {
+                    failures.push(format!("{label}: raw {c:?} leaked into JSON: {out:?}"));
+                }
+            }
+            if let Some(exact) = exact {
+                if out != exact {
+                    failures.push(format!("{label}: {out} != {exact}"));
+                }
+            }
+            for (k, v) in &pairs {
+                if parsed.get(*k).map(String::as_str) != Some(*v) {
+                    failures.push(format!("{label}: key {k:?} did not round-trip"));
+                }
+            }
+            if parsed.len() != pairs.len() {
+                failures.push(format!(
+                    "{label}: {} keys, expected {}",
+                    parsed.len(),
+                    pairs.len()
+                ));
+            }
         }
-        assert_eq!(parsed.len(), pairs.len());
-    }
-
-    #[test]
-    fn summary_json_control_characters_roundtrip() {
-        let pairs = [("a", "line1\nline2\ttab\r"), ("b", "\u{1}\u{1f}x\u{0}")];
-        let (out, parsed) = summary_roundtrip(&pairs);
-        assert!(!out.contains('\n'), "raw newline leaked into JSON: {out:?}");
-        assert!(!out.contains('\u{1}'), "raw control char leaked: {out:?}");
-        for (k, v) in pairs {
-            assert_eq!(parsed.get(k).map(String::as_str), Some(v));
-        }
-    }
-
-    #[test]
-    fn summary_json_non_ascii_roundtrip() {
-        let pairs = [("café", "é"), ("lang", "日本語"), ("emoji", "🦀")];
-        let (_, parsed) = summary_roundtrip(&pairs);
-        for (k, v) in pairs {
-            assert_eq!(parsed.get(k).map(String::as_str), Some(v));
-        }
-    }
-
-    #[test]
-    fn summary_json_keys_are_sorted() {
-        let pairs = [("zeta", "1"), ("alpha", "2"), ("mid", "3"), ("Beta", "4")];
-        let (out, parsed) = summary_roundtrip(&pairs);
-        assert_eq!(parsed.len(), 4);
-        assert_eq!(
-            out, r#"{"Beta":"4","alpha":"2","mid":"3","zeta":"1"}"#,
-            "keys must be in byte order"
-        );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // ── parse_two_string_args ────────────────────────────────────────────────
 
     #[test]
-    fn test_parse_two_args_ok() {
-        let exprs = vec![str_literal("my_schema"), str_literal("my_table")];
-        let (ns, tbl) = parse_two_string_args("test_fn", &exprs).unwrap();
-        assert_eq!(ns, "my_schema");
-        assert_eq!(tbl, "my_table");
-    }
-
-    #[test]
-    fn test_parse_two_args_missing_second() {
-        let exprs = vec![str_literal("only_one")];
-        let result = parse_two_string_args("test_fn", &exprs);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("exactly 2 arguments"));
-    }
-
-    #[test]
-    fn test_parse_two_args_no_args() {
-        let result = parse_two_string_args("test_fn", &[]);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("exactly 2 arguments"));
-    }
-
-    #[test]
-    fn test_parse_two_args_non_string_is_error() {
-        let exprs = vec![
-            Expr::Literal(ScalarValue::Int64(Some(42)), None),
-            str_literal("table"),
+    fn parse_two_string_args_table() {
+        // want: Ok((schema, table)) or Err(text the error must hold, if any)
+        let rows: Vec<(&str, Vec<Expr>, Result<(&str, &str), Option<&str>>)> = vec![
+            (
+                "test_parse_two_args_ok",
+                vec![str_literal("my_schema"), str_literal("my_table")],
+                Ok(("my_schema", "my_table")),
+            ),
+            (
+                "test_parse_two_args_missing_second",
+                vec![str_literal("only_one")],
+                Err(Some("exactly 2 arguments")),
+            ),
+            (
+                "test_parse_two_args_no_args",
+                vec![],
+                Err(Some("exactly 2 arguments")),
+            ),
+            (
+                "test_parse_two_args_non_string_is_error",
+                vec![
+                    Expr::Literal(ScalarValue::Int64(Some(42)), None),
+                    str_literal("table"),
+                ],
+                Err(None),
+            ),
+            (
+                "test_parse_two_args_too_many",
+                vec![str_literal("ns"), str_literal("tbl"), str_literal("extra")],
+                Err(Some("exactly 2 arguments")),
+            ),
         ];
-        let result = parse_two_string_args("test_fn", &exprs);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_two_args_too_many() {
-        let exprs = vec![str_literal("ns"), str_literal("tbl"), str_literal("extra")];
-        let result = parse_two_string_args("test_fn", &exprs);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("exactly 2 arguments"));
+        let mut failures = Vec::new();
+        for (label, exprs, want) in rows {
+            match (parse_two_string_args("test_fn", &exprs), want) {
+                (Ok((ns, tbl)), Ok((wns, wtbl))) => {
+                    if (ns.as_str(), tbl.as_str()) != (wns, wtbl) {
+                        failures.push(format!("{label}: got ({ns}, {tbl})"));
+                    }
+                }
+                (Err(e), Err(Some(needle))) => {
+                    if !e.to_string().contains(needle) {
+                        failures.push(format!("{label}: `{e}` lacks {needle}"));
+                    }
+                }
+                (Err(_), Err(None)) => {}
+                (Ok(_), Err(_)) => failures.push(format!("{label}: expected an error")),
+                (Err(e), Ok(_)) => failures.push(format!("{label}: unexpected error {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // ── CatalogSource ────────────────────────────────────────────────────────
@@ -1632,15 +1655,10 @@ mod tests {
     // ── snapshots_schema ─────────────────────────────────────────────────────
 
     #[test]
-    fn test_snapshots_schema_column_count() {
+    fn snapshots_schema_matches_trino() {
         let schema = snapshots_schema();
-        assert_eq!(schema.fields().len(), 6);
-    }
-
-    #[test]
-    fn test_snapshots_schema_matches_trino_columns() {
+        let mut failures = Vec::new();
         // Trino's $snapshots column names and order (#320).
-        let schema = snapshots_schema();
         let expected = [
             "committed_at",
             "snapshot_id",
@@ -1649,44 +1667,46 @@ mod tests {
             "manifest_list",
             "summary",
         ];
+        // test_snapshots_schema_column_count
+        if schema.fields().len() != 6 {
+            failures.push(format!("column count {}", schema.fields().len()));
+        }
+        // test_snapshots_schema_matches_trino_columns
         for (i, name) in expected.iter().enumerate() {
-            assert_eq!(schema.field(i).name(), *name, "snapshots column {i}");
+            if schema.field(i).name() != name {
+                failures.push(format!(
+                    "snapshots column {i} is {}",
+                    schema.field(i).name()
+                ));
+            }
         }
         // committed_at is a UTC-stamped millisecond timestamp, matching Trino's
         // timestamp(3) with time zone (not raw epoch millis).
-        assert_eq!(
-            schema.field(0).data_type(),
-            &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-        );
-    }
-
-    #[test]
-    fn test_snapshots_schema_nullability() {
-        let schema = snapshots_schema();
-        // committed_at and snapshot_id must be non-null.
-        assert!(
-            !schema.field(0).is_nullable(),
-            "committed_at must be non-null"
-        );
-        assert!(
-            !schema.field(1).is_nullable(),
-            "snapshot_id must be non-null"
-        );
-        // parent_id must be nullable (root snapshots have no parent).
-        assert!(schema.field(2).is_nullable(), "parent_id must be nullable");
+        if schema.field(0).data_type()
+            != &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+        {
+            failures.push("committed_at type".to_string());
+        }
+        // test_snapshots_schema_nullability: committed_at and snapshot_id
+        // non-null; parent_id nullable (root snapshots have no parent).
+        if schema.field(0).is_nullable() {
+            failures.push("committed_at must be non-null".to_string());
+        }
+        if schema.field(1).is_nullable() {
+            failures.push("snapshot_id must be non-null".to_string());
+        }
+        if !schema.field(2).is_nullable() {
+            failures.push("parent_id must be nullable".to_string());
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // ── manifests_schema ─────────────────────────────────────────────────────
 
     #[test]
-    fn test_manifests_schema_column_count() {
+    fn manifests_schema_shape() {
         let schema = manifests_schema();
-        assert_eq!(schema.fields().len(), 10);
-    }
-
-    #[test]
-    fn test_manifests_schema_column_names() {
-        let schema = manifests_schema();
+        let mut failures = Vec::new();
         let expected = [
             "manifest_path",
             "manifest_length",
@@ -1699,28 +1719,33 @@ mod tests {
             "existing_rows_count",
             "deleted_rows_count",
         ];
+        // test_manifests_schema_column_count
+        if schema.fields().len() != 10 {
+            failures.push(format!("column count {}", schema.fields().len()));
+        }
+        // test_manifests_schema_column_names
         for (i, name) in expected.iter().enumerate() {
-            assert_eq!(schema.field(i).name(), *name, "manifests column {i}");
+            if schema.field(i).name() != name {
+                failures.push(format!(
+                    "manifests column {i} is {}",
+                    schema.field(i).name()
+                ));
+            }
         }
-    }
-
-    #[test]
-    fn test_manifests_schema_required_columns_non_null() {
-        let schema = manifests_schema();
-        // manifest_path, manifest_length, partition_spec_id, added_snapshot_id are always present
+        // test_manifests_schema_required_columns_non_null: manifest_path,
+        // manifest_length, partition_spec_id, added_snapshot_id are always
+        // present; count columns are nullable (absent in older Iceberg formats).
         for i in 0..4 {
-            assert!(
-                !schema.field(i).is_nullable(),
-                "manifests column {i} must be non-null"
-            );
+            if schema.field(i).is_nullable() {
+                failures.push(format!("manifests column {i} must be non-null"));
+            }
         }
-        // Count columns are nullable (may be absent in older Iceberg formats)
         for i in 4..10 {
-            assert!(
-                schema.field(i).is_nullable(),
-                "manifests column {i} must be nullable"
-            );
+            if !schema.field(i).is_nullable() {
+                failures.push(format!("manifests column {i} must be nullable"));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // ── policy governance of per-column statistics ───────────────────────────

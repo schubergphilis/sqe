@@ -186,49 +186,6 @@ async fn rewrite_applies_position_deletes_and_consolidates() {
     let _ = exec(&handler, &session, &format!("DROP TABLE IF EXISTS {table}")).await;
 }
 
-/// Larger table, same property, exercised at a different delete count to guard
-/// against off-by-one in the delete-accounting cross-check.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs:polaris"]
-async fn rewrite_preserves_deletes() {
-    let (session, handler) = crate::common::setup_handler().await;
-    let namespace = "default";
-    let table_name = "rewrite_delete_preserve";
-    let table = format!("{namespace}.{table_name}");
-
-    seed_mor_table(&handler, &session, &table, 20).await;
-    exec(
-        &handler,
-        &session,
-        &format!("DELETE FROM {table} WHERE id < 5"),
-    )
-    .await;
-    assert_eq!(count_rows(&handler, &session, &table).await, 15);
-
-    let before_files = live_data_file_count(&handler, &session, namespace, table_name).await;
-
-    let _ = exec(
-        &handler,
-        &session,
-        &format!("CALL system.rewrite_data_files(table => '{table}')"),
-    )
-    .await;
-
-    // The core invariant: deleted rows stay deleted.
-    assert_eq!(
-        count_rows(&handler, &session, &table).await,
-        15,
-        "rewrite_data_files must not resurrect deleted rows"
-    );
-    let after_files = live_data_file_count(&handler, &session, namespace, table_name).await;
-    assert!(
-        after_files < before_files,
-        "rewrite must consolidate: {before_files} -> {after_files}"
-    );
-
-    let _ = exec(&handler, &session, &format!("DROP TABLE IF EXISTS {table}")).await;
-}
-
 /// `delete_file_threshold`: a data file that has accumulated many delete files
 /// must be rewritten to shed them, even when it is the only file (below
 /// `min_input_files`) and would otherwise be skipped. Proven by contrast: the

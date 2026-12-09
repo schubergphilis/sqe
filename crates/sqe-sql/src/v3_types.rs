@@ -272,61 +272,56 @@ mod tests {
     }
 
     #[test]
-    fn detects_timestamp_ns() {
-        let stmt = parse_create("CREATE TABLE t (ts TIMESTAMP_NS(9))");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        assert_eq!(
-            detect_ns_timestamp(&col.data_type),
-            Some(NsTimestamp::WithoutTz)
-        );
-    }
-
-    #[test]
-    fn detects_timestamptz_ns() {
-        let stmt = parse_create("CREATE TABLE t (ts TIMESTAMPTZ_NS(9))");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        assert_eq!(
-            detect_ns_timestamp(&col.data_type),
-            Some(NsTimestamp::WithTz)
-        );
-    }
-
-    #[test]
-    fn ns_detection_is_case_insensitive() {
-        let stmt = parse_create("CREATE TABLE t (ts timestamp_ns(9))");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        assert_eq!(
-            detect_ns_timestamp(&col.data_type),
-            Some(NsTimestamp::WithoutTz)
-        );
-    }
-
-    #[test]
-    fn plain_timestamp_is_not_ns() {
-        let stmt = parse_create("CREATE TABLE t (ts TIMESTAMP(6))");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        assert_eq!(detect_ns_timestamp(&col.data_type), None);
-    }
-
-    #[test]
-    fn ns_triggers_v3() {
-        let stmt = parse_create("CREATE TABLE t (ts TIMESTAMP_NS(9))");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        assert!(is_v3_only_type(&ct.columns[0].data_type));
+    fn ns_timestamp_detection_table() {
+        // (label, column type, expected detection, expected is_v3_only_type
+        //  where the source test asserted it)
+        let cases: [(&str, &str, Option<NsTimestamp>, Option<bool>); 4] = [
+            // detects_timestamp_ns + ns_triggers_v3 + (tests/it) timestamp_ns_is_detected_in_create_table
+            (
+                "detects_timestamp_ns",
+                "TIMESTAMP_NS(9)",
+                Some(NsTimestamp::WithoutTz),
+                Some(true),
+            ),
+            // (tests/it) timestamptz_ns_is_detected_in_create_table, also asserts is_v3_only_type
+            (
+                "detects_timestamptz_ns",
+                "TIMESTAMPTZ_NS(9)",
+                Some(NsTimestamp::WithTz),
+                Some(true),
+            ),
+            (
+                "ns_detection_is_case_insensitive",
+                "timestamp_ns(9)",
+                Some(NsTimestamp::WithoutTz),
+                None,
+            ),
+            // (tests/it) plain_timestamp_does_not_trigger_v3
+            (
+                "plain_timestamp_is_not_ns",
+                "TIMESTAMP(6)",
+                None,
+                Some(false),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, decl, want, want_v3) in cases {
+            let stmt = parse_create(&format!("CREATE TABLE t (ts {decl})"));
+            let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
+                panic!("{label}: expected CreateTable");
+            };
+            let ty = &ct.columns[0].data_type;
+            let got = detect_ns_timestamp(ty);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+            if let Some(v3) = want_v3 {
+                if is_v3_only_type(ty) != v3 {
+                    failures.push(format!("{label}: is_v3_only_type != {v3}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -359,156 +354,75 @@ mod tests {
     }
 
     #[test]
-    fn extracts_string_default() {
-        let stmt = parse_create("CREATE TABLE t (id BIGINT, status STRING DEFAULT 'pending')");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let status = &ct.columns[1];
-        let default = status
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        assert_eq!(
-            extract_default_literal(default).unwrap(),
-            DefaultLiteral::String("pending".to_string())
-        );
-    }
-
-    #[test]
-    fn extracts_integer_default() {
-        let stmt = parse_create("CREATE TABLE t (count BIGINT DEFAULT 42)");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        assert_eq!(
-            extract_default_literal(default).unwrap(),
-            DefaultLiteral::Int(42)
-        );
-    }
-
-    #[test]
-    fn extracts_negative_integer_default() {
-        let stmt = parse_create("CREATE TABLE t (count BIGINT DEFAULT -7)");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        assert_eq!(
-            extract_default_literal(default).unwrap(),
-            DefaultLiteral::Int(-7)
-        );
-    }
-
-    #[test]
-    fn extracts_boolean_default() {
-        let stmt = parse_create("CREATE TABLE t (flag BOOLEAN DEFAULT TRUE)");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        assert_eq!(
-            extract_default_literal(default).unwrap(),
-            DefaultLiteral::Bool(true)
-        );
-    }
-
-    #[test]
-    fn extracts_cast_default() {
-        let stmt = parse_create("CREATE TABLE t (x INT DEFAULT CAST(1 AS INT))");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        assert_eq!(
-            extract_default_literal(default).unwrap(),
-            DefaultLiteral::Int(1)
-        );
-    }
-
-    #[test]
-    fn rejects_function_default() {
-        let stmt = parse_create("CREATE TABLE t (ts TIMESTAMP DEFAULT current_timestamp())");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        let err = extract_default_literal(default).unwrap_err();
-        assert!(
-            err.message.contains("current_timestamp"),
-            "error should name the rejected function, got: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("Accepted forms"),
-            "error should list accepted forms, got: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn null_default_is_accepted() {
-        let stmt = parse_create("CREATE TABLE t (x STRING DEFAULT NULL)");
-        let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
-            panic!("expected CreateTable");
-        };
-        let col = &ct.columns[0];
-        let default = col
-            .options
-            .iter()
-            .find_map(|o| match &o.option {
-                sqlparser::ast::ColumnOption::Default(e) => Some(e),
-                _ => None,
-            })
-            .expect("DEFAULT parsed");
-        assert_eq!(
-            extract_default_literal(default).unwrap(),
-            DefaultLiteral::Null
-        );
+    fn extract_default_literal_table() {
+        let cases = [
+            (
+                "extracts_string_default",
+                "CREATE TABLE t (id BIGINT, status STRING DEFAULT 'pending')",
+                DefaultLiteral::String("pending".to_string()),
+            ),
+            (
+                "string_default_is_extracted",
+                "CREATE TABLE orders (id BIGINT, status STRING DEFAULT 'pending')",
+                DefaultLiteral::String("pending".to_string()),
+            ),
+            (
+                "integer_default_is_extracted",
+                "CREATE TABLE t (count BIGINT DEFAULT 100)",
+                DefaultLiteral::Int(100),
+            ),
+            (
+                "boolean_default_is_extracted",
+                "CREATE TABLE t (flag BOOLEAN DEFAULT FALSE)",
+                DefaultLiteral::Bool(false),
+            ),
+            (
+                "extracts_integer_default",
+                "CREATE TABLE t (count BIGINT DEFAULT 42)",
+                DefaultLiteral::Int(42),
+            ),
+            (
+                "extracts_negative_integer_default",
+                "CREATE TABLE t (count BIGINT DEFAULT -7)",
+                DefaultLiteral::Int(-7),
+            ),
+            (
+                "extracts_boolean_default",
+                "CREATE TABLE t (flag BOOLEAN DEFAULT TRUE)",
+                DefaultLiteral::Bool(true),
+            ),
+            (
+                "extracts_cast_default",
+                "CREATE TABLE t (x INT DEFAULT CAST(1 AS INT))",
+                DefaultLiteral::Int(1),
+            ),
+            (
+                "null_default_is_accepted",
+                "CREATE TABLE t (x STRING DEFAULT NULL)",
+                DefaultLiteral::Null,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let stmt = parse_create(sql);
+            let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
+                panic!("{label}: expected CreateTable");
+            };
+            // The column carrying the DEFAULT is the only one that has one.
+            let default = ct
+                .columns
+                .iter()
+                .flat_map(|c| c.options.iter())
+                .find_map(|o| match &o.option {
+                    sqlparser::ast::ColumnOption::Default(e) => Some(e),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label}: DEFAULT parsed"));
+            match extract_default_literal(default) {
+                Ok(got) if got == want => {}
+                other => failures.push(format!("{label}: got {other:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

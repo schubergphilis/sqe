@@ -925,41 +925,43 @@ fn merge_tag_masks_custom_template_bad_expr_restricts_column() {
 }
 
 #[test]
-fn test_apply_mask_nullify_utf8() {
-    let expr = apply_mask("ssn", &DataType::Utf8, &MaskType::Nullify, None);
-    match expr {
-        Expr::Literal(ScalarValue::Utf8(None), _) => {}
-        other => panic!("Expected Utf8 NULL literal, got: {other:?}"),
+fn apply_mask_nullify_yields_typed_null_literal() {
+    // (label, column, type, want a typed NULL literal)
+    let cases = [
+        (
+            "test_apply_mask_nullify_utf8",
+            "ssn",
+            DataType::Utf8,
+            ScalarValue::Utf8(None),
+        ),
+        (
+            "test_apply_mask_nullify_int64_produces_typed_null",
+            "customer_id",
+            DataType::Int64,
+            ScalarValue::Int64(None),
+        ),
+        (
+            "test_apply_mask_nullify_decimal_produces_typed_null",
+            "salary",
+            DataType::Decimal128(18, 2),
+            ScalarValue::Decimal128(None, 18, 2),
+        ),
+        (
+            "test_apply_mask_nullify_timestamp_produces_typed_null",
+            "ts",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+            ScalarValue::TimestampMicrosecond(None, None),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, column, dt, want) in cases {
+        let expr = apply_mask(column, &dt, &MaskType::Nullify, None);
+        match &expr {
+            Expr::Literal(got, _) if *got == want => {}
+            other => failures.push(format!("{label}: got {other:?}, want {want:?} literal")),
+        }
     }
-}
-
-#[test]
-fn test_apply_mask_nullify_int64_produces_typed_null() {
-    let expr = apply_mask("customer_id", &DataType::Int64, &MaskType::Nullify, None);
-    match expr {
-        Expr::Literal(ScalarValue::Int64(None), _) => {}
-        other => panic!("Expected Int64 NULL literal, got: {other:?}"),
-    }
-}
-
-#[test]
-fn test_apply_mask_nullify_decimal_produces_typed_null() {
-    let dt = DataType::Decimal128(18, 2);
-    let expr = apply_mask("salary", &dt, &MaskType::Nullify, None);
-    match expr {
-        Expr::Literal(ScalarValue::Decimal128(None, 18, 2), _) => {}
-        other => panic!("Expected Decimal128(None,18,2), got: {other:?}"),
-    }
-}
-
-#[test]
-fn test_apply_mask_nullify_timestamp_produces_typed_null() {
-    let dt = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
-    let expr = apply_mask("ts", &dt, &MaskType::Nullify, None);
-    match expr {
-        Expr::Literal(ScalarValue::TimestampMicrosecond(None, None), _) => {}
-        other => panic!("Expected TimestampMicrosecond NULL, got: {other:?}"),
-    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -1078,44 +1080,49 @@ fn hive_only(name: &str) -> HiveCatalogs {
 }
 
 #[test]
-fn resolve_policy_key_bare_table_uses_default_namespace() {
-    let r = datafusion::common::TableReference::bare("employees");
-    assert_eq!(
-        resolve_policy_key(&r, &HiveCatalogs::default()),
-        Some(("default".to_string(), "employees".to_string()))
-    );
-}
-
-#[test]
-fn resolve_policy_key_two_part_uses_schema_as_namespace() {
-    let r = datafusion::common::TableReference::partial("hr", "employees");
-    assert_eq!(
-        resolve_policy_key(&r, &HiveCatalogs::default()),
-        Some(("hr".to_string(), "employees".to_string()))
-    );
-}
-
-#[test]
-fn resolve_policy_key_three_part_uses_schema_as_namespace() {
-    let r = datafusion::common::TableReference::full("cat", "hr", "employees");
-    assert_eq!(
-        resolve_policy_key(&r, &HiveCatalogs::default()),
-        Some(("hr".to_string(), "employees".to_string()))
-    );
-}
-
-#[test]
-fn resolve_policy_key_keeps_the_whole_multilevel_namespace() {
-    // cat.ns1.ns2.employees -> schema "ns1.ns2", kept whole.
-    //
-    // This replaces a test that pinned the last component ("ns2"). That was a
-    // collision: `sales` and `a.b.sales` both resolved to the Ranger database
-    // `sales`, so a policy written for one fired on the other.
-    let r = datafusion::common::TableReference::full("cat", "ns1.ns2", "employees");
-    assert_eq!(
-        resolve_policy_key(&r, &HiveCatalogs::default()),
-        Some(("ns1.ns2".to_string(), "employees".to_string()))
-    );
+fn resolve_policy_key_shapes() {
+    use datafusion::common::TableReference;
+    // (label, reference, want (namespace, table))
+    let cases = [
+        // #205
+        (
+            "resolve_policy_key_bare_table_uses_default_namespace",
+            TableReference::bare("employees"),
+            ("default", "employees"),
+        ),
+        // #205
+        (
+            "resolve_policy_key_two_part_uses_schema_as_namespace",
+            TableReference::partial("hr", "employees"),
+            ("hr", "employees"),
+        ),
+        // #205
+        (
+            "resolve_policy_key_three_part_uses_schema_as_namespace",
+            TableReference::full("cat", "hr", "employees"),
+            ("hr", "employees"),
+        ),
+        // #205
+        // cat.ns1.ns2.employees -> schema "ns1.ns2", kept whole.
+        //
+        // This replaces a test that pinned the last component ("ns2"). That was a
+        // collision: `sales` and `a.b.sales` both resolved to the Ranger database
+        // `sales`, so a policy written for one fired on the other.
+        (
+            "resolve_policy_key_keeps_the_whole_multilevel_namespace",
+            TableReference::full("cat", "ns1.ns2", "employees"),
+            ("ns1.ns2", "employees"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, r, (ns, table)) in cases {
+        let got = resolve_policy_key(&r, &HiveCatalogs::default());
+        let want = Some((ns.to_string(), table.to_string()));
+        if got != want {
+            failures.push(format!("{label}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// 201: the read path (TableReference) and the ident path (DML,
@@ -1493,68 +1500,98 @@ async fn catalog_scoped_metadata_tvf_is_checked_in_the_catalog_it_names() {
 // The skip must be tight: a real Iceberg ref must never match.
 
 #[test]
-fn reserved_ref_matches_bare_information_schema() {
-    let r = datafusion::common::TableReference::partial("information_schema", "tables");
-    assert!(is_reserved_virtual_ref(&r));
-}
-
-#[test]
-fn reserved_ref_matches_qualified_information_schema() {
-    let r = datafusion::common::TableReference::full("cat", "information_schema", "columns");
-    assert!(is_reserved_virtual_ref(&r));
-}
-
-#[test]
-fn reserved_ref_matches_system_and_datafusion_catalogs() {
-    let sys = datafusion::common::TableReference::full("system", "runtime", "queries");
-    assert!(is_reserved_virtual_ref(&sys));
-    let df = datafusion::common::TableReference::full("datafusion", "info", "version");
-    assert!(is_reserved_virtual_ref(&df));
-    for schema in ["metadata", "jdbc", "RUNTIME"] {
-        let r = datafusion::common::TableReference::full("system", schema, "t");
-        assert!(is_reserved_virtual_ref(&r), "system.{schema}.t");
+fn reserved_virtual_ref_table() {
+    use datafusion::common::TableReference;
+    // (label, reference, is reserved)
+    let cases = [
+        (
+            "reserved_ref_matches_bare_information_schema",
+            TableReference::partial("information_schema", "tables"),
+            true,
+        ),
+        (
+            "reserved_ref_matches_qualified_information_schema",
+            TableReference::full("cat", "information_schema", "columns"),
+            true,
+        ),
+        (
+            "reserved_ref_matches_system_and_datafusion_catalogs (system.runtime.queries)",
+            TableReference::full("system", "runtime", "queries"),
+            true,
+        ),
+        (
+            "reserved_ref_matches_system_and_datafusion_catalogs (datafusion.info.version)",
+            TableReference::full("datafusion", "info", "version"),
+            true,
+        ),
+        (
+            "reserved_ref_matches_system_and_datafusion_catalogs (system.metadata.t)",
+            TableReference::full("system", "metadata", "t"),
+            true,
+        ),
+        (
+            "reserved_ref_matches_system_and_datafusion_catalogs (system.jdbc.t)",
+            TableReference::full("system", "jdbc", "t"),
+            true,
+        ),
+        (
+            "reserved_ref_matches_system_and_datafusion_catalogs (system.RUNTIME.t)",
+            TableReference::full("system", "RUNTIME", "t"),
+            true,
+        ),
+        // #901: a Polaris catalog named `system` serves every schema the
+        // virtual part does not reserve; those tables are tag-governed.
+        (
+            "reserved_ref_does_not_match_polaris_system_schemas (system.access.audit)",
+            TableReference::full("system", "access", "audit"),
+            false,
+        ),
+        // #901: a quoted `"SYSTEM"` is a different catalog, never the virtual one.
+        (
+            "reserved_ref_does_not_match_polaris_system_schemas (SYSTEM.runtime.queries)",
+            TableReference::full("SYSTEM", "runtime", "queries"),
+            false,
+        ),
+        // A normal user table must be tag-governed.
+        (
+            "reserved_ref_does_not_match_real_iceberg_table (cat.ns1.ns2.employees)",
+            TableReference::full("cat", "ns1.ns2", "employees"),
+            false,
+        ),
+        // Bare and two-part user tables too.
+        (
+            "reserved_ref_does_not_match_real_iceberg_table (employees)",
+            TableReference::bare("employees"),
+            false,
+        ),
+        (
+            "reserved_ref_does_not_match_real_iceberg_table (hr.employees)",
+            TableReference::partial("hr", "employees"),
+            false,
+        ),
+        // The fix keys on reserved CATALOG names, not on the last namespace
+        // component, so a user namespace ending in "runtime" is NOT a bypass.
+        (
+            "reserved_ref_does_not_match_namespace_ending_in_runtime",
+            TableReference::full("cat", "app.runtime", "events"),
+            false,
+        ),
+        // SQE does not register pg_catalog as a virtual provider, so a user
+        // namespace named pg_catalog must still be tag-governed.
+        (
+            "reserved_ref_does_not_match_pg_catalog",
+            TableReference::partial("pg_catalog", "pg_class"),
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, r, want) in cases {
+        let got = is_reserved_virtual_ref(&r);
+        if got != want {
+            failures.push(format!("{label}: got {got}, want {want}"));
+        }
     }
-}
-
-#[test]
-fn reserved_ref_does_not_match_polaris_system_schemas() {
-    // #901: a Polaris catalog named `system` serves every schema the
-    // virtual part does not reserve; those tables are tag-governed.
-    let r = datafusion::common::TableReference::full("system", "access", "audit");
-    assert!(!is_reserved_virtual_ref(&r));
-    // A quoted `"SYSTEM"` is a different catalog, never the virtual one.
-    let r = datafusion::common::TableReference::full("SYSTEM", "runtime", "queries");
-    assert!(!is_reserved_virtual_ref(&r));
-}
-
-#[test]
-fn reserved_ref_does_not_match_real_iceberg_table() {
-    // A normal user table must be tag-governed.
-    let r = datafusion::common::TableReference::full("cat", "ns1.ns2", "employees");
-    assert!(!is_reserved_virtual_ref(&r));
-    // Bare and two-part user tables too.
-    assert!(!is_reserved_virtual_ref(
-        &datafusion::common::TableReference::bare("employees")
-    ));
-    assert!(!is_reserved_virtual_ref(
-        &datafusion::common::TableReference::partial("hr", "employees")
-    ));
-}
-
-#[test]
-fn reserved_ref_does_not_match_namespace_ending_in_runtime() {
-    // The fix keys on reserved CATALOG names, not on the last namespace
-    // component, so a user namespace ending in "runtime" is NOT a bypass.
-    let r = datafusion::common::TableReference::full("cat", "app.runtime", "events");
-    assert!(!is_reserved_virtual_ref(&r));
-}
-
-#[test]
-fn reserved_ref_does_not_match_pg_catalog() {
-    // SQE does not register pg_catalog as a virtual provider, so a user
-    // namespace named pg_catalog must still be tag-governed.
-    let r = datafusion::common::TableReference::partial("pg_catalog", "pg_class");
-    assert!(!is_reserved_virtual_ref(&r));
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

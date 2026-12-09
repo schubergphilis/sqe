@@ -259,176 +259,225 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_help_aliases() {
-        for s in [".help", ".h", ".?"] {
-            assert_eq!(parse_dot_command(s).unwrap().unwrap(), DotCommand::Help);
-        }
-    }
-
-    #[test]
-    fn parses_exit_aliases() {
-        for s in [".exit", ".quit", ".q"] {
-            assert_eq!(parse_dot_command(s).unwrap().unwrap(), DotCommand::Exit);
-        }
-    }
-
-    #[test]
-    fn tables_no_arg() {
-        assert_eq!(
-            parse_dot_command(".tables").unwrap().unwrap(),
-            DotCommand::Tables { schema: None }
-        );
-    }
-
-    #[test]
-    fn tables_with_schema_arg() {
-        assert_eq!(
-            parse_dot_command(".tables staging").unwrap().unwrap(),
-            DotCommand::Tables {
-                schema: Some("staging".into())
+    fn parse_dot_command_table() {
+        let schema = |t: &str| DotCommand::Schema { table: t.into() };
+        let summarize = |t: &str| DotCommand::Summarize { table: t.into() };
+        // (label, input, want): Some(Ok(cmd)), Some(Err(())) or None. An
+        // `Err` row may also name a substring the message must hold.
+        let cases: Vec<(&str, &str, Option<Result<DotCommand, ()>>, Option<&str>)> = vec![
+            (
+                "parses_help_aliases (.help)",
+                ".help",
+                Some(Ok(DotCommand::Help)),
+                None,
+            ),
+            (
+                "parses_help_aliases (.h)",
+                ".h",
+                Some(Ok(DotCommand::Help)),
+                None,
+            ),
+            (
+                "parses_help_aliases (.?)",
+                ".?",
+                Some(Ok(DotCommand::Help)),
+                None,
+            ),
+            (
+                "parses_exit_aliases (.exit)",
+                ".exit",
+                Some(Ok(DotCommand::Exit)),
+                None,
+            ),
+            (
+                "parses_exit_aliases (.quit)",
+                ".quit",
+                Some(Ok(DotCommand::Exit)),
+                None,
+            ),
+            (
+                "parses_exit_aliases (.q)",
+                ".q",
+                Some(Ok(DotCommand::Exit)),
+                None,
+            ),
+            (
+                "tables_no_arg",
+                ".tables",
+                Some(Ok(DotCommand::Tables { schema: None })),
+                None,
+            ),
+            (
+                "tables_with_schema_arg",
+                ".tables staging",
+                Some(Ok(DotCommand::Tables {
+                    schema: Some("staging".into()),
+                })),
+                None,
+            ),
+            ("schema_requires_arg", ".schema", Some(Err(())), None),
+            (
+                "timer_on_off_aliases (.timer on)",
+                ".timer on",
+                Some(Ok(DotCommand::Timer(true))),
+                None,
+            ),
+            (
+                "timer_on_off_aliases (.timer true)",
+                ".timer true",
+                Some(Ok(DotCommand::Timer(true))),
+                None,
+            ),
+            (
+                "timer_on_off_aliases (.timer 1)",
+                ".timer 1",
+                Some(Ok(DotCommand::Timer(true))),
+                None,
+            ),
+            (
+                "timer_on_off_aliases (.timer off)",
+                ".timer off",
+                Some(Ok(DotCommand::Timer(false))),
+                None,
+            ),
+            (
+                "timer_on_off_aliases (.timer false)",
+                ".timer false",
+                Some(Ok(DotCommand::Timer(false))),
+                None,
+            ),
+            (
+                "timer_on_off_aliases (.timer 0)",
+                ".timer 0",
+                Some(Ok(DotCommand::Timer(false))),
+                None,
+            ),
+            (
+                "timer_invalid_arg_errors",
+                ".timer banana",
+                Some(Err(())),
+                None,
+            ),
+            ("read_requires_arg (no arg)", ".read", Some(Err(())), None),
+            (
+                "read_requires_arg (with arg)",
+                ".read foo.sql",
+                Some(Ok(DotCommand::Read {
+                    path: PathBuf::from("foo.sql"),
+                })),
+                None,
+            ),
+            ("unknown_dot_command_errors", ".banana", Some(Err(())), None),
+            (
+                "non_dot_input_returns_none (SELECT 1)",
+                "SELECT 1",
+                None,
+                None,
+            ),
+            ("non_dot_input_returns_none (empty)", "", None, None),
+            ("non_dot_input_returns_none (blank)", "   ", None, None),
+            (
+                "describe_is_alias_for_schema",
+                ".describe events",
+                Some(Ok(schema("events"))),
+                None,
+            ),
+            (
+                "d_short_alias_for_describe",
+                ".d events",
+                Some(Ok(schema("events"))),
+                None,
+            ),
+            (
+                "describe_requires_arg",
+                ".describe",
+                Some(Err(())),
+                Some("describe"),
+            ),
+            (
+                "summarize_parses",
+                ".summarize events",
+                Some(Ok(summarize("events"))),
+                None,
+            ),
+            (
+                "summarize_summary_alias",
+                ".summary events",
+                Some(Ok(summarize("events"))),
+                None,
+            ),
+            ("summarize_requires_arg", ".summarize", Some(Err(())), None),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want, err_contains) in cases {
+            let parsed = parse_dot_command(input);
+            if let (Some(Err(msg)), Some(needle)) = (&parsed, err_contains) {
+                if !msg.contains(needle) {
+                    failures.push(format!("{label}: error {msg:?} lacks {needle:?}"));
+                }
             }
-        );
-    }
-
-    #[test]
-    fn schema_requires_arg() {
-        assert!(parse_dot_command(".schema").unwrap().is_err());
-    }
-
-    #[test]
-    fn schema_three_part_name_query() {
-        let q = build_schema_query("iceberg.staging.events");
-        assert!(q.contains("table_catalog = 'iceberg'"));
-        assert!(q.contains("table_schema = 'staging'"));
-        assert!(q.contains("table_name = 'events'"));
-    }
-
-    #[test]
-    fn schema_unqualified_name_query_skips_filters() {
-        let q = build_schema_query("events");
-        assert!(!q.contains("table_catalog ="));
-        assert!(!q.contains("table_schema ="));
-        assert!(q.contains("table_name = 'events'"));
-    }
-
-    #[test]
-    fn schema_two_part_name() {
-        let q = build_schema_query("staging.events");
-        assert!(!q.contains("table_catalog ="));
-        assert!(q.contains("table_schema = 'staging'"));
-        assert!(q.contains("table_name = 'events'"));
-    }
-
-    #[test]
-    fn timer_on_off_aliases() {
-        for s in [".timer on", ".timer true", ".timer 1"] {
-            assert_eq!(
-                parse_dot_command(s).unwrap().unwrap(),
-                DotCommand::Timer(true)
-            );
-        }
-        for s in [".timer off", ".timer false", ".timer 0"] {
-            assert_eq!(
-                parse_dot_command(s).unwrap().unwrap(),
-                DotCommand::Timer(false)
-            );
-        }
-    }
-
-    #[test]
-    fn timer_invalid_arg_errors() {
-        assert!(parse_dot_command(".timer banana").unwrap().is_err());
-    }
-
-    #[test]
-    fn read_requires_arg() {
-        assert!(parse_dot_command(".read").unwrap().is_err());
-        assert_eq!(
-            parse_dot_command(".read foo.sql").unwrap().unwrap(),
-            DotCommand::Read {
-                path: PathBuf::from("foo.sql")
+            let got = parsed.map(|r| r.map_err(|_| ()));
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn unknown_dot_command_errors() {
-        assert!(parse_dot_command(".banana").unwrap().is_err());
-    }
-
-    #[test]
-    fn non_dot_input_returns_none() {
-        assert!(parse_dot_command("SELECT 1").is_none());
-        assert!(parse_dot_command("").is_none());
-        assert!(parse_dot_command("   ").is_none());
-    }
-
-    #[test]
-    fn sql_injection_in_schema_arg_is_escaped() {
-        // `'or'1'='1` should be quoted, not opened as SQL.
-        let q = build_schema_query("admin'--.users");
-        assert!(q.contains("table_schema = 'admin''--'"));
+    fn build_schema_query_table() {
+        // (label, arg, substrings the query must hold, substrings it must not)
+        let cases: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = vec![
+            (
+                "schema_three_part_name_query",
+                "iceberg.staging.events",
+                vec![
+                    "table_catalog = 'iceberg'",
+                    "table_schema = 'staging'",
+                    "table_name = 'events'",
+                ],
+                vec![],
+            ),
+            (
+                "schema_unqualified_name_query_skips_filters",
+                "events",
+                vec!["table_name = 'events'"],
+                vec!["table_catalog =", "table_schema ="],
+            ),
+            (
+                "schema_two_part_name",
+                "staging.events",
+                vec!["table_schema = 'staging'", "table_name = 'events'"],
+                vec!["table_catalog ="],
+            ),
+            // `'or'1'='1` should be quoted, not opened as SQL.
+            (
+                "sql_injection_in_schema_arg_is_escaped",
+                "admin'--.users",
+                vec!["table_schema = 'admin''--'"],
+                vec![],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, arg, present, absent) in cases {
+            let q = build_schema_query(arg);
+            for needle in present {
+                if !q.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {q}"));
+                }
+            }
+            for needle in absent {
+                if q.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} must not appear in {q}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
     // V9: .describe (alias for .schema), .summarize
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn describe_is_alias_for_schema() {
-        let cmd = parse_dot_command(".describe events").unwrap().unwrap();
-        assert_eq!(
-            cmd,
-            DotCommand::Schema {
-                table: "events".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn d_short_alias_for_describe() {
-        let cmd = parse_dot_command(".d events").unwrap().unwrap();
-        assert_eq!(
-            cmd,
-            DotCommand::Schema {
-                table: "events".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn describe_requires_arg() {
-        let result = parse_dot_command(".describe").unwrap();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("describe"));
-    }
-
-    #[test]
-    fn summarize_parses() {
-        let cmd = parse_dot_command(".summarize events").unwrap().unwrap();
-        assert_eq!(
-            cmd,
-            DotCommand::Summarize {
-                table: "events".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn summarize_summary_alias() {
-        let cmd = parse_dot_command(".summary events").unwrap().unwrap();
-        assert_eq!(
-            cmd,
-            DotCommand::Summarize {
-                table: "events".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn summarize_requires_arg() {
-        assert!(parse_dot_command(".summarize").unwrap().is_err());
-    }
 
     #[test]
     fn summarize_empty_columns_returns_none() {

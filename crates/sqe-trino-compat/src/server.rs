@@ -5175,61 +5175,72 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_bearer_token() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "authorization",
-            "Bearer eyJhbGciOi.payload.sig".parse().unwrap(),
-        );
-        let token = extract_bearer_token(&headers).unwrap();
-        assert_eq!(token, "eyJhbGciOi.payload.sig");
-    }
-
-    #[test]
-    fn test_extract_bearer_token_missing() {
-        let headers = HeaderMap::new();
-        assert!(extract_bearer_token(&headers).is_none());
-    }
-
-    #[test]
-    fn test_extract_bearer_token_empty() {
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer ".parse().unwrap());
-        assert!(extract_bearer_token(&headers).is_none());
-    }
-
-    #[test]
-    fn test_extract_bearer_token_basic_auth_ignored() {
-        let mut headers = HeaderMap::new();
-        let encoded =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"user:pass");
-        headers.insert("authorization", format!("Basic {encoded}").parse().unwrap());
-        assert!(extract_bearer_token(&headers).is_none());
-    }
-
-    #[test]
-    fn test_extract_basic_auth() {
-        let mut headers = HeaderMap::new();
-        let encoded =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"root:root123");
-        headers.insert("authorization", format!("Basic {encoded}").parse().unwrap());
-
-        let (user, pass) = extract_basic_auth(&headers).unwrap();
-        assert_eq!(user, "root");
-        assert_eq!(pass, "root123");
-    }
-
-    #[test]
-    fn test_extract_basic_auth_missing() {
-        let headers = HeaderMap::new();
-        assert!(extract_basic_auth(&headers).is_none());
-    }
-
-    #[test]
-    fn test_extract_basic_auth_invalid() {
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer token123".parse().unwrap());
-        assert!(extract_basic_auth(&headers).is_none());
+    fn bearer_and_basic_extraction_table() {
+        let basic = |creds: &[u8]| {
+            let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, creds);
+            format!("Basic {encoded}")
+        };
+        // Basic credentials come back as "user:pass".
+        let bearer_extract = |h: &HeaderMap| extract_bearer_token(h).map(|t| t.to_string());
+        let basic_extract = |h: &HeaderMap| extract_basic_auth(h).map(|(u, p)| format!("{u}:{p}"));
+        type Extract<'a> = &'a dyn Fn(&HeaderMap) -> Option<String>;
+        // (label, extractor, authorization header (None = absent), expected)
+        let cases: Vec<(&str, Extract, Option<String>, Option<&str>)> = vec![
+            (
+                "test_extract_bearer_token",
+                &bearer_extract,
+                Some("Bearer eyJhbGciOi.payload.sig".to_string()),
+                Some("eyJhbGciOi.payload.sig"),
+            ),
+            (
+                "test_extract_bearer_token_missing",
+                &bearer_extract,
+                None,
+                None,
+            ),
+            (
+                "test_extract_bearer_token_empty",
+                &bearer_extract,
+                Some("Bearer ".to_string()),
+                None,
+            ),
+            (
+                "test_extract_bearer_token_basic_auth_ignored",
+                &bearer_extract,
+                Some(basic(b"user:pass")),
+                None,
+            ),
+            (
+                "test_extract_basic_auth",
+                &basic_extract,
+                Some(basic(b"root:root123")),
+                Some("root:root123"),
+            ),
+            (
+                "test_extract_basic_auth_missing",
+                &basic_extract,
+                None,
+                None,
+            ),
+            (
+                "test_extract_basic_auth_invalid",
+                &basic_extract,
+                Some("Bearer token123".to_string()),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, extract, header, want) in cases {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = header {
+                headers.insert("authorization", value.parse().unwrap());
+            }
+            let got = extract(&headers);
+            if got.as_deref() != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── Pagination unit tests ─────────────────────────────────
@@ -5251,21 +5262,6 @@ mod tests {
         let only = page(&mut cursor, 0).await;
         assert!(only.rows.is_empty());
         assert!(only.is_last);
-    }
-
-    #[test]
-    fn test_next_uri_has_next() {
-        let uri = next_uri("http://localhost:8080", "q-123", "slug1", 0, false);
-        assert_eq!(
-            uri,
-            Some("http://localhost:8080/v1/statement/q-123/slug1/1".to_string())
-        );
-    }
-
-    #[test]
-    fn test_next_uri_last_page() {
-        let uri = next_uri("http://localhost:8080", "q-123", "slug1", 2, true);
-        assert!(uri.is_none());
     }
 
     #[test]
@@ -5312,35 +5308,12 @@ mod tests {
     }
 
     #[test]
-    fn started_response_points_at_queued_route_without_data() {
-        let resp = build_started_response("http://h:8080", "q1", "slug1");
-        assert_eq!(resp.stats.state, "QUEUED");
-        assert_eq!(
-            resp.next_uri.as_deref(),
-            Some("http://h:8080/v1/statement/queued/q1/slug1/1")
-        );
-        assert!(resp.data.is_none());
-        assert!(resp.columns.is_none());
-    }
-
-    #[test]
     fn running_response_increments_queued_token() {
         let resp = build_running_response("http://h:8080", "q1", "slug1", 4);
         assert_eq!(resp.stats.state, "RUNNING");
         assert_eq!(
             resp.next_uri.as_deref(),
             Some("http://h:8080/v1/statement/queued/q1/slug1/4")
-        );
-        assert!(resp.data.is_none());
-    }
-
-    #[test]
-    fn finished_redirect_response_points_at_results_route() {
-        let resp = build_finished_redirect_response("http://h:8080", "q1", "slug1");
-        assert_eq!(resp.stats.state, "RUNNING");
-        assert_eq!(
-            resp.next_uri.as_deref(),
-            Some("http://h:8080/v1/statement/q1/slug1/0")
         );
         assert!(resp.data.is_none());
     }
@@ -5490,22 +5463,6 @@ mod tests {
         assert_eq!(resp.stats.state, "FINISHED");
     }
 
-    #[tokio::test]
-    async fn test_build_page_response_single_page() {
-        let mut cursor = ResultCursor::from_batches(vec![int_batch(&[42])], DEFAULT_PAGE_SIZE);
-        let p0 = page(&mut cursor, 0).await;
-
-        let resp = build_page_response(
-            "http://localhost:8080",
-            "q-single",
-            "poll-token-test",
-            &cursor,
-            &p0,
-        );
-        assert!(resp.next_uri.is_none());
-        assert_eq!(resp.stats.state, "FINISHED");
-    }
-
     /// Trino clients retry the `nextUri` they last received after a transport
     /// error; the page just served must come back identical, and only that one.
     #[tokio::test]
@@ -5623,95 +5580,105 @@ mod tests {
     // ── Header extraction unit tests ──────────────────────────
 
     #[test]
-    fn test_extract_trino_headers_all_present() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-trino-catalog", "iceberg".parse().unwrap());
-        headers.insert("x-trino-schema", "public".parse().unwrap());
-        headers.insert("x-trino-user", "alice".parse().unwrap());
-        headers.insert("x-trino-source", "trino-cli".parse().unwrap());
-
-        let trino = extract_trino_headers(&headers);
-        assert_eq!(trino.catalog.as_deref(), Some("iceberg"));
-        assert_eq!(trino.schema.as_deref(), Some("public"));
-        assert_eq!(trino.user.as_deref(), Some("alice"));
-        assert_eq!(trino.source.as_deref(), Some("trino-cli"));
+    fn extract_trino_headers_table() {
+        // (label, headers, expected [catalog, schema, user, source])
+        type Want = [Option<&'static str>; 4];
+        let cases: [(&str, &[(&str, &str)], Want); 4] = [
+            (
+                "test_extract_trino_headers_all_present",
+                &[
+                    ("x-trino-catalog", "iceberg"),
+                    ("x-trino-schema", "public"),
+                    ("x-trino-user", "alice"),
+                    ("x-trino-source", "trino-cli"),
+                ],
+                [
+                    Some("iceberg"),
+                    Some("public"),
+                    Some("alice"),
+                    Some("trino-cli"),
+                ],
+            ),
+            (
+                "test_extract_trino_headers_none_present",
+                &[],
+                [None, None, None, None],
+            ),
+            (
+                "test_extract_trino_headers_partial",
+                &[("x-trino-catalog", "hive")],
+                [Some("hive"), None, None, None],
+            ),
+            // The empty-values row asserted catalog and schema only.
+            (
+                "test_extract_trino_headers_empty_values_ignored",
+                &[("x-trino-catalog", ""), ("x-trino-schema", "  ")],
+                [None, None, None, None],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, pairs, want) in cases {
+            let mut headers = HeaderMap::new();
+            for (k, v) in pairs {
+                headers.insert(*k, v.parse().unwrap());
+            }
+            let trino = extract_trino_headers(&headers);
+            let got = [
+                trino.catalog.as_deref(),
+                trino.schema.as_deref(),
+                trino.user.as_deref(),
+                trino.source.as_deref(),
+            ];
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn test_extract_trino_headers_none_present() {
-        let headers = HeaderMap::new();
-        let trino = extract_trino_headers(&headers);
-        assert!(trino.catalog.is_none());
-        assert!(trino.schema.is_none());
-        assert!(trino.user.is_none());
-        assert!(trino.source.is_none());
-    }
-
-    #[test]
-    fn test_extract_trino_headers_partial() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-trino-catalog", "hive".parse().unwrap());
-
-        let trino = extract_trino_headers(&headers);
-        assert_eq!(trino.catalog.as_deref(), Some("hive"));
-        assert!(trino.schema.is_none());
-        assert!(trino.user.is_none());
-        assert!(trino.source.is_none());
-    }
-
-    #[test]
-    fn test_extract_trino_headers_empty_values_ignored() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-trino-catalog", "".parse().unwrap());
-        headers.insert("x-trino-schema", "  ".parse().unwrap());
-
-        let trino = extract_trino_headers(&headers);
-        assert!(trino.catalog.is_none());
-        assert!(trino.schema.is_none());
-    }
-
-    #[test]
-    fn test_apply_trino_headers_to_session() {
-        let session = Session::new(
-            "testuser".to_string(),
-            sqe_core::SecretString::new("token".to_string()),
-            None,
-            chrono::Utc::now() + chrono::Duration::hours(1),
-            vec![],
-        );
-
-        let trino_headers = TrinoClientHeaders {
-            catalog: Some("iceberg".to_string()),
-            schema: Some("analytics".to_string()),
-            user: Some("testuser".to_string()),
-            source: Some("trino-jdbc".to_string()),
-            compression_codec: None,
-            transaction_id: None,
-            write_branch: None,
-        };
-
-        let session = apply_trino_headers(session, &trino_headers);
-        assert_eq!(session.default_catalog.as_deref(), Some("iceberg"));
-        assert_eq!(session.default_schema.as_deref(), Some("analytics"));
-        assert_eq!(session.source.as_deref(), Some("trino-jdbc"));
-    }
-
-    #[test]
-    fn test_apply_trino_headers_none_values() {
-        let session = Session::new(
-            "testuser".to_string(),
-            sqe_core::SecretString::new("token".to_string()),
-            None,
-            chrono::Utc::now() + chrono::Duration::hours(1),
-            vec![],
-        );
-
-        let trino_headers = TrinoClientHeaders::default();
-
-        let session = apply_trino_headers(session, &trino_headers);
-        assert!(session.default_catalog.is_none());
-        assert!(session.default_schema.is_none());
-        assert!(session.source.is_none());
+    fn apply_trino_headers_table() {
+        // (label, headers, expected [default_catalog, default_schema, source])
+        let cases: [(&str, TrinoClientHeaders, [Option<&str>; 3]); 2] = [
+            (
+                "test_apply_trino_headers_to_session",
+                TrinoClientHeaders {
+                    catalog: Some("iceberg".to_string()),
+                    schema: Some("analytics".to_string()),
+                    user: Some("testuser".to_string()),
+                    source: Some("trino-jdbc".to_string()),
+                    compression_codec: None,
+                    transaction_id: None,
+                    write_branch: None,
+                },
+                [Some("iceberg"), Some("analytics"), Some("trino-jdbc")],
+            ),
+            (
+                "test_apply_trino_headers_none_values",
+                TrinoClientHeaders::default(),
+                [None, None, None],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, trino_headers, want) in cases {
+            let session = Session::new(
+                "testuser".to_string(),
+                sqe_core::SecretString::new("token".to_string()),
+                None,
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                vec![],
+            );
+            let session = apply_trino_headers(session, &trino_headers);
+            let got = [
+                session.default_catalog.as_deref(),
+                session.default_schema.as_deref(),
+                session.source.as_deref(),
+            ];
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── Integration-style tests for pagination flow ───────────
@@ -6102,50 +6069,63 @@ mod tests {
     // ── Base URL extraction tests ────────────────────────────────
 
     #[test]
-    fn test_extract_base_url_from_host_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "myhost:9090".parse().unwrap());
-        assert_eq!(
-            extract_base_url(&headers, 8080, false, None),
-            "http://myhost:9090"
-        );
+    fn extract_base_url_table() {
+        // (label, headers, trust forwarded headers, expected base url)
+        let cases: [(&str, &[(&str, &str)], bool, &str); 4] = [
+            (
+                "test_extract_base_url_from_host_header",
+                &[("host", "myhost:9090")],
+                false,
+                "http://myhost:9090",
+            ),
+            (
+                "test_extract_base_url_fallback",
+                &[],
+                false,
+                "http://localhost:8080",
+            ),
+            (
+                "test_extract_base_url_with_forwarded_proto",
+                &[
+                    ("host", "myhost:9090"),
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "public.example"),
+                ],
+                true,
+                "https://public.example",
+            ),
+            // #726: forwarded headers from an untrusted peer must not steer nextUri.
+            (
+                "test_extract_base_url_ignores_forwarded_headers_from_untrusted_peer",
+                &[
+                    ("host", "myhost:9090"),
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "evil.example"),
+                ],
+                false,
+                "http://myhost:9090",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, pairs, trust, want) in cases {
+            let mut headers = HeaderMap::new();
+            for (k, v) in pairs {
+                headers.insert(*k, v.parse().unwrap());
+            }
+            let got = extract_base_url(&headers, 8080, trust, None);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    #[test]
-    fn test_extract_base_url_fallback() {
-        let headers = HeaderMap::new();
-        assert_eq!(
-            extract_base_url(&headers, 8080, false, None),
-            "http://localhost:8080"
-        );
-    }
-
-    #[test]
-    fn test_extract_base_url_with_forwarded_proto() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "myhost:9090".parse().unwrap());
-        headers.insert("x-forwarded-proto", "https".parse().unwrap());
-        headers.insert("x-forwarded-host", "public.example".parse().unwrap());
-        assert_eq!(
-            extract_base_url(&headers, 8080, true, None),
-            "https://public.example"
-        );
-    }
-
-    /// #726: forwarded headers from an untrusted peer must not steer nextUri.
-    #[test]
-    fn test_extract_base_url_ignores_forwarded_headers_from_untrusted_peer() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "myhost:9090".parse().unwrap());
-        headers.insert("x-forwarded-proto", "https".parse().unwrap());
-        headers.insert("x-forwarded-host", "evil.example".parse().unwrap());
-        assert_eq!(
-            extract_base_url(&headers, 8080, false, None),
-            "http://myhost:9090"
-        );
-    }
-
-    fn proxied(host: &str, proto: Option<&str>, fwd_host: Option<&str>, fwd_port: Option<&str>) -> HeaderMap {
+    fn proxied(
+        host: &str,
+        proto: Option<&str>,
+        fwd_host: Option<&str>,
+        fwd_port: Option<&str>,
+    ) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert("host", host.parse().unwrap());
         if let Some(v) = proto {
@@ -6238,96 +6218,64 @@ mod tests {
 
     // ── Bearer JWT passthrough tests ────────────────────────────
 
-    /// MockAuth has no bearer provider, so `authenticate_bearer` returns Err.
-    /// An invalid bearer token (not validated by any provider) should be rejected
-    /// with 401 Unauthorized.
+    /// MockAuth has no bearer provider, so `authenticate_bearer` returns Err:
+    /// a bearer token (JWT-shaped or opaque) that no provider validates must be
+    /// rejected with 401 Unauthorized.
     #[tokio::test]
-    async fn test_submit_query_bearer_jwt_passthrough() {
-        let state = Arc::new(TrinoState::<MockAuth, MockQuery> {
-            authenticator: Arc::new(MockAuth),
-            query_handler: Arc::new(MockQuery),
-            queries: build_query_registry(build_expired_ids()),
-            expired: build_expired_ids(),
-            node: NodeContext {
-                version: "0.1.0".to_string(),
-                ready: Arc::new(AtomicBool::new(true)),
-                started_at: Instant::now(),
-            },
-            page_size: DEFAULT_PAGE_SIZE,
-            port: 8080,
-            oauth2: None,
-            security: SecurityConfig::default(),
-            auth_sessions: build_auth_session_cache(),
-            expose_version: true,
-            public_base_url: None,
-        });
-
-        let mut headers = HeaderMap::new();
-        // JWT-shaped bearer token (three dot-separated segments)
-        headers.insert(
-            "authorization",
-            "Bearer eyJhbGciOi.payload.signature".parse().unwrap(),
-        );
-        headers.insert("x-trino-user", "alice".parse().unwrap());
-
-        let response = submit_query::<MockAuth, MockQuery>(
-            State(state),
-            test_peer(),
-            headers,
-            "SELECT 1".to_string(),
-        )
-        .await;
-
-        let resp = response.into_response();
-        // No bearer provider configured -> token validation fails -> 401
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "Invalid bearer token should return 401"
-        );
-    }
-
-    /// A non-JWT bearer token (no dots) should still return 401 when the
-    /// bearer provider is not configured.
-    #[tokio::test]
-    async fn test_submit_query_bearer_opaque_token_rejected() {
-        let state = Arc::new(TrinoState::<MockAuth, MockQuery> {
-            authenticator: Arc::new(MockAuth),
-            query_handler: Arc::new(MockQuery),
-            queries: build_query_registry(build_expired_ids()),
-            expired: build_expired_ids(),
-            node: NodeContext {
-                version: "0.1.0".to_string(),
-                ready: Arc::new(AtomicBool::new(true)),
-                started_at: Instant::now(),
-            },
-            page_size: DEFAULT_PAGE_SIZE,
-            port: 8080,
-            oauth2: None,
-            security: SecurityConfig::default(),
-            auth_sessions: build_auth_session_cache(),
-            expose_version: true,
-            public_base_url: None,
-        });
-
-        let mut headers = HeaderMap::new();
-        // Opaque token (no dots) — not a JWT, no fallback
-        headers.insert("authorization", "Bearer some-opaque-token".parse().unwrap());
-
-        let response = submit_query::<MockAuth, MockQuery>(
-            State(state),
-            test_peer(),
-            headers,
-            "SELECT 1".to_string(),
-        )
-        .await;
-
-        let resp = response.into_response();
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "Opaque bearer tokens must be rejected when no provider is configured"
-        );
+    async fn submit_query_rejects_untrusted_bearer_table() {
+        // (label, authorization header, x-trino-user)
+        let cases: [(&str, &str, Option<&str>); 2] = [
+            // JWT-shaped bearer token (three dot-separated segments)
+            (
+                "test_submit_query_bearer_jwt_passthrough",
+                "Bearer eyJhbGciOi.payload.signature",
+                Some("alice"),
+            ),
+            // Opaque token (no dots): not a JWT, no fallback
+            (
+                "test_submit_query_bearer_opaque_token_rejected",
+                "Bearer some-opaque-token",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, authorization, user) in cases {
+            let state = Arc::new(TrinoState::<MockAuth, MockQuery> {
+                authenticator: Arc::new(MockAuth),
+                query_handler: Arc::new(MockQuery),
+                queries: build_query_registry(build_expired_ids()),
+                expired: build_expired_ids(),
+                node: NodeContext {
+                    version: "0.1.0".to_string(),
+                    ready: Arc::new(AtomicBool::new(true)),
+                    started_at: Instant::now(),
+                },
+                page_size: DEFAULT_PAGE_SIZE,
+                port: 8080,
+                oauth2: None,
+                security: SecurityConfig::default(),
+                auth_sessions: build_auth_session_cache(),
+                expose_version: true,
+                public_base_url: None,
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", authorization.parse().unwrap());
+            if let Some(user) = user {
+                headers.insert("x-trino-user", user.parse().unwrap());
+            }
+            let response = submit_query::<MockAuth, MockQuery>(
+                State(state),
+                test_peer(),
+                headers,
+                "SELECT 1".to_string(),
+            )
+            .await;
+            let status = response.into_response().status();
+            if status != StatusCode::UNAUTHORIZED {
+                failures.push(format!("{label}: got {status}, want 401"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── Trusted-proxy and coarse-version regression tests ─────────

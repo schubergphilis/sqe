@@ -309,38 +309,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_single_url_encoded_statement() {
-        // "SELECT * FROM t WHERE x = ?" url-encoded.
-        let h = vec!["q1=SELECT+%2A+FROM+t+WHERE+x+%3D+%3F".to_string()];
-        let m = parse_prepared_statements(&h);
-        assert_eq!(
-            m.get("q1").map(String::as_str),
-            Some("SELECT * FROM t WHERE x = ?")
+    fn parse_prepared_statements_table() {
+        // (label, header lines, expected entries, expected entry count
+        // (None = not asserted))
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+            Option<usize>,
         );
-    }
-
-    #[test]
-    fn parses_multiple_comma_separated() {
-        let h = vec!["a=SELECT+1,b=SELECT+2".to_string()];
-        let m = parse_prepared_statements(&h);
-        assert_eq!(m.get("a").unwrap(), "SELECT 1");
-        assert_eq!(m.get("b").unwrap(), "SELECT 2");
-    }
-
-    #[test]
-    fn parses_multiple_header_lines() {
-        let h = vec!["a=SELECT+1".to_string(), "b=SELECT+2".to_string()];
-        let m = parse_prepared_statements(&h);
-        assert_eq!(m.len(), 2);
-    }
-
-    #[test]
-    fn encoded_comma_inside_sql_is_not_a_separator() {
-        // SELECT 1, 2 -> the literal comma is %2C, so it stays one statement.
-        let h = vec!["a=SELECT+1%2C+2".to_string()];
-        let m = parse_prepared_statements(&h);
-        assert_eq!(m.get("a").unwrap(), "SELECT 1, 2");
-        assert_eq!(m.len(), 1);
+        let cases: [Case; 4] = [
+            // "SELECT * FROM t WHERE x = ?" url-encoded.
+            (
+                "parses_single_url_encoded_statement",
+                &["q1=SELECT+%2A+FROM+t+WHERE+x+%3D+%3F"],
+                &[("q1", "SELECT * FROM t WHERE x = ?")],
+                None,
+            ),
+            (
+                "parses_multiple_comma_separated",
+                &["a=SELECT+1,b=SELECT+2"],
+                &[("a", "SELECT 1"), ("b", "SELECT 2")],
+                None,
+            ),
+            (
+                "parses_multiple_header_lines",
+                &["a=SELECT+1", "b=SELECT+2"],
+                &[],
+                Some(2),
+            ),
+            // SELECT 1, 2 -> the literal comma is %2C, so it stays one statement.
+            (
+                "encoded_comma_inside_sql_is_not_a_separator",
+                &["a=SELECT+1%2C+2"],
+                &[("a", "SELECT 1, 2")],
+                Some(1),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, headers, entries, len) in cases {
+            let h: Vec<String> = headers.iter().map(|s| s.to_string()).collect();
+            let m = parse_prepared_statements(&h);
+            for (k, v) in entries {
+                if m.get(*k).map(String::as_str) != Some(*v) {
+                    failures.push(format!("{label}: {k} = {:?}, want {v:?}", m.get(*k)));
+                }
+            }
+            if let Some(n) = len {
+                if m.len() != n {
+                    failures.push(format!("{label}: {} entries, want {n}", m.len()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn utf8(s: &str) -> ScalarValue {
@@ -396,33 +417,63 @@ mod tests {
         assert!(bind_execute("SELECT ? /* why? */", &exprs("1, 2")).is_err());
     }
 
-    /// A string that looks like SQL is a value, not text: the statement keeps
-    /// its placeholder and the value is the string with its quote undoubled.
     #[test]
-    fn bind_keeps_an_injection_string_a_value() {
-        let (sql, values) = bind_execute("SELECT ?", &exprs("'x''; DROP TABLE t; --'")).unwrap();
-        assert_eq!(sql, "SELECT $1");
-        assert_eq!(values, vec![utf8("x'; DROP TABLE t; --")]);
-    }
-
-    /// `1-?` bound to `-5` is the value -5; there is no text for a `--` to
-    /// form in.
-    #[test]
-    fn bind_negative_number_is_a_value() {
-        let (sql, values) = bind_execute("SELECT 1-? AS v, ? AS w", &exprs("-5, 2")).unwrap();
-        assert_eq!(sql, "SELECT 1-$1 AS v, $2 AS w");
-        assert_eq!(
-            values,
-            vec![ScalarValue::Int64(Some(-5)), ScalarValue::Int64(Some(2))]
-        );
-    }
-
-    #[test]
-    fn bind_long_string_round_trips() {
-        let value = "a'b".repeat(64 * 1024 / 3);
-        let quoted = format!("'{}'", value.replace('\'', "''"));
-        let (_, values) = bind_execute("SELECT ?", &exprs(&quoted)).unwrap();
-        assert_eq!(values, vec![utf8(&value)]);
+    fn bind_execute_values_table() {
+        let long_value = "a'b".repeat(64 * 1024 / 3);
+        // (label, template, USING list, expected SQL (None = not asserted),
+        // expected values)
+        let cases: Vec<(&str, &str, String, Option<&str>, Vec<ScalarValue>)> = vec![
+            // A string that looks like SQL is a value, not text: the statement
+            // keeps its placeholder and the value is the string with its quote
+            // undoubled.
+            (
+                "bind_keeps_an_injection_string_a_value",
+                "SELECT ?",
+                "'x''; DROP TABLE t; --'".to_string(),
+                Some("SELECT $1"),
+                vec![utf8("x'; DROP TABLE t; --")],
+            ),
+            // `1-?` bound to `-5` is the value -5; there is no text for a `--`
+            // to form in.
+            (
+                "bind_negative_number_is_a_value",
+                "SELECT 1-? AS v, ? AS w",
+                "-5, 2".to_string(),
+                Some("SELECT 1-$1 AS v, $2 AS w"),
+                vec![ScalarValue::Int64(Some(-5)), ScalarValue::Int64(Some(2))],
+            ),
+            (
+                "bind_long_string_round_trips",
+                "SELECT ?",
+                format!("'{}'", long_value.replace('\'', "''")),
+                None,
+                vec![utf8(&long_value)],
+            ),
+            (
+                "bind_preserves_string_argument_with_comma",
+                "SELECT ?, ?",
+                "'a,b', 2".to_string(),
+                None,
+                vec![utf8("a,b"), ScalarValue::Int64(Some(2))],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, template, list, want_sql, want_values) in cases {
+            match bind_execute(template, &exprs(&list)) {
+                Ok((sql, values)) => {
+                    if let Some(want) = want_sql {
+                        if sql != want {
+                            failures.push(format!("{label}: sql {sql:?}, want {want:?}"));
+                        }
+                    }
+                    if values != want_values {
+                        failures.push(format!("{label}: values differ"));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: error {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -516,13 +567,5 @@ mod tests {
                 "{list}: {err}"
             );
         }
-    }
-
-    #[test]
-    fn bind_preserves_string_argument_with_comma() {
-        assert_eq!(
-            bind_execute("SELECT ?, ?", &exprs("'a,b', 2")).unwrap().1,
-            vec![utf8("a,b"), ScalarValue::Int64(Some(2))]
-        );
     }
 }

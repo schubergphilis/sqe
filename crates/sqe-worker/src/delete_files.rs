@@ -158,26 +158,47 @@ mod tests {
     }
 
     #[test]
-    fn positions_are_translated_to_the_selected_row_groups() {
-        // Three groups of 4 rows: file rows 0..4, 4..8, 8..12. Rows 1, 5, 6
-        // and 11 are deleted; only groups 1 and 2 are read.
-        let dv: DeleteVector = [1u64, 5, 6, 11].into_iter().collect();
-        let selection = row_selection(&dv, &[4, 4, 4], &[1, 2]);
-        // Concatenated rows 0..8 are file rows 4..12.
-        assert_eq!(rows_read(&selection, 8), vec![0, 3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn a_group_without_deletes_is_read_whole() {
-        let dv: DeleteVector = [0u64].into_iter().collect();
-        let selection = row_selection(&dv, &[3, 5], &[1]);
-        assert_eq!(rows_read(&selection, 5), vec![0, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn a_fully_deleted_group_reads_nothing() {
-        let dv: DeleteVector = [2u64, 3].into_iter().collect();
-        let selection = row_selection(&dv, &[2, 2], &[0, 1]);
-        assert_eq!(rows_read(&selection, 4), vec![0, 1]);
+    fn row_selection_table() {
+        // (label, deleted positions, row-group sizes, selected groups,
+        //  total selected rows, rows read)
+        let cases: [(&str, &[u64], &[i64], &[usize], usize, &[usize]); 3] = [
+            // Three groups of 4 rows: file rows 0..4, 4..8, 8..12. Rows 1, 5, 6
+            // and 11 are deleted; only groups 1 and 2 are read. Concatenated
+            // rows 0..8 are file rows 4..12.
+            (
+                "positions_are_translated_to_the_selected_row_groups",
+                &[1, 5, 6, 11],
+                &[4, 4, 4],
+                &[1, 2],
+                8,
+                &[0, 3, 4, 5, 6],
+            ),
+            (
+                "a_group_without_deletes_is_read_whole",
+                &[0],
+                &[3, 5],
+                &[1],
+                5,
+                &[0, 1, 2, 3, 4],
+            ),
+            (
+                "a_fully_deleted_group_reads_nothing",
+                &[2, 3],
+                &[2, 2],
+                &[0, 1],
+                4,
+                &[0, 1],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, deleted, sizes, selected, total, want) in cases {
+            let dv: DeleteVector = deleted.iter().copied().collect();
+            let selection = row_selection(&dv, sizes, selected);
+            let got = rows_read(&selection, total);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

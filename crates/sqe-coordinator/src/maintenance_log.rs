@@ -1283,16 +1283,76 @@ mod tests {
     }
 
     #[test]
-    fn advisory_row_maps_status_to_advisory() {
-        let row = advisory_row("ns.t", "svc", &sample_health(), 1_000);
-        assert_eq!(row.status, "advisory");
-    }
-
-    #[test]
-    fn advisory_row_maps_files_in_from_live_data_files() {
+    fn advisory_row_maps_fields() {
         let health = sample_health();
         let row = advisory_row("ns.t", "svc", &health, 1_000);
-        assert_eq!(row.files_in, health.live_data_files as i64);
+        let orders = advisory_row("ns.orders", "maintenance-svc", &health, 999_000);
+        let d = |v: &dyn std::fmt::Debug| format!("{v:?}");
+        // (label, got, want), both rendered with Debug
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "advisory_row_maps_status_to_advisory",
+                d(&row.status),
+                d(&"advisory"),
+            ),
+            (
+                "advisory_row_maps_files_in_from_live_data_files",
+                d(&row.files_in),
+                d(&(health.live_data_files as i64)),
+            ),
+            (
+                "advisory_row_zeroes_output_and_removed_fields",
+                d(&row.files_out),
+                d(&0),
+            ),
+            (
+                "advisory_row_zeroes_output_and_removed_fields",
+                d(&row.bytes_out),
+                d(&0),
+            ),
+            (
+                "advisory_row_zeroes_output_and_removed_fields",
+                d(&row.rows_removed),
+                d(&0),
+            ),
+            (
+                "advisory_row_snapshot_and_error_are_none",
+                d(&row.snapshot_id),
+                d(&None::<i64>),
+            ),
+            (
+                "advisory_row_snapshot_and_error_are_none",
+                d(&row.error),
+                d(&None::<String>),
+            ),
+            (
+                "advisory_row_uses_given_table_principal_and_timestamp",
+                d(&orders.table),
+                d(&"ns.orders"),
+            ),
+            (
+                "advisory_row_uses_given_table_principal_and_timestamp",
+                d(&orders.principal),
+                d(&"maintenance-svc"),
+            ),
+            (
+                "advisory_row_uses_given_table_principal_and_timestamp",
+                d(&orders.started_at_ms),
+                d(&999_000),
+            ),
+            (
+                "advisory_row_uses_given_table_principal_and_timestamp",
+                d(&orders.finished_at_ms),
+                d(&999_000),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1311,30 +1371,6 @@ mod tests {
             row.bytes_in, health.est_rewrite_bytes as i64,
             "sample_health's est_rewrite_bytes must differ from the total footprint for this test to be meaningful"
         );
-    }
-
-    #[test]
-    fn advisory_row_zeroes_output_and_removed_fields() {
-        let row = advisory_row("ns.t", "svc", &sample_health(), 1_000);
-        assert_eq!(row.files_out, 0);
-        assert_eq!(row.bytes_out, 0);
-        assert_eq!(row.rows_removed, 0);
-    }
-
-    #[test]
-    fn advisory_row_snapshot_and_error_are_none() {
-        let row = advisory_row("ns.t", "svc", &sample_health(), 1_000);
-        assert_eq!(row.snapshot_id, None);
-        assert_eq!(row.error, None);
-    }
-
-    #[test]
-    fn advisory_row_uses_given_table_principal_and_timestamp() {
-        let row = advisory_row("ns.orders", "maintenance-svc", &sample_health(), 999_000);
-        assert_eq!(row.table, "ns.orders");
-        assert_eq!(row.principal, "maintenance-svc");
-        assert_eq!(row.started_at_ms, 999_000);
-        assert_eq!(row.finished_at_ms, 999_000);
     }
 
     #[test]
@@ -1463,107 +1499,105 @@ mod tests {
     }
 
     #[test]
-    fn resolve_state_table_ident_parses_ns_dot_table() {
-        let ident = resolve_state_table_ident("myns.mytable");
-        assert_eq!(ident.namespace().as_ref(), &vec!["myns".to_string()]);
-        assert_eq!(ident.name(), "mytable");
+    fn resolve_state_table_ident_table() {
+        // (label, input, want namespace, want name)
+        let cases = [
+            (
+                "resolve_state_table_ident_parses_ns_dot_table",
+                "myns.mytable",
+                "myns",
+                "mytable",
+            ),
+            (
+                "resolve_state_table_ident_defaults_when_empty",
+                "",
+                "sqe_system",
+                "maintenance_log",
+            ),
+            (
+                "resolve_state_table_ident_defaults_when_malformed",
+                "no_dot_here",
+                "sqe_system",
+                "maintenance_log",
+            ),
+            // "." alone: namespace and name both empty -> falls back to default
+            // rather than producing a TableIdent with an empty name.
+            (
+                "resolve_state_table_ident_defaults_when_only_dot",
+                ".",
+                "sqe_system",
+                "maintenance_log",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want_ns, want_name) in cases {
+            let ident = resolve_state_table_ident(input);
+            let got_ns = ident.namespace().as_ref().clone();
+            if got_ns != vec![want_ns.to_string()] || ident.name() != want_name {
+                failures.push(format!(
+                    "{label}: got ({got_ns:?}, {}), want ([{want_ns:?}], {want_name:?})",
+                    ident.name()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn resolve_state_table_ident_defaults_when_empty() {
-        let ident = resolve_state_table_ident("");
-        assert_eq!(ident.namespace().as_ref(), &vec!["sqe_system".to_string()]);
-        assert_eq!(ident.name(), "maintenance_log");
-    }
-
-    #[test]
-    fn resolve_state_table_ident_defaults_when_malformed() {
-        let ident = resolve_state_table_ident("no_dot_here");
-        assert_eq!(ident.namespace().as_ref(), &vec!["sqe_system".to_string()]);
-        assert_eq!(ident.name(), "maintenance_log");
-    }
-
-    #[test]
-    fn running_row_maps_status_and_trigger() {
-        let row = running_row("job-1", "ns.t", "svc", 1_000);
-        assert_eq!(row.status, "running");
-        assert_eq!(row.trigger, "scheduled");
-        assert_eq!(row.job_id, "job-1");
-        assert_eq!(row.table, "ns.t");
-        assert_eq!(row.principal, "svc");
-        assert_eq!(row.started_at_ms, 1_000);
-        assert_eq!(row.finished_at_ms, 1_000);
-    }
-
-    #[test]
-    fn running_row_zeroes_counts_and_has_no_snapshot_or_error() {
-        let row = running_row("job-1", "ns.t", "svc", 1_000);
-        assert_eq!(row.files_in, 0);
-        assert_eq!(row.files_out, 0);
-        assert_eq!(row.bytes_in, 0);
-        assert_eq!(row.bytes_out, 0);
-        assert_eq!(row.rows_removed, 0);
-        assert_eq!(row.snapshot_id, None);
-        assert_eq!(row.error, None);
-    }
-
-    #[test]
-    fn success_row_maps_status_trigger_and_all_counts() {
-        let row = success_row(
-            "job-2",
-            "ns.orders",
-            "svc",
-            100,
-            200,
-            10,
-            3,
-            1000,
-            300,
-            42,
-            Some(99),
-        );
-        assert_eq!(row.status, "success");
-        assert_eq!(row.trigger, "scheduled");
-        assert_eq!(row.job_id, "job-2");
-        assert_eq!(row.table, "ns.orders");
-        assert_eq!(row.principal, "svc");
-        assert_eq!(row.started_at_ms, 100);
-        assert_eq!(row.finished_at_ms, 200);
-        assert_eq!(row.files_in, 10);
-        assert_eq!(row.files_out, 3);
-        assert_eq!(row.bytes_in, 1000);
-        assert_eq!(row.bytes_out, 300);
-        assert_eq!(row.rows_removed, 42);
-        assert_eq!(row.snapshot_id, Some(99));
-        assert_eq!(row.error, None);
-    }
-
-    #[test]
-    fn success_row_allows_none_snapshot_id() {
-        // Defensive: a caller could construct a success row before it has
-        // resolved a snapshot id (should not happen in practice, but the
-        // constructor must not silently coerce None into something else).
-        let row = success_row(
-            "job-2",
-            "ns.orders",
-            "svc",
-            100,
-            200,
-            10,
-            3,
-            1000,
-            300,
-            42,
-            None,
-        );
-        assert_eq!(row.snapshot_id, None);
-    }
-
-    #[test]
-    fn partial_row_maps_status_trigger_counts_and_error() {
+    fn terminal_row_mappers_table() {
+        // Every mapper stamps trigger "scheduled"; the rest of an expected row
+        // starts from this all-zero base.
+        let base = |job_id: &str, table: &str, status: &str, started: i64, finished: i64| {
+            MaintenanceLogRow {
+                job_id: job_id.to_string(),
+                table: table.to_string(),
+                trigger: "scheduled".to_string(),
+                principal: "svc".to_string(),
+                started_at_ms: started,
+                finished_at_ms: finished,
+                status: status.to_string(),
+                files_in: 0,
+                files_out: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                rows_removed: 0,
+                snapshot_id: None,
+                error: None,
+            }
+        };
+        let running = running_row("job-1", "ns.t", "svc", 1_000);
+        let want_running = base("job-1", "ns.t", "running", 1_000, 1_000);
+        // Defensive (success_row_allows_none_snapshot_id): a caller could build a
+        // success row before it has resolved a snapshot id; the constructor must
+        // not silently coerce None into something else.
+        let success = |snapshot_id| {
+            success_row(
+                "job-2",
+                "ns.orders",
+                "svc",
+                100,
+                200,
+                10,
+                3,
+                1000,
+                300,
+                42,
+                snapshot_id,
+            )
+        };
+        let want_success = |snapshot_id| MaintenanceLogRow {
+            files_in: 10,
+            files_out: 3,
+            bytes_in: 1000,
+            bytes_out: 300,
+            rows_removed: 42,
+            snapshot_id,
+            ..base("job-2", "ns.orders", "success", 100, 200)
+        };
         // Unlike failed_row, a partial row's counts are real (whatever the
         // already-committed batches produced), not zeroed.
-        let row = partial_row(
+        let partial_error = "distributed compaction job job-4: group 2 exhausted retries";
+        let partial = partial_row(
             "job-4",
             "ns.orders",
             "svc",
@@ -1575,69 +1609,73 @@ mod tests {
             200,
             15,
             Some(77),
-            "distributed compaction job job-4: group 2 exhausted retries",
+            partial_error,
         );
-        assert_eq!(row.status, "partial");
-        assert_eq!(row.trigger, "scheduled");
-        assert_eq!(row.job_id, "job-4");
-        assert_eq!(row.table, "ns.orders");
-        assert_eq!(row.principal, "svc");
-        assert_eq!(row.started_at_ms, 100);
-        assert_eq!(row.finished_at_ms, 300);
-        assert_eq!(row.files_in, 10);
-        assert_eq!(row.files_out, 2);
-        assert_eq!(row.bytes_in, 1000);
-        assert_eq!(row.bytes_out, 200);
-        assert_eq!(row.rows_removed, 15);
-        assert_eq!(row.snapshot_id, Some(77));
-        assert_eq!(
-            row.error,
-            Some("distributed compaction job job-4: group 2 exhausted retries".to_string())
-        );
-    }
-
-    #[test]
-    fn failed_row_maps_status_trigger_and_error_zeroes_counts() {
-        let row = failed_row("job-3", "ns.t", "svc", 100, 250, "boom: commit conflict");
-        assert_eq!(row.status, "failed");
-        assert_eq!(row.trigger, "scheduled");
-        assert_eq!(row.job_id, "job-3");
-        assert_eq!(row.table, "ns.t");
-        assert_eq!(row.principal, "svc");
-        assert_eq!(row.started_at_ms, 100);
-        assert_eq!(row.finished_at_ms, 250);
-        assert_eq!(row.error, Some("boom: commit conflict".to_string()));
-        assert_eq!(row.files_in, 0);
-        assert_eq!(row.files_out, 0);
-        assert_eq!(row.bytes_in, 0);
-        assert_eq!(row.bytes_out, 0);
-        assert_eq!(row.rows_removed, 0);
-        assert_eq!(row.snapshot_id, None);
-    }
-
-    #[test]
-    fn skipped_row_maps_status_trigger_and_reason_zeroes_counts() {
-        let row = skipped_row("job-4", "ns.t", "svc", 500, "no eligible compaction debt");
-        assert_eq!(row.status, "skipped");
-        assert_eq!(row.trigger, "scheduled");
-        assert_eq!(row.job_id, "job-4");
-        assert_eq!(row.table, "ns.t");
-        assert_eq!(row.principal, "svc");
-        assert_eq!(row.started_at_ms, 500);
-        assert_eq!(row.finished_at_ms, 500);
-        assert_eq!(row.error, Some("no eligible compaction debt".to_string()));
-        assert_eq!(row.files_in, 0);
-        assert_eq!(row.files_out, 0);
-        assert_eq!(row.snapshot_id, None);
-    }
-
-    #[test]
-    fn resolve_state_table_ident_defaults_when_only_dot() {
-        // "." alone: namespace and name both empty -> falls back to default
-        // rather than producing a TableIdent with an empty name.
-        let ident = resolve_state_table_ident(".");
-        assert_eq!(ident.namespace().as_ref(), &vec!["sqe_system".to_string()]);
-        assert_eq!(ident.name(), "maintenance_log");
+        let want_partial = MaintenanceLogRow {
+            files_in: 10,
+            files_out: 2,
+            bytes_in: 1000,
+            bytes_out: 200,
+            rows_removed: 15,
+            snapshot_id: Some(77),
+            error: Some(partial_error.to_string()),
+            ..base("job-4", "ns.orders", "partial", 100, 300)
+        };
+        let failed = failed_row("job-3", "ns.t", "svc", 100, 250, "boom: commit conflict");
+        let want_failed = MaintenanceLogRow {
+            error: Some("boom: commit conflict".to_string()),
+            ..base("job-3", "ns.t", "failed", 100, 250)
+        };
+        let skipped = skipped_row("job-4", "ns.t", "svc", 500, "no eligible compaction debt");
+        let want_skipped = MaintenanceLogRow {
+            error: Some("no eligible compaction debt".to_string()),
+            ..base("job-4", "ns.t", "skipped", 500, 500)
+        };
+        // (label, got, want)
+        let cases = [
+            (
+                "running_row_maps_status_and_trigger",
+                running.clone(),
+                want_running.clone(),
+            ),
+            (
+                "running_row_zeroes_counts_and_has_no_snapshot_or_error",
+                running,
+                want_running,
+            ),
+            (
+                "success_row_maps_status_trigger_and_all_counts",
+                success(Some(99)),
+                want_success(Some(99)),
+            ),
+            (
+                "success_row_allows_none_snapshot_id",
+                success(None),
+                want_success(None),
+            ),
+            (
+                "partial_row_maps_status_trigger_counts_and_error",
+                partial,
+                want_partial,
+            ),
+            (
+                "failed_row_maps_status_trigger_and_error_zeroes_counts",
+                failed,
+                want_failed,
+            ),
+            (
+                "skipped_row_maps_status_trigger_and_reason_zeroes_counts",
+                skipped,
+                want_skipped,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // --- Retention (finding 511, arm 4) ---

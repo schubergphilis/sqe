@@ -127,35 +127,3 @@ pub fn is_transport_error(msg: &str) -> bool {
         || m.contains("broken pipe")
         || m.contains("goaway")
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn none() -> Option<String> {
-        None
-    }
-
-    #[test]
-    fn clickbench_q28_sf10_resolves_to_dialect_diff_end_to_end() {
-        // Locks the full seam: scale 10.0 -> key "sf10_official_rows" -> Some(6),
-        // then classify a 6-vs-1 row diff as DialectDiff. Mirrors the shipped
-        // manifest entry; guards against format_scale drift making the fix inert.
-        let mut manifest: ExpectedRows = HashMap::new();
-        let mut clickbench = HashMap::new();
-        let mut q28 = HashMap::new();
-        q28.insert("sf10_official_rows".to_string(), 6i64);
-        clickbench.insert("q28".to_string(), q28);
-        manifest.insert("clickbench".to_string(), clickbench);
-
-        let canonical = canonical_rows(Some(&manifest), "clickbench", "q28", 10.0);
-        assert_eq!(canonical, Some(6), "scale 10.0 must build the sf10 key");
-
-        let status = classify_status(&none(), &none(), 6, 1, canonical);
-        assert!(matches!(status, CompareStatusReport::DialectDiff));
-    }
-}

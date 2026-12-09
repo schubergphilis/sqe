@@ -379,22 +379,35 @@ mod tests {
     }
 
     #[test]
-    fn next_assignment_returns_none_when_every_worker_is_at_cap() {
-        let pending = vec![slot(100), slot(200)];
-        let workers = vec![worker("w1", 2), worker("w2", 2)];
-        assert_eq!(next_group_assignment(&pending, &workers, 2), None);
-    }
-
-    #[test]
-    fn next_assignment_returns_none_on_an_empty_pending_list() {
-        let workers = vec![worker("w1", 0)];
-        assert_eq!(next_group_assignment(&[], &workers, 1), None);
-    }
-
-    #[test]
-    fn next_assignment_returns_none_with_no_workers() {
-        let pending = vec![slot(100)];
-        assert_eq!(next_group_assignment(&pending, &[], 1), None);
+    fn next_assignment_none_table() {
+        let cases = vec![
+            (
+                "next_assignment_returns_none_when_every_worker_is_at_cap",
+                vec![slot(100), slot(200)],
+                vec![worker("w1", 2), worker("w2", 2)],
+                2,
+            ),
+            (
+                "next_assignment_returns_none_on_an_empty_pending_list",
+                vec![],
+                vec![worker("w1", 0)],
+                1,
+            ),
+            (
+                "next_assignment_returns_none_with_no_workers",
+                vec![slot(100)],
+                vec![],
+                1,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, pending, workers, cap) in cases {
+            let got = next_group_assignment(&pending, &workers, cap);
+            if got.is_some() {
+                failures.push(format!("{label}: got {got:?}, want None"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

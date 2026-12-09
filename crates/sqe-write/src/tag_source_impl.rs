@@ -782,139 +782,137 @@ mod tests {
     }
 
     #[test]
-    fn apply_tag_ops_set_merges_and_dedups() {
-        let cur = map(&[("email", &["PII"])]);
-        let ops = vec![ColumnTagOp {
-            column: "email".into(),
-            tags: vec!["PII".into(), "GDPR".into()],
-            values: Default::default(),
-            action: TagAction::Set,
-        }];
-        let got = apply_tag_ops(&cur, &ops);
-        assert_eq!(
-            got.get("email").unwrap(),
-            &vec!["PII".to_string(), "GDPR".to_string()]
-        );
+    fn apply_tag_ops_table() {
+        // (label, current tags, op column, op tags, op action, expected tags)
+        type Pairs<'a> = &'a [(&'a str, &'a [&'a str])];
+        let cases: [(&str, Pairs, &str, &[&str], TagAction, Pairs); 5] = [
+            (
+                "apply_tag_ops_set_merges_and_dedups",
+                &[("email", &["PII"])],
+                "email",
+                &["PII", "GDPR"],
+                TagAction::Set,
+                &[("email", &["PII", "GDPR"])],
+            ),
+            (
+                "apply_tag_ops_set_leaves_other_columns_untouched",
+                &[("email", &["PII"]), ("region", &["GEO"])],
+                "email",
+                &["GDPR"],
+                TagAction::Set,
+                &[("email", &["PII", "GDPR"]), ("region", &["GEO"])],
+            ),
+            (
+                "apply_tag_ops_unset_named_removes_one",
+                &[("email", &["PII", "GDPR"])],
+                "email",
+                &["GDPR"],
+                TagAction::Unset,
+                &[("email", &["PII"])],
+            ),
+            (
+                "apply_tag_ops_unset_all_drops_column",
+                &[("email", &["PII", "GDPR"]), ("region", &["GEO"])],
+                "email",
+                &[],
+                TagAction::Unset,
+                &[("region", &["GEO"])],
+            ),
+            (
+                "apply_tag_ops_unset_last_tag_drops_column",
+                &[("email", &["PII"])],
+                "email",
+                &["PII"],
+                TagAction::Unset,
+                &[],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, cur, column, tags, action, want) in cases {
+            let ops = vec![ColumnTagOp {
+                column: column.into(),
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                values: Default::default(),
+                action,
+            }];
+            let got = apply_tag_ops(&map(cur), &ops);
+            if got != map(want) {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn apply_tag_ops_set_leaves_other_columns_untouched() {
-        let cur = map(&[("email", &["PII"]), ("region", &["GEO"])]);
-        let ops = vec![ColumnTagOp {
-            column: "email".into(),
-            tags: vec!["GDPR".into()],
-            values: Default::default(),
-            action: TagAction::Set,
-        }];
-        let got = apply_tag_ops(&cur, &ops);
-        assert_eq!(got.get("region").unwrap(), &vec!["GEO".to_string()]);
-    }
-
-    #[test]
-    fn apply_tag_ops_unset_named_removes_one() {
-        let cur = map(&[("email", &["PII", "GDPR"])]);
-        let ops = vec![ColumnTagOp {
-            column: "email".into(),
-            tags: vec!["GDPR".into()],
-            values: Default::default(),
-            action: TagAction::Unset,
-        }];
-        let got = apply_tag_ops(&cur, &ops);
-        assert_eq!(got.get("email").unwrap(), &vec!["PII".to_string()]);
-    }
-
-    #[test]
-    fn apply_tag_ops_unset_all_drops_column() {
-        let cur = map(&[("email", &["PII", "GDPR"]), ("region", &["GEO"])]);
-        let ops = vec![ColumnTagOp {
-            column: "email".into(),
-            tags: vec![],
-            values: Default::default(),
-            action: TagAction::Unset,
-        }];
-        let got = apply_tag_ops(&cur, &ops);
-        assert!(!got.contains_key("email"));
-        assert!(got.contains_key("region"));
-    }
-
-    #[test]
-    fn apply_tag_ops_unset_last_tag_drops_column() {
-        let cur = map(&[("email", &["PII"])]);
-        let ops = vec![ColumnTagOp {
-            column: "email".into(),
-            tags: vec!["PII".into()],
-            values: Default::default(),
-            action: TagAction::Unset,
-        }];
-        let got = apply_tag_ops(&cur, &ops);
-        assert!(!got.contains_key("email"));
-    }
-
-    #[test]
-    fn valid_json_returns_correct_map() {
-        let p = props(&[(
-            "sqe.column-tags",
-            r#"{"email":["PII","GDPR"],"salary":["PII","CONFIDENTIAL"]}"#,
-        )]);
-        let got = parse_column_tags(&p).expect("valid map must parse");
-        assert_eq!(got.get("email").unwrap(), &vec!["PII", "GDPR"]);
-        assert_eq!(got.get("salary").unwrap(), &vec!["PII", "CONFIDENTIAL"]);
-        assert_eq!(got.len(), 2);
-    }
-
-    #[test]
-    fn absent_property_returns_empty() {
-        let p = props(&[("other.prop", "value")]);
-        let got = parse_column_tags(&p).expect("missing key is known-empty");
-        assert!(got.is_empty());
-    }
-
-    #[test]
-    fn empty_properties_returns_empty() {
-        let got = parse_column_tags(&HashMap::new()).expect("missing key is known-empty");
-        assert!(got.is_empty());
-    }
-
-    #[test]
-    fn malformed_json_is_unknown() {
-        let p = props(&[("sqe.column-tags", "not-valid-json{{")]);
-        assert!(
-            parse_column_tags(&p).is_err(),
-            "malformed JSON must not be treated as empty tags"
-        );
-    }
-
-    #[test]
-    fn wrong_json_shape_object_value_is_unknown() {
-        // JSON is valid but not HashMap<String, Vec<String>>
-        let p = props(&[("sqe.column-tags", r#"{"email": "not-an-array"}"#)]);
-        assert!(parse_column_tags(&p).is_err());
-    }
-
-    #[test]
-    fn wrong_json_shape_array_is_unknown() {
-        let p = props(&[("sqe.column-tags", r#"["PII","GDPR"]"#)]);
-        assert!(parse_column_tags(&p).is_err());
-    }
-
-    #[test]
-    fn wrong_json_shape_string_is_unknown() {
-        let p = props(&[("sqe.column-tags", r#""PII""#)]);
-        assert!(parse_column_tags(&p).is_err());
-    }
-
-    #[test]
-    fn empty_tags_array_is_valid() {
-        let p = props(&[("sqe.column-tags", r#"{"col": []}"#)]);
-        let got = parse_column_tags(&p).expect("empty tag list is valid");
-        assert_eq!(got.get("col").unwrap(), &Vec::<String>::new());
-    }
-
-    #[test]
-    fn empty_json_object_returns_empty_map() {
-        let p = props(&[("sqe.column-tags", "{}")]);
-        let got = parse_column_tags(&p).expect("empty object is a valid empty map");
-        assert!(got.is_empty());
+    fn parse_column_tags_table() {
+        // (label, properties, expected tags; None = unknown (an error))
+        type Pairs<'a> = &'a [(&'a str, &'a [&'a str])];
+        let cases: [(&str, &[(&str, &str)], Option<Pairs>); 9] = [
+            (
+                "valid_json_returns_correct_map",
+                &[(
+                    "sqe.column-tags",
+                    r#"{"email":["PII","GDPR"],"salary":["PII","CONFIDENTIAL"]}"#,
+                )],
+                Some(&[
+                    ("email", &["PII", "GDPR"]),
+                    ("salary", &["PII", "CONFIDENTIAL"]),
+                ]),
+            ),
+            (
+                "absent_property_returns_empty",
+                &[("other.prop", "value")],
+                Some(&[]),
+            ),
+            ("empty_properties_returns_empty", &[], Some(&[])),
+            // Malformed JSON must not be treated as empty tags.
+            (
+                "malformed_json_is_unknown",
+                &[("sqe.column-tags", "not-valid-json{{")],
+                None,
+            ),
+            // JSON is valid but not HashMap<String, Vec<String>>.
+            (
+                "wrong_json_shape_object_value_is_unknown",
+                &[("sqe.column-tags", r#"{"email": "not-an-array"}"#)],
+                None,
+            ),
+            // #400
+            (
+                "wrong_json_shape_array_is_unknown",
+                &[("sqe.column-tags", r#"["PII","GDPR"]"#)],
+                None,
+            ),
+            // #400
+            (
+                "wrong_json_shape_string_is_unknown",
+                &[("sqe.column-tags", r#""PII""#)],
+                None,
+            ),
+            (
+                "empty_tags_array_is_valid",
+                &[("sqe.column-tags", r#"{"col": []}"#)],
+                Some(&[("col", &[])]),
+            ),
+            (
+                "empty_json_object_returns_empty_map",
+                &[("sqe.column-tags", "{}")],
+                Some(&[]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, properties, want) in cases {
+            match (parse_column_tags(&props(properties)), want) {
+                (Ok(got), Some(want)) => {
+                    if got != map(want) {
+                        failures.push(format!("{label}: got {got:?}, want {want:?}"));
+                    }
+                }
+                (Err(_), None) => {}
+                (got, want) => failures.push(format!("{label}: got {got:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── set_column_tags read-merge-serialize round-trip ──────────────────────
@@ -1665,38 +1663,47 @@ mod scan_column_tags_tests {
     }
 
     #[test]
-    fn an_incremental_scan_reports_its_tables_tags() {
-        let provider = incremental_with(Some(&[(PROP_KEY, r#"{"ssn":["PII"]}"#)]));
-        assert_eq!(
-            scan_column_tags(&provider),
+    fn incremental_scan_tag_state_table() {
+        // (label, table properties, expected tag state)
+        let ssn_pii = || {
             ScanTagState::Known(HashMap::from([(
                 "ssn".to_string(),
-                vec!["PII".to_string()]
+                vec!["PII".to_string()],
             )]))
-        );
-    }
-
-    #[test]
-    fn an_untagged_incremental_scan_is_known_empty() {
-        let provider = incremental_with(Some(&[]));
-        assert_eq!(
-            scan_column_tags(&provider),
-            ScanTagState::Known(HashMap::new())
-        );
-    }
-
-    #[test]
-    fn malformed_incremental_tags_are_unknown() {
-        let provider = incremental_with(Some(&[(PROP_KEY, "not-json{{")]));
-        assert_eq!(scan_column_tags(&provider), ScanTagState::Unknown);
-    }
-
-    /// Without the table's properties nothing says the read is untagged,
-    /// so it must fall back to the cache, never read as Known(empty).
-    #[test]
-    fn an_incremental_scan_without_properties_is_not_recognised() {
-        let provider = incremental_with(None);
-        assert_eq!(scan_column_tags(&provider), ScanTagState::NotRecognised);
+        };
+        let cases: Vec<(&str, Option<&[(&str, &str)]>, ScanTagState)> = vec![
+            (
+                "an_incremental_scan_reports_its_tables_tags",
+                Some(&[(PROP_KEY, r#"{"ssn":["PII"]}"#)]),
+                ssn_pii(),
+            ),
+            (
+                "an_untagged_incremental_scan_is_known_empty",
+                Some(&[]),
+                ScanTagState::Known(HashMap::new()),
+            ),
+            (
+                "malformed_incremental_tags_are_unknown",
+                Some(&[(PROP_KEY, "not-json{{")]),
+                ScanTagState::Unknown,
+            ),
+            // Without the table's properties nothing says the read is
+            // untagged, so it must fall back to the cache, never read as
+            // Known(empty).
+            (
+                "an_incremental_scan_without_properties_is_not_recognised",
+                None,
+                ScanTagState::NotRecognised,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, properties, want) in cases {
+            let got = scan_column_tags(&incremental_with(properties));
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The provider DataFusion builds for `name(args)` in a FROM clause.

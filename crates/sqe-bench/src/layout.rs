@@ -147,37 +147,71 @@ mod tests {
     use crate::generate::get_generator;
 
     #[test]
-    fn bloom_columns_cover_tpch_and_ssb_join_keys() {
-        assert_eq!(
-            bloom_columns("tpch", "lineitem"),
-            &["l_orderkey", "l_partkey", "l_suppkey"]
-        );
-        assert_eq!(
-            bloom_columns("ssb", "lineorder"),
-            &["lo_custkey", "lo_partkey", "lo_suppkey", "lo_orderdate"]
-        );
-        assert_eq!(bloom_columns("tpch", "region"), &["r_regionkey"]);
-    }
-
-    #[test]
-    fn bloom_columns_are_suite_scoped_not_table_name_scoped() {
-        // `orders` and `customer` exist in both TPC-H and TPC-C with
-        // different key columns. A table-name-only lookup would wrongly
-        // bloom tpcc.orders with TPC-H's o_orderkey/o_custkey.
-        assert_eq!(
-            bloom_columns("tpch", "orders"),
-            &["o_orderkey", "o_custkey"]
-        );
-        assert!(bloom_columns("tpcc", "orders").is_empty());
-        assert!(bloom_columns("tpcc", "customer").is_empty());
-    }
-
-    #[test]
-    fn bloom_columns_empty_for_auto_bloomed_and_unknown_suites() {
-        // TPC-DS `_sk` keys auto-bloom via the engine default, so no
-        // explicit list here; unknown suites get nothing.
-        assert!(bloom_columns("tpcds", "store_sales").is_empty());
-        assert!(bloom_columns("clickbench", "hits").is_empty());
+    fn bloom_columns_cases() {
+        // (label, suite, table, bloom columns)
+        let cases: [(&str, &str, &str, &[&str]); 8] = [
+            (
+                "bloom_columns_cover_tpch_and_ssb_join_keys/tpch_lineitem",
+                "tpch",
+                "lineitem",
+                &["l_orderkey", "l_partkey", "l_suppkey"],
+            ),
+            (
+                "bloom_columns_cover_tpch_and_ssb_join_keys/ssb_lineorder",
+                "ssb",
+                "lineorder",
+                &["lo_custkey", "lo_partkey", "lo_suppkey", "lo_orderdate"],
+            ),
+            (
+                "bloom_columns_cover_tpch_and_ssb_join_keys/tpch_region",
+                "tpch",
+                "region",
+                &["r_regionkey"],
+            ),
+            // `orders` and `customer` exist in both TPC-H and TPC-C with
+            // different key columns. A table-name-only lookup would wrongly
+            // bloom tpcc.orders with TPC-H's o_orderkey/o_custkey.
+            (
+                "bloom_columns_are_suite_scoped_not_table_name_scoped/tpch_orders",
+                "tpch",
+                "orders",
+                &["o_orderkey", "o_custkey"],
+            ),
+            (
+                "bloom_columns_are_suite_scoped_not_table_name_scoped/tpcc_orders",
+                "tpcc",
+                "orders",
+                &[],
+            ),
+            (
+                "bloom_columns_are_suite_scoped_not_table_name_scoped/tpcc_customer",
+                "tpcc",
+                "customer",
+                &[],
+            ),
+            // TPC-DS `_sk` keys auto-bloom via the engine default, so no
+            // explicit list here; unknown suites get nothing.
+            (
+                "bloom_columns_empty_for_auto_bloomed_and_unknown_suites/tpcds_store_sales",
+                "tpcds",
+                "store_sales",
+                &[],
+            ),
+            (
+                "bloom_columns_empty_for_auto_bloomed_and_unknown_suites/clickbench_hits",
+                "clickbench",
+                "hits",
+                &[],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, suite, table, want) in cases {
+            let got = bloom_columns(suite, table);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Every table and column a layout names exists in the generator's

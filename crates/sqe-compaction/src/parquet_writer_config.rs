@@ -562,30 +562,31 @@ mod tests {
     }
 
     #[test]
-    fn bloom_filter_fpp_honours_property() {
-        let mut props = HashMap::new();
-        props.insert(PROP_BLOOM_FILTER_COLUMNS.to_string(), "id".to_string());
-        props.insert(PROP_BLOOM_FILTER_FPP.to_string(), "0.05".to_string());
-        let schema = schema_id_name();
-        let w = build_writer_props(&props, &schema, Compression::UNCOMPRESSED);
-
-        let bf = w
-            .bloom_filter_properties(&ColumnPath::new(vec!["id".to_string()]))
-            .expect("id should have bloom filter");
-        assert!((bf.fpp() - 0.05).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn bloom_filter_fpp_invalid_falls_back_to_default() {
-        let mut props = HashMap::new();
-        props.insert(PROP_BLOOM_FILTER_COLUMNS.to_string(), "id".to_string());
-        props.insert(PROP_BLOOM_FILTER_FPP.to_string(), "garbage".to_string());
-        let schema = schema_id_name();
-        let w = build_writer_props(&props, &schema, Compression::UNCOMPRESSED);
-        let bf = w
-            .bloom_filter_properties(&ColumnPath::new(vec!["id".to_string()]))
-            .expect("id should have bloom filter");
-        assert!((bf.fpp() - DEFAULT_BLOOM_FILTER_FPP).abs() < f64::EPSILON);
+    fn bloom_fpp_property_table() {
+        let cases = [
+            ("bloom_filter_fpp_honours_property", "0.05", 0.05),
+            (
+                "bloom_filter_fpp_invalid_falls_back_to_default",
+                "garbage",
+                DEFAULT_BLOOM_FILTER_FPP,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, prop, want) in cases {
+            let mut props = HashMap::new();
+            props.insert(PROP_BLOOM_FILTER_COLUMNS.to_string(), "id".to_string());
+            props.insert(PROP_BLOOM_FILTER_FPP.to_string(), prop.to_string());
+            let schema = schema_id_name();
+            let w = build_writer_props(&props, &schema, Compression::UNCOMPRESSED);
+            let bf = w
+                .bloom_filter_properties(&ColumnPath::new(vec!["id".to_string()]))
+                .expect("id should have bloom filter");
+            let got = bf.fpp();
+            if (got - want).abs() >= f64::EPSILON {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

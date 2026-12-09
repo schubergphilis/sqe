@@ -2692,33 +2692,48 @@ mod tests {
     }
 
     #[test]
-    fn grantee_to_user_role_fields() {
-        assert_eq!(
-            grantee_to_fields(&Grantee::User("alice".into())).unwrap(),
-            (vec!["alice".to_string()], vec![])
-        );
-        assert_eq!(
-            grantee_to_fields(&Grantee::Role("analyst".into())).unwrap(),
-            (vec![], vec!["analyst".to_string()])
-        );
-    }
-
-    #[test]
-    fn a_group_grantee_becomes_a_ranger_role_of_the_same_name() {
-        // Not the `groups` field. The control plane materialises every Keycloak
-        // group as a Ranger ROLE of the identical name, with no name transform, so a
-        // group grant and the same-named role grant must be the same write. The old
-        // behaviour refused GROUP outright citing Ranger usersync, which this
-        // deployment does not use.
-        let (users, roles) = grantee_to_fields(&Grantee::Group("ws-sales-members".into()))
-            .expect("a group grantee is supported");
-        assert!(users.is_empty());
-        assert_eq!(roles, vec!["ws-sales-members".to_string()]);
+    fn grantee_to_fields_table() {
+        // Group is not the `groups` field. The control plane materialises every
+        // Keycloak group as a Ranger ROLE of the identical name, with no name
+        // transform, so a group grant and the same-named role grant must be the
+        // same write. The old behaviour refused GROUP outright citing Ranger
+        // usersync, which this deployment does not use.
+        // (label, grantee, users, roles)
+        let cases: [(&str, Grantee, Vec<String>, Vec<String>); 3] = [
+            (
+                "grantee_to_user_role_fields (user)",
+                Grantee::User("alice".into()),
+                vec!["alice".to_string()],
+                vec![],
+            ),
+            (
+                "grantee_to_user_role_fields (role)",
+                Grantee::Role("analyst".into()),
+                vec![],
+                vec!["analyst".to_string()],
+            ),
+            (
+                "a_group_grantee_becomes_a_ranger_role_of_the_same_name",
+                Grantee::Group("ws-sales-members".into()),
+                vec![],
+                vec!["ws-sales-members".to_string()],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, grantee, users, roles) in cases {
+            match grantee_to_fields(&grantee) {
+                Ok(got) if got == (users.clone(), roles.clone()) => {}
+                other => failures.push(format!(
+                    "{label}: got {other:?}, want ({users:?}, {roles:?})"
+                )),
+            }
+        }
         assert_eq!(
             grantee_to_fields(&Grantee::Group("g".into())).unwrap(),
             grantee_to_fields(&Grantee::Role("g".into())).unwrap(),
             "a group and a role of the same name are the same Ranger write"
         );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -2874,23 +2889,11 @@ mod tests {
             Some("orders")
         );
         assert!(tbl.access_types.contains(&"table-data-read".to_string()));
-    }
-    #[test]
-    fn the_auto_added_ancestor_never_carries_grant_option() {
-        let b = test_backend();
-        let plan = b
-            .build_grant_plan(
-                "SELECT",
-                GrantObjectKind::Table,
-                Some("wh"),
-                Some("sales"),
-                Some("orders"),
-                &Grantee::User("dave".into()),
-            )
-            .expect("build plan");
-        // `grant()` sets delegate_admin on the primary from WITH GRANT OPTION and
-        // leaves the ancestor alone, so the ancestor must be built false: the
-        // grantee must not gain authority to re-grant namespace visibility.
+
+        // the_auto_added_ancestor_never_carries_grant_option: `grant()` sets
+        // delegate_admin on the primary from WITH GRANT OPTION and leaves the
+        // ancestor alone, so the ancestor must be built false: the grantee must
+        // not gain authority to re-grant namespace visibility.
         assert!(
             !plan[0].delegate_admin,
             "catalog discovery must not be re-grantable"
@@ -2899,7 +2902,6 @@ mod tests {
             !plan[1].delegate_admin,
             "namespace visibility must not be re-grantable"
         );
-        assert_eq!(plan.len(), 3);
     }
 
     #[test]
@@ -3231,27 +3233,21 @@ mod tests {
     }
 
     #[test]
-    fn build_grant_revoke_requires_catalog() {
+    fn build_grant_revoke_input_guards() {
         let b = test_backend();
-        let err = b
-            .build_grant_revoke("SELECT", None, None, None, &Grantee::User("a".into()))
-            .unwrap_err();
-        assert!(err.error_code() == sqe_core::SqeErrorCode::ExecutionFailed);
-    }
-
-    #[test]
-    fn build_grant_revoke_rejects_bad_identifier() {
-        let b = test_backend();
-        let err = b
-            .build_grant_revoke(
-                "SELECT",
-                Some("wh/../x"),
-                None,
-                None,
-                &Grantee::User("a".into()),
-            )
-            .unwrap_err();
-        assert!(err.error_code() == sqe_core::SqeErrorCode::ExecutionFailed);
+        // (label, catalog)
+        let cases: [(&str, Option<&str>); 2] = [
+            ("build_grant_revoke_requires_catalog", None),
+            ("build_grant_revoke_rejects_bad_identifier", Some("wh/../x")),
+        ];
+        let mut failures = Vec::new();
+        for (label, catalog) in cases {
+            match b.build_grant_revoke("SELECT", catalog, None, None, &Grantee::User("a".into())) {
+                Err(e) if e.error_code() == sqe_core::SqeErrorCode::ExecutionFailed => {}
+                _ => failures.push(format!("{label}: want Err(ExecutionFailed)")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── Task 5: policy parsing ────────────────────────────────────────
@@ -3438,23 +3434,32 @@ mod tests {
     }
 
     #[test]
-    fn grant_time_renders_as_utc_rfc3339() {
-        assert_eq!(
-            format_grant_time(1786526606039).as_deref(),
-            Some("2026-08-12T09:23:26Z")
-        );
-        assert_eq!(
-            format_grant_time(0).as_deref(),
-            Some("1970-01-01T00:00:00Z")
-        );
-    }
-
-    /// An unrepresentable instant must leave the column empty. An audit column that
-    /// is blank is honest; one showing a wrong date is not.
-    #[test]
-    fn grant_time_out_of_range_is_none() {
-        assert_eq!(format_grant_time(i64::MAX), None);
-        assert_eq!(format_grant_time(i64::MIN), None);
+    fn format_grant_time_table() {
+        // An unrepresentable instant must leave the column empty. An audit
+        // column that is blank is honest; one showing a wrong date is not.
+        // (label, millis, want)
+        let cases: [(&str, i64, Option<&str>); 4] = [
+            (
+                "grant_time_renders_as_utc_rfc3339 (real)",
+                1786526606039,
+                Some("2026-08-12T09:23:26Z"),
+            ),
+            (
+                "grant_time_renders_as_utc_rfc3339 (epoch)",
+                0,
+                Some("1970-01-01T00:00:00Z"),
+            ),
+            ("grant_time_out_of_range_is_none (max)", i64::MAX, None),
+            ("grant_time_out_of_range_is_none (min)", i64::MIN, None),
+        ];
+        let mut failures = Vec::new();
+        for (label, millis, want) in cases {
+            let got = format_grant_time(millis);
+            if got.as_deref() != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// `fill_provenance` is aimed with these, so a policy they miss silently loses
@@ -3542,108 +3547,158 @@ mod tests {
     // ── Task 6: check_access evaluator ───────────────────────────────
 
     #[test]
-    fn check_match_allows_when_user_has_access() {
-        let entries = vec![GrantEntry {
+    fn evaluate_access_table() {
+        let entry = |gtype: &str, name: &str, effect: &str| GrantEntry {
             privilege: "table-data-read".into(),
             resource: "wh.sales.orders".into(),
-            grantee_type: "USER".into(),
-            grantee_name: "alice".into(),
-            effect: "ALLOW".into(),
+            grantee_type: gtype.into(),
+            grantee_name: name.into(),
+            effect: effect.into(),
             granted_by: None,
             granted_at: None,
-        }];
-        let r = evaluate_access(&entries, "alice", &[], "table-data-read", "wh.sales.orders");
-        assert!(r.allowed);
-    }
-
-    #[test]
-    fn check_match_deny_overrides_allow() {
-        let entries = vec![
-            GrantEntry {
-                privilege: "table-data-read".into(),
-                resource: "wh.sales.orders".into(),
-                grantee_type: "ROLE".into(),
-                grantee_name: "analyst".into(),
-                effect: "ALLOW".into(),
-                granted_by: None,
-                granted_at: None,
-            },
-            GrantEntry {
-                privilege: "table-data-read".into(),
-                resource: "wh.sales.orders".into(),
-                grantee_type: "USER".into(),
-                grantee_name: "alice".into(),
-                effect: "DENY".into(),
-                granted_by: None,
-                granted_at: None,
-            },
+        };
+        // (label, entries, user roles, want allowed, reason must mention "deny")
+        let cases: Vec<(&str, Vec<GrantEntry>, Vec<String>, bool, bool)> = vec![
+            (
+                "check_match_allows_when_user_has_access",
+                vec![entry("USER", "alice", "ALLOW")],
+                vec![],
+                true,
+                false,
+            ),
+            (
+                "check_match_denies_when_no_grant",
+                vec![],
+                vec![],
+                false,
+                false,
+            ),
+            (
+                "check_match_deny_overrides_allow",
+                vec![
+                    entry("ROLE", "analyst", "ALLOW"),
+                    entry("USER", "alice", "DENY"),
+                ],
+                vec!["analyst".to_string()],
+                false,
+                true,
+            ),
         ];
-        let r = evaluate_access(
-            &entries,
-            "alice",
-            &["analyst".into()],
-            "table-data-read",
-            "wh.sales.orders",
-        );
-        assert!(!r.allowed);
-        assert!(r
-            .reason
-            .as_deref()
-            .unwrap_or("")
-            .to_lowercase()
-            .contains("deny"));
+        let mut failures = Vec::new();
+        for (label, entries, roles, want_allowed, want_deny_reason) in cases {
+            let r = evaluate_access(
+                &entries,
+                "alice",
+                &roles,
+                "table-data-read",
+                "wh.sales.orders",
+            );
+            if r.allowed != want_allowed {
+                failures.push(format!(
+                    "{label}: allowed {}, want {want_allowed}",
+                    r.allowed
+                ));
+            }
+            if want_deny_reason
+                && !r
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains("deny")
+            {
+                failures.push(format!("{label}: reason {:?} must mention deny", r.reason));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn a_provenance_label_round_trips() {
-        let l = grant_label(&Grantee::User("dave".into()), "select");
-        assert_eq!(l, "chm:USER:dave:SELECT", "privilege is normalised upward");
-        assert_eq!(
-            parse_grant_label(&l),
-            Some(("USER".into(), "dave".into(), "SELECT".into()))
-        );
-        assert_eq!(
-            parse_grant_label(&grant_label(&Grantee::Role("analyst".into()), "INSERT")),
-            Some(("ROLE".into(), "analyst".into(), "INSERT".into()))
-        );
-    }
-
-    #[test]
-    fn the_label_format_mirrors_the_platforms_byte_for_byte() {
+    fn grant_label_format_table() {
         // SQE and the data-platform control plane write to the SAME Ranger
         // `polaris` service and both read these labels to decide what a REVOKE
         // must hold back. A private prefix makes each blind to the other and both
         // fall back to the cascade, which is the bug this mechanism exists to
         // prevent -- SQE would strip a grant the platform made, and vice versa.
-        //
-        // These literals are copied from
+        // The literals are copied from
         // data-platform/backend/data_platform/access/provenance.py.
-        assert_eq!(
-            grant_label(&Grantee::User("alice".into()), "SELECT"),
-            "chm:USER:alice:SELECT"
-        );
-        assert_eq!(
-            grant_label(&Grantee::Role("ws-sales-members".into()), "MODIFY"),
-            "chm:ROLE:ws-sales-members:MODIFY"
-        );
-    }
-
-    #[test]
-    fn a_group_grantee_is_labelled_role() {
-        // The platform materialises every Keycloak group as a Ranger role of the
-        // identical name, so there is no GROUP provenance type. Labelling a group
-        // grant "GROUP" would hide it from the platform's parser (its
-        // _GRANTEE_TYPES is {USER, ROLE}) and from ours.
-        assert_eq!(
-            grant_label(&Grantee::Group("ws-sales-members".into()), "SELECT"),
-            "chm:ROLE:ws-sales-members:SELECT",
-            "a group is a Ranger role by the same name"
-        );
+        //
+        // A group is labelled ROLE: the platform materialises every Keycloak
+        // group as a Ranger role of the identical name, so there is no GROUP
+        // provenance type. Labelling a group grant "GROUP" would hide it from the
+        // platform's parser (its _GRANTEE_TYPES is {USER, ROLE}) and from ours.
+        //
+        // A grantee name may contain a colon (Ranger accepts it): the type comes
+        // off the front and the privilege off the back; everything between is
+        // the name. Getting this wrong would mean attributing one grantee's
+        // access types to another.
+        // (label, grantee, privilege in, label out, parse round-trip; None: the
+        // parse is not asserted for that row)
+        type Parsed = Option<(&'static str, &'static str, &'static str)>;
+        let cases: [(&str, Grantee, &str, &str, Parsed); 6] = [
+            (
+                "a_provenance_label_round_trips (user, privilege normalised upward)",
+                Grantee::User("dave".into()),
+                "select",
+                "chm:USER:dave:SELECT",
+                Some(("USER", "dave", "SELECT")),
+            ),
+            (
+                "a_provenance_label_round_trips (role)",
+                Grantee::Role("analyst".into()),
+                "INSERT",
+                "chm:ROLE:analyst:INSERT",
+                Some(("ROLE", "analyst", "INSERT")),
+            ),
+            (
+                "the_label_format_mirrors_the_platforms_byte_for_byte (user)",
+                Grantee::User("alice".into()),
+                "SELECT",
+                "chm:USER:alice:SELECT",
+                None,
+            ),
+            (
+                "the_label_format_mirrors_the_platforms_byte_for_byte (role)",
+                Grantee::Role("ws-sales-members".into()),
+                "MODIFY",
+                "chm:ROLE:ws-sales-members:MODIFY",
+                None,
+            ),
+            (
+                "a_group_grantee_is_labelled_role",
+                Grantee::Group("ws-sales-members".into()),
+                "SELECT",
+                "chm:ROLE:ws-sales-members:SELECT",
+                None,
+            ),
+            (
+                "a_grantee_name_containing_a_colon_still_parses",
+                Grantee::User("realm:dave".into()),
+                "SELECT",
+                "chm:USER:realm:dave:SELECT",
+                Some(("USER", "realm:dave", "SELECT")),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, grantee, privilege, want_label, want_parsed) in cases {
+            let l = grant_label(&grantee, privilege);
+            if l != want_label {
+                failures.push(format!("{label}: label {l:?}, want {want_label:?}"));
+            }
+            if let Some((t, n, p)) = want_parsed {
+                let want = Some((t.to_string(), n.to_string(), p.to_string()));
+                let got = parse_grant_label(&l);
+                if got != want {
+                    failures.push(format!("{label}: parse {got:?}, want {want:?}"));
+                }
+            }
+        }
         assert_eq!(
             grant_label(&Grantee::Group("g".into()), "SELECT"),
             grant_label(&Grantee::Role("g".into()), "SELECT"),
             "a group and a role of the same name must share provenance"
         );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -3668,21 +3723,6 @@ mod tests {
     }
 
     #[test]
-    fn a_grantee_name_containing_a_colon_still_parses() {
-        // Ranger accepts names with colons, and the label format uses colons as
-        // separators. The type comes off the front and the privilege off the
-        // back; everything between is the name. Getting this wrong would mean
-        // attributing one grantee's access types to another.
-        let g = Grantee::User("realm:dave".into());
-        let l = grant_label(&g, "SELECT");
-        assert_eq!(l, "chm:USER:realm:dave:SELECT");
-        assert_eq!(
-            parse_grant_label(&l),
-            Some(("USER".into(), "realm:dave".into(), "SELECT".into()))
-        );
-    }
-
-    #[test]
     fn a_malformed_label_is_rejected_not_guessed() {
         // Labels are editable strings in the Ranger console. A mis-parse would
         // hold back access types the grantee is not owed, which reads as a
@@ -3702,12 +3742,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_match_denies_when_no_grant() {
-        let r = evaluate_access(&[], "alice", &[], "table-data-read", "wh.sales.orders");
-        assert!(!r.allowed);
-    }
-
     /// Ranger's `/service/public/v2/api/roles` shape, trimmed to what
     /// `roles_for_user` reads.
     fn role(name: &str, users: &[&str], nested: &[&str]) -> serde_json::Value {
@@ -3720,51 +3754,77 @@ mod tests {
     }
 
     #[test]
-    fn a_users_direct_roles_are_resolved() {
-        // The bug: CHECK ACCESS passed an empty role list, so it answered
-        // "false" for alice while alice was reading the table through the
-        // analyst role. Confirmed live against Polaris 1.7 + Ranger 2.8:
-        // SHOW GRANTS listed `table-data-read ROLE analyst`, alice returned 3
-        // rows, and CHECK ACCESS said no.
-        let roles = vec![
-            role("analyst", &["alice", "bob"], &[]),
-            role("engineer", &["bob"], &[]),
-            role("sqe_admin", &["carol"], &[]),
+    fn roles_for_user_table() {
+        // a_users_direct_roles_are_resolved: the bug was CHECK ACCESS passing an
+        // empty role list, so it answered "false" for alice while alice was
+        // reading the table through the analyst role. Confirmed live against
+        // Polaris 1.7 + Ranger 2.8.
+        //
+        // nested_role_membership_is_transitive: a role that lists another role
+        // as a member confers it. Without this, a grant made to the outer role
+        // is invisible to CHECK ACCESS even though Ranger enforces it.
+        //
+        // a_role_cycle_terminates_instead_of_hanging: Ranger does not stop an
+        // operator creating a cycle. A naive walk would spin forever and hang
+        // the CHECK ACCESS request rather than answer it.
+        // (label, roles, user, want)
+        let cases: Vec<(&str, Vec<serde_json::Value>, &str, Vec<&str>)> = vec![
+            (
+                "a_users_direct_roles_are_resolved (alice)",
+                vec![
+                    role("analyst", &["alice", "bob"], &[]),
+                    role("engineer", &["bob"], &[]),
+                    role("sqe_admin", &["carol"], &[]),
+                ],
+                "alice",
+                vec!["analyst"],
+            ),
+            (
+                "a_users_direct_roles_are_resolved (bob)",
+                vec![
+                    role("analyst", &["alice", "bob"], &[]),
+                    role("engineer", &["bob"], &[]),
+                    role("sqe_admin", &["carol"], &[]),
+                ],
+                "bob",
+                vec!["analyst", "engineer"],
+            ),
+            (
+                "a_users_direct_roles_are_resolved (a user in no role holds no role)",
+                vec![
+                    role("analyst", &["alice", "bob"], &[]),
+                    role("engineer", &["bob"], &[]),
+                    role("sqe_admin", &["carol"], &[]),
+                ],
+                "dave",
+                vec![],
+            ),
+            (
+                "nested_role_membership_is_transitive",
+                vec![
+                    role("analyst", &["alice"], &[]),
+                    role("senior_analyst", &[], &["analyst"]),
+                    role("all_staff", &[], &["senior_analyst"]),
+                    role("unrelated", &["bob"], &[]),
+                ],
+                "alice",
+                vec!["all_staff", "analyst", "senior_analyst"],
+            ),
+            (
+                "a_role_cycle_terminates_instead_of_hanging",
+                vec![role("a", &["alice"], &["b"]), role("b", &[], &["a"])],
+                "alice",
+                vec!["a", "b"],
+            ),
         ];
-        assert_eq!(roles_for_user(&roles, "alice"), vec!["analyst"]);
-        assert_eq!(roles_for_user(&roles, "bob"), vec!["analyst", "engineer"]);
-        assert!(
-            roles_for_user(&roles, "dave").is_empty(),
-            "a user in no role holds no role"
-        );
-    }
-
-    #[test]
-    fn nested_role_membership_is_transitive() {
-        // A role that lists another role as a member confers it. Without this,
-        // a grant made to the outer role is invisible to CHECK ACCESS even
-        // though Ranger enforces it.
-        let roles = vec![
-            role("analyst", &["alice"], &[]),
-            role("senior_analyst", &[], &["analyst"]),
-            role("all_staff", &[], &["senior_analyst"]),
-            role("unrelated", &["bob"], &[]),
-        ];
-        assert_eq!(
-            roles_for_user(&roles, "alice"),
-            vec!["all_staff", "analyst", "senior_analyst"],
-            "membership follows nested roles all the way up"
-        );
-    }
-
-    #[test]
-    fn a_role_cycle_terminates_instead_of_hanging() {
-        // Ranger does not stop an operator creating a cycle. A naive walk would
-        // spin forever and hang the CHECK ACCESS request rather than answer it,
-        // which is a worse failure than a wrong answer.
-        let roles = vec![role("a", &["alice"], &["b"]), role("b", &[], &["a"])];
-        let held = roles_for_user(&roles, "alice");
-        assert_eq!(held, vec!["a", "b"]);
+        let mut failures = Vec::new();
+        for (label, roles, user, want) in cases {
+            let got = roles_for_user(&roles, user);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

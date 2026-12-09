@@ -237,115 +237,99 @@ mod tests {
     }
 
     #[test]
-    fn extract_roles_from_valid_jwt() {
-        let client = make_client();
-        let claims = serde_json::json!({
-            "sub": "user1",
-            "realm_access": {
-                "roles": ["admin", "user", "data_engineer"]
+    fn extract_roles_cases() {
+        let non_json = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"not json");
+        // (label, roles_claim override, token, expected roles)
+        let cases: Vec<(&str, Option<&str>, String, Vec<&str>)> = vec![
+            (
+                "extract_roles_from_valid_jwt",
+                None,
+                fake_jwt(&serde_json::json!({
+                    "sub": "user1",
+                    "realm_access": { "roles": ["admin", "user", "data_engineer"] }
+                })),
+                vec!["admin", "user", "data_engineer"],
+            ),
+            (
+                "extract_roles_empty_when_no_realm_access",
+                None,
+                fake_jwt(&serde_json::json!({ "sub": "user1" })),
+                vec![],
+            ),
+            (
+                "extract_roles_empty_when_roles_missing",
+                None,
+                fake_jwt(&serde_json::json!({ "realm_access": { "other": "value" } })),
+                vec![],
+            ),
+            (
+                "extract_roles_handles_not_a_jwt",
+                None,
+                "not-a-jwt".to_string(),
+                vec![],
+            ),
+            (
+                "extract_roles_handles_invalid_base64_payload",
+                None,
+                "header.!!!invalid!!!.sig".to_string(),
+                vec![],
+            ),
+            (
+                "extract_roles_handles_non_json_payload",
+                None,
+                format!("header.{non_json}.sig"),
+                vec![],
+            ),
+            (
+                "extract_roles_skips_non_string_role_values",
+                None,
+                fake_jwt(&serde_json::json!({
+                    "realm_access": { "roles": ["admin", 42, null, "user"] }
+                })),
+                vec!["admin", "user"],
+            ),
+            // roles_claim plumbing (issue #13 regression tests)
+            (
+                // Auth0 / Okta / AzureAD shape: roles live at top-level `groups`.
+                // Before the roles_claim plumbing landed, this returned [] because
+                // the legacy path hardcoded `realm_access.roles`.
+                "extract_roles_honours_flat_groups_path",
+                Some("groups"),
+                fake_jwt(&serde_json::json!({ "groups": ["dba", "analyst"] })),
+                vec!["dba", "analyst"],
+            ),
+            (
+                // Keycloak resource_access.<client>.roles shape.
+                "extract_roles_honours_nested_resource_access_path",
+                Some("resource_access.sqe.roles"),
+                fake_jwt(&serde_json::json!({
+                    "resource_access": { "sqe": { "roles": ["viewer"] } }
+                })),
+                vec!["viewer"],
+            ),
+            (
+                // Existing Keycloak deployments must keep working with the
+                // legacy default path.
+                "extract_roles_default_claim_still_matches_keycloak",
+                None,
+                fake_jwt(&serde_json::json!({ "realm_access": { "roles": ["admin"] } })),
+                vec!["admin"],
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (label, claim, token, want) in cases {
+            let mut cfg = test_config();
+            if let Some(c) = claim {
+                cfg.roles_claim = c.to_string();
             }
-        });
-
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert_eq!(roles, vec!["admin", "user", "data_engineer"]);
-    }
-
-    #[test]
-    fn extract_roles_empty_when_no_realm_access() {
-        let client = make_client();
-        let claims = serde_json::json!({ "sub": "user1" });
-
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_empty_when_roles_missing() {
-        let client = make_client();
-        let claims = serde_json::json!({
-            "realm_access": { "other": "value" }
-        });
-
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_handles_not_a_jwt() {
-        let client = make_client();
-        let roles = client.extract_roles("not-a-jwt");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_handles_invalid_base64_payload() {
-        let client = make_client();
-        let roles = client.extract_roles("header.!!!invalid!!!.sig");
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_handles_non_json_payload() {
-        let client = make_client();
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"not json");
-        let token = format!("header.{payload}.sig");
-        let roles = client.extract_roles(&token);
-        assert!(roles.is_empty());
-    }
-
-    #[test]
-    fn extract_roles_skips_non_string_role_values() {
-        let client = make_client();
-        let claims = serde_json::json!({
-            "realm_access": {
-                "roles": ["admin", 42, null, "user"]
+            let client = OidcPasswordClient::new(&cfg).unwrap();
+            let got = client.extract_roles(&token);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        });
-
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert_eq!(roles, vec!["admin", "user"]);
-    }
-
-    // --- roles_claim plumbing (issue #13 regression tests) ---
-
-    #[test]
-    fn extract_roles_honours_flat_groups_path() {
-        // Auth0 / Okta / AzureAD shape: roles live at top-level `groups`.
-        // Before the roles_claim plumbing landed, this returned [] because
-        // the legacy path hardcoded `realm_access.roles`.
-        let mut cfg = test_config();
-        cfg.roles_claim = "groups".to_string();
-        let client = OidcPasswordClient::new(&cfg).unwrap();
-        let claims = serde_json::json!({ "groups": ["dba", "analyst"] });
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert_eq!(roles, vec!["dba", "analyst"]);
-    }
-
-    #[test]
-    fn extract_roles_honours_nested_resource_access_path() {
-        // Keycloak resource_access.<client>.roles shape.
-        let mut cfg = test_config();
-        cfg.roles_claim = "resource_access.sqe.roles".to_string();
-        let client = OidcPasswordClient::new(&cfg).unwrap();
-        let claims = serde_json::json!({
-            "resource_access": {
-                "sqe": { "roles": ["viewer"] }
-            }
-        });
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert_eq!(roles, vec!["viewer"]);
-    }
-
-    #[test]
-    fn extract_roles_default_claim_still_matches_keycloak() {
-        // Existing Keycloak deployments must keep working with the legacy
-        // default path.
-        let client = make_client();
-        let claims = serde_json::json!({
-            "realm_access": { "roles": ["admin"] }
-        });
-        let roles = client.extract_roles(&fake_jwt(&claims));
-        assert_eq!(roles, vec!["admin"]);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

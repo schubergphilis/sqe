@@ -470,23 +470,36 @@ mod tests {
     }
 
     #[test]
-    fn sort_spec_wire_roundtrips_columns() {
-        let spec = SortSpec::Columns(vec![("a".to_string(), true), ("b".to_string(), false)]);
-        let wire: SortSpecWire = (&spec).into();
-        let back: SortSpec = wire.to_sort_spec();
-        assert_eq!(back, spec);
-
-        let wire_owned: SortSpecWire = spec.clone().into();
-        let back_owned: SortSpec = wire_owned.into();
-        assert_eq!(back_owned, spec);
-    }
-
-    #[test]
-    fn sort_spec_wire_roundtrips_zorder() {
-        let spec = SortSpec::ZOrder(vec!["x".to_string(), "y".to_string()]);
-        let wire: SortSpecWire = (&spec).into();
-        let back: SortSpec = wire.to_sort_spec();
-        assert_eq!(back, spec);
+    fn sort_spec_wire_roundtrip_table() {
+        // (label, spec, also check the owned conversion)
+        let cases = vec![
+            (
+                "sort_spec_wire_roundtrips_columns",
+                SortSpec::Columns(vec![("a".to_string(), true), ("b".to_string(), false)]),
+                true,
+            ),
+            (
+                "sort_spec_wire_roundtrips_zorder",
+                SortSpec::ZOrder(vec!["x".to_string(), "y".to_string()]),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, spec, check_owned) in cases {
+            let wire: SortSpecWire = (&spec).into();
+            let back: SortSpec = wire.to_sort_spec();
+            if back != spec {
+                failures.push(format!("{label}: borrowed got {back:?}, want {spec:?}"));
+            }
+            if check_owned {
+                let wire_owned: SortSpecWire = spec.clone().into();
+                let back_owned: SortSpec = wire_owned.into();
+                if back_owned != spec {
+                    failures.push(format!("{label}: owned got {back_owned:?}, want {spec:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

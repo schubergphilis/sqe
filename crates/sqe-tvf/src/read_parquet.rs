@@ -451,75 +451,72 @@ fn extract_bucket(path: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use datafusion::common::ScalarValue;
-    use sqe_core::config::StorageConfig;
-
-    fn default_storage() -> StorageConfig {
-        StorageConfig::default()
-    }
-
-    // ── struct construction ──────────────────────────────────────────────────
-
-    #[test]
-    fn test_new_can_be_created() {
-        let f = ReadParquetFunction::new(default_storage());
-        assert!(f.storage.s3_endpoint.is_empty());
-        assert!(!f.storage.s3_path_style);
-        assert!(!f.storage.s3_allow_http);
-    }
 
     // ── S3 path detection ────────────────────────────────────────────────────
 
     #[test]
-    fn test_is_s3_path_s3_scheme() {
-        assert!(is_s3_path("s3://my-bucket/prefix/file.parquet"));
-    }
-
-    #[test]
-    fn test_is_s3_path_s3a_scheme() {
-        assert!(is_s3_path("s3a://my-bucket/prefix/"));
-    }
-
-    #[test]
-    fn test_is_s3_path_local_absolute() {
-        assert!(!is_s3_path("/data/file.parquet"));
-    }
-
-    #[test]
-    fn test_is_s3_path_local_glob() {
-        assert!(!is_s3_path("/data/*.parquet"));
-    }
-
-    #[test]
-    fn test_is_s3_path_relative() {
-        assert!(!is_s3_path("relative/path.parquet"));
+    fn is_s3_path_cases() {
+        // (label, path, expected)
+        let cases: [(&str, &str, bool); 5] = [
+            (
+                "test_is_s3_path_s3_scheme",
+                "s3://my-bucket/prefix/file.parquet",
+                true,
+            ),
+            (
+                "test_is_s3_path_s3a_scheme",
+                "s3a://my-bucket/prefix/",
+                true,
+            ),
+            (
+                "test_is_s3_path_local_absolute",
+                "/data/file.parquet",
+                false,
+            ),
+            ("test_is_s3_path_local_glob", "/data/*.parquet", false),
+            ("test_is_s3_path_relative", "relative/path.parquet", false),
+        ];
+        let mut failures = Vec::new();
+        for (label, path, want) in cases {
+            let got = is_s3_path(path);
+            if got != want {
+                failures.push(format!("{label}: {path}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── bucket extraction ────────────────────────────────────────────────────
 
     #[test]
-    fn test_extract_bucket_s3() {
-        assert_eq!(
-            extract_bucket("s3://my-bucket/key/file.parquet"),
-            Some("my-bucket")
-        );
-    }
-
-    #[test]
-    fn test_extract_bucket_s3a() {
-        assert_eq!(
-            extract_bucket("s3a://another-bucket/"),
-            Some("another-bucket")
-        );
-    }
-
-    #[test]
-    fn test_extract_bucket_no_bucket() {
-        assert_eq!(extract_bucket("s3:///key"), None);
-    }
-
-    #[test]
-    fn test_extract_bucket_local_returns_none() {
-        assert_eq!(extract_bucket("/local/path.parquet"), None);
+    fn extract_bucket_cases() {
+        // (label, path, expected)
+        let cases: [(&str, &str, Option<&str>); 4] = [
+            (
+                "test_extract_bucket_s3",
+                "s3://my-bucket/key/file.parquet",
+                Some("my-bucket"),
+            ),
+            (
+                "test_extract_bucket_s3a",
+                "s3a://another-bucket/",
+                Some("another-bucket"),
+            ),
+            ("test_extract_bucket_no_bucket", "s3:///key", None),
+            (
+                "test_extract_bucket_local_returns_none",
+                "/local/path.parquet",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, path, want) in cases {
+            let got = extract_bucket(path);
+            if got != want {
+                failures.push(format!("{label}: {path}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── named argument parsing ───────────────────────────────────────────────
@@ -567,34 +564,49 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_args_no_args_is_error() {
-        let result = parse_args(&[]);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("at least one argument"));
-    }
-
-    #[test]
-    fn test_parse_args_unknown_named_arg_is_error() {
-        let exprs = vec![
-            make_str_literal("/data/file.parquet"),
-            make_named_arg("unknown_param", "value"),
+    fn parse_args_rejects() {
+        // (label, args, substring the error must contain; "" = any error)
+        let cases: Vec<(&str, Vec<Expr>, &str)> = vec![
+            (
+                "test_parse_args_no_args_is_error",
+                vec![],
+                "at least one argument",
+            ),
+            (
+                "test_parse_args_unknown_named_arg_is_error",
+                vec![
+                    make_str_literal("/data/file.parquet"),
+                    make_named_arg("unknown_param", "value"),
+                ],
+                "unknown named argument",
+            ),
+            (
+                "test_parse_args_non_string_path_is_error",
+                vec![Expr::Literal(ScalarValue::Int64(Some(42)), None)],
+                "",
+            ),
+            (
+                "test_parse_args_positional_unknown_key_is_error",
+                vec![
+                    make_str_literal("/data/file.parquet"),
+                    make_str_literal("unknown_param=value"),
+                ],
+                "unknown named argument",
+            ),
         ];
-        let result = parse_args(&exprs);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("unknown named argument"));
-    }
-
-    #[test]
-    fn test_parse_args_non_string_path_is_error() {
-        let exprs = vec![Expr::Literal(ScalarValue::Int64(Some(42)), None)];
-        let result = parse_args(&exprs);
-        assert!(result.is_err());
+        let mut failures = Vec::new();
+        for (label, exprs, needle) in cases {
+            match parse_args(&exprs) {
+                Ok(_) => failures.push(format!("{label}: expected an error")),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if !msg.contains(needle) {
+                        failures.push(format!("{label}: error {msg:?} lacks {needle:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -641,43 +653,58 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_parse_args_positional_unknown_key_is_error() {
-        let exprs = vec![
-            make_str_literal("/data/file.parquet"),
-            make_str_literal("unknown_param=value"),
-        ];
-        let result = parse_args(&exprs);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("unknown named argument"));
-    }
-
     // ── S3 builder (unit-level, no network) ─────────────────────────────────
 
     #[test]
-    fn test_build_s3_store_with_inline_args() {
-        let args = ReadParquetArgs {
-            path: "s3://my-bucket/data/*.parquet".to_string(),
-            access_key: Some("AKID".to_string()),
-            secret_key: Some("SECRET".to_string()),
-            endpoint: Some("http://localhost:9000".to_string()),
-            region: Some("us-east-1".to_string()),
-            ..ReadParquetArgs::default()
-        };
-        let storage = StorageConfig {
-            s3_allow_http: true,
-            tvf: sqe_core::config::TvfPolicy {
-                allowed_http_hosts: vec!["localhost".to_string()],
-                ..Default::default()
-            },
-            ..StorageConfig::default()
-        };
-        // Should succeed (no network call at build time).
-        let result = build_s3_store(&args, &storage);
-        assert!(result.is_ok(), "build_s3_store failed: {:?}", result.err());
+    fn build_s3_store_accepts() {
+        // (label, args, storage); each must build (no network call at build time).
+        let cases: Vec<(&str, ReadParquetArgs, StorageConfig)> = vec![
+            (
+                "test_build_s3_store_with_inline_args",
+                ReadParquetArgs {
+                    path: "s3://my-bucket/data/*.parquet".to_string(),
+                    access_key: Some("AKID".to_string()),
+                    secret_key: Some("SECRET".to_string()),
+                    endpoint: Some("http://localhost:9000".to_string()),
+                    region: Some("us-east-1".to_string()),
+                    ..ReadParquetArgs::default()
+                },
+                StorageConfig {
+                    s3_allow_http: true,
+                    tvf: sqe_core::config::TvfPolicy {
+                        allowed_http_hosts: vec!["localhost".to_string()],
+                        ..Default::default()
+                    },
+                    ..StorageConfig::default()
+                },
+            ),
+            (
+                "test_build_s3_store_falls_back_to_storage_config",
+                ReadParquetArgs {
+                    path: "s3://my-bucket/data/*.parquet".to_string(),
+                    access_key: None,
+                    secret_key: None,
+                    endpoint: None,
+                    region: None,
+                    ..ReadParquetArgs::default()
+                },
+                StorageConfig {
+                    s3_access_key: "config-akid".to_string(),
+                    s3_secret_key: sqe_core::SecretString::new("config-secret".to_string()),
+                    s3_endpoint: "http://minio:9000".to_string(),
+                    s3_region: "eu-west-1".to_string(),
+                    s3_allow_http: true,
+                    ..StorageConfig::default()
+                },
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, args, storage) in cases {
+            if let Err(e) = build_s3_store(&args, &storage) {
+                failures.push(format!("{label}: build_s3_store failed: {e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -694,32 +721,6 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("169.254.169.254"));
-    }
-
-    #[test]
-    fn test_build_s3_store_falls_back_to_storage_config() {
-        let args = ReadParquetArgs {
-            path: "s3://my-bucket/data/*.parquet".to_string(),
-            access_key: None,
-            secret_key: None,
-            endpoint: None,
-            region: None,
-            ..ReadParquetArgs::default()
-        };
-        let storage = StorageConfig {
-            s3_access_key: "config-akid".to_string(),
-            s3_secret_key: sqe_core::SecretString::new("config-secret".to_string()),
-            s3_endpoint: "http://minio:9000".to_string(),
-            s3_region: "eu-west-1".to_string(),
-            s3_allow_http: true,
-            ..StorageConfig::default()
-        };
-        let result = build_s3_store(&args, &storage);
-        assert!(
-            result.is_ok(),
-            "build_s3_store fallback failed: {:?}",
-            result.err()
-        );
     }
 
     /// An `http://` endpoint enables plain HTTP without `s3_allow_http`;

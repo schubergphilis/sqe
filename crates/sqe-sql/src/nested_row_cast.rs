@@ -363,69 +363,146 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_nested_row_cast() {
-        let out =
-            rewrite_nested_row_cast("SELECT CAST(row(1, row(10)) AS row(a int, b row(x int)))");
-        assert!(parses(&out), "did not parse: {out}");
-        assert!(out.contains("named_struct("), "no named_struct: {out}");
-        // Inner nesting must be present.
-        let count = out.matches("named_struct(").count();
-        assert_eq!(count, 2, "expected 2 named_struct calls: {out}");
-        assert!(
-            out.contains("'a'") && out.contains("'b'") && out.contains("'x'"),
-            "{out}"
-        );
+    fn rewrite_nested_row_cast_table() {
+        #[derive(Default)]
+        struct Row {
+            label: &'static str,
+            input: String,
+            /// Exact number of `named_struct(` calls.
+            named_structs: Option<usize>,
+            /// Output must contain all of these.
+            has: Vec<&'static str>,
+            /// Output must contain at least one of these.
+            has_any: Vec<&'static str>,
+            starts_with: Option<&'static str>,
+            ends_with: Option<&'static str>,
+        }
+        let cases = vec![
+            Row {
+                label: "rewrites_nested_row_cast",
+                input: "SELECT CAST(row(1, row(10)) AS row(a int, b row(x int)))".into(),
+                // Inner nesting must be present.
+                named_structs: Some(2),
+                has: vec!["named_struct(", "'a'", "'b'", "'x'"],
+                ..Default::default()
+            },
+            // decimal(10,2) is a parameterized (nested-paren) field type that
+            // the single-level path cannot parse; the rewrite lifts it out.
+            Row {
+                label: "rewrites_parameterized_field_type",
+                input: "SELECT CAST(row(1, 2.5) AS row(a int, b decimal(10,2)))".into(),
+                has: vec!["named_struct("],
+                has_any: vec!["decimal(10,2)", "decimal(10, 2)"],
+                ..Default::default()
+            },
+            Row {
+                label: "deeply_nested_row_cast",
+                input: "SELECT CAST(row(row(row(1))) AS row(a row(b row(c int))))".into(),
+                named_structs: Some(3),
+                ..Default::default()
+            },
+            // Adversarial inputs: comments, quoted identifiers, literals (#630)
+            Row {
+                label: "leading_line_comment_is_preserved_and_rewrite_still_fires",
+                input: format!("-- leading ) comment\nSELECT {NESTED}"),
+                named_structs: Some(2),
+                starts_with: Some("-- leading ) comment\n"),
+                ..Default::default()
+            },
+            Row {
+                label: "leading_block_comment_is_preserved_and_rewrite_still_fires",
+                input: format!("/* lead ) */ SELECT {NESTED}"),
+                starts_with: Some("/* lead ) */ "),
+                ..Default::default()
+            },
+            Row {
+                label: "trailing_comment_with_close_paren_does_not_disturb_the_span",
+                input: format!("SELECT {NESTED} AS c -- )"),
+                ends_with: Some("-- )"),
+                ..Default::default()
+            },
+        ];
+        let mut failures = Vec::new();
+        for c in cases {
+            let out = rewrite_nested_row_cast(&c.input);
+            if !parses(&out) {
+                failures.push(format!("{}: did not parse: {out}", c.label));
+            }
+            if let Some(n) = c.named_structs {
+                let got = out.matches("named_struct(").count();
+                if got != n {
+                    failures.push(format!(
+                        "{}: {got} named_struct calls, want {n}: {out}",
+                        c.label
+                    ));
+                }
+            }
+            for want in &c.has {
+                if !out.contains(want) {
+                    failures.push(format!("{}: {out} lacks {want:?}", c.label));
+                }
+            }
+            if !c.has_any.is_empty() && !c.has_any.iter().any(|w| out.contains(w)) {
+                failures.push(format!("{}: {out} has none of {:?}", c.label, c.has_any));
+            }
+            if let Some(p) = c.starts_with {
+                if !out.starts_with(p) {
+                    failures.push(format!("{}: {out} does not start with {p:?}", c.label));
+                }
+            }
+            if let Some(s) = c.ends_with {
+                if !out.ends_with(s) {
+                    failures.push(format!("{}: {out} does not end with {s:?}", c.label));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn rewrites_parameterized_field_type() {
-        // decimal(10,2) is a parameterized (nested-paren) field type that the
-        // single-level path cannot parse; the rewrite lifts it out.
-        let out =
-            rewrite_nested_row_cast("SELECT CAST(row(1, 2.5) AS row(a int, b decimal(10,2)))");
-        assert!(parses(&out), "did not parse: {out}");
-        assert!(out.contains("named_struct("), "{out}");
-        assert!(
-            out.contains("decimal(10,2)") || out.contains("decimal(10, 2)"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn single_level_row_cast_is_untouched() {
-        // Parses as-is (handled by the AST rewriter downstream), so this
-        // module leaves it alone.
-        let sql = "SELECT CAST(ROW(1) AS ROW(x int, y varchar))";
-        assert_eq!(rewrite_nested_row_cast(sql), sql);
-    }
-
-    #[test]
-    fn deeply_nested_row_cast() {
-        let out =
-            rewrite_nested_row_cast("SELECT CAST(row(row(row(1))) AS row(a row(b row(c int))))");
-        assert!(parses(&out), "did not parse: {out}");
-        assert_eq!(out.matches("named_struct(").count(), 3, "{out}");
-    }
-
-    #[test]
-    fn non_row_cast_untouched() {
-        let sql = "SELECT CAST(x AS BIGINT) FROM t";
-        assert_eq!(rewrite_nested_row_cast(sql), sql);
-    }
-
-    #[test]
-    fn no_cast_untouched() {
-        let sql = "SELECT row(1, 2)";
-        assert_eq!(rewrite_nested_row_cast(sql), sql);
-    }
-
-    #[test]
-    fn arg_count_mismatch_left_alone() {
-        // 1 constructor arg, 2 declared fields: not a valid named-row cast, so
-        // no rewrite (and the original, which does not parse, is returned).
-        let sql = "SELECT CAST(row(1) AS row(a int, b row(x int)))";
-        let out = rewrite_nested_row_cast(sql);
-        assert!(!out.contains("named_struct("), "{out}");
+    fn rewrite_nested_row_cast_unchanged_table() {
+        // (label, input, whether the output must equal the input; otherwise
+        // only "no named_struct" is asserted)
+        let cases = [
+            // Parses as-is (handled by the AST rewriter downstream), so this
+            // module leaves it alone.
+            (
+                "single_level_row_cast_is_untouched",
+                "SELECT CAST(ROW(1) AS ROW(x int, y varchar))",
+                true,
+            ),
+            (
+                "non_row_cast_untouched",
+                "SELECT CAST(x AS BIGINT) FROM t",
+                true,
+            ),
+            ("no_cast_untouched", "SELECT row(1, 2)", true),
+            // 1 constructor arg, 2 declared fields: not a valid named-row cast,
+            // so no rewrite (and the original, which does not parse, is
+            // returned).
+            (
+                "arg_count_mismatch_left_alone",
+                "SELECT CAST(row(1) AS row(a int, b row(x int)))",
+                false,
+            ),
+            // Parses as-is, so the gate returns it byte-identical. (#630)
+            (
+                "cast_and_row_keywords_inside_a_literal_are_untouched",
+                "SELECT 'cast(row(1) as row(a int))' AS s",
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, exact) in cases {
+            let out = rewrite_nested_row_cast(sql);
+            if exact && out != sql {
+                failures.push(format!("{label}: got {out:?}, want unchanged {sql:?}"));
+            }
+            if !exact && out.contains("named_struct(") {
+                failures.push(format!("{label}: unexpected named_struct: {out}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -445,38 +522,6 @@ mod tests {
     // ── Adversarial inputs: comments, quoted identifiers, literals (#630) ──
 
     const NESTED: &str = "CAST(row(1, row(10)) AS row(a int, b row(x int)))";
-
-    #[test]
-    fn leading_line_comment_is_preserved_and_rewrite_still_fires() {
-        let sql = format!("-- leading ) comment\nSELECT {NESTED}");
-        let out = rewrite_nested_row_cast(&sql);
-        assert!(out.starts_with("-- leading ) comment\n"), "{out}");
-        assert!(parses(&out), "did not parse: {out}");
-        assert_eq!(out.matches("named_struct(").count(), 2, "{out}");
-    }
-
-    #[test]
-    fn leading_block_comment_is_preserved_and_rewrite_still_fires() {
-        let sql = format!("/* lead ) */ SELECT {NESTED}");
-        let out = rewrite_nested_row_cast(&sql);
-        assert!(out.starts_with("/* lead ) */ "), "{out}");
-        assert!(parses(&out), "did not parse: {out}");
-    }
-
-    #[test]
-    fn cast_and_row_keywords_inside_a_literal_are_untouched() {
-        // Parses as-is, so the gate returns it byte-identical.
-        let sql = "SELECT 'cast(row(1) as row(a int))' AS s";
-        assert_eq!(rewrite_nested_row_cast(sql), sql);
-    }
-
-    #[test]
-    fn trailing_comment_with_close_paren_does_not_disturb_the_span() {
-        let sql = format!("SELECT {NESTED} AS c -- )");
-        let out = rewrite_nested_row_cast(&sql);
-        assert!(out.ends_with("-- )"), "{out}");
-        assert!(parses(&out), "did not parse: {out}");
-    }
 
     /// `matching_paren` tracks single quotes but not comments, so a `)` in a
     /// block comment inside the CAST span closes the scan early; the rewrite

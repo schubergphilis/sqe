@@ -29,12 +29,14 @@ Every GitLab issue number (`#NNN`) that a test cites in its name, its comment or
 A test SHALL be removed only with one of these evidence types:
 - `removed-feature`: the code it tests no longer exists;
 - `duplicate-of <test>`: both tests were read and assert the same thing on the same input class;
+- `subsumed-by <test>`: both tests were read, and the survivor runs the same code path with the same or stricter assertions;
+- `upstream-only`: it exercises only DataFusion, arrow or iceberg-rust behaviour and no SQE code;
 - `no-gate`: nothing runs it and a gate is not worth adding;
 - `trivial`: it asserts nothing about SQE code, such as a literal compared with itself, an empty body or an upstream builder only.
 
 #### Scenario: security test
 - **WHEN** the test covers policy rewriting, row filters, masks, leakproof guards, access control, authentication, tokens, secrets or information_schema leakage
-- **THEN** it is removed only with `duplicate-of` evidence that was read, never with `trivial` or inferred evidence
+- **THEN** it is removed only with `duplicate-of` evidence that was read, never with `trivial`, `subsumed-by`, `upstream-only` or inferred evidence
 
 #### Scenario: unit test duplicating an integration test
 - **WHEN** a unit test asserts what a Docker-backed `#[ignore]` integration test also asserts

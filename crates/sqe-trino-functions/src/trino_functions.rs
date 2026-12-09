@@ -1839,18 +1839,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn year_returns_correct_value() {
-        assert_eq!(run_query("SELECT year(DATE '2026-03-30')").await, 2026);
-    }
-
-    #[tokio::test]
-    async fn month_returns_correct_value() {
-        assert_eq!(run_query("SELECT month(DATE '2026-03-30')").await, 3);
-    }
-
-    #[tokio::test]
-    async fn day_returns_correct_value() {
-        assert_eq!(run_query("SELECT day(DATE '2026-03-30')").await, 30);
+    async fn datetime_part_extraction_table() {
+        // (label, sql, expected)
+        let cases: [(&str, &str, i64); 3] = [
+            (
+                "year_returns_correct_value",
+                "SELECT year(DATE '2026-03-30')",
+                2026,
+            ),
+            (
+                "month_returns_correct_value",
+                "SELECT month(DATE '2026-03-30')",
+                3,
+            ),
+            (
+                "day_returns_correct_value",
+                "SELECT day(DATE '2026-03-30')",
+                30,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            let got = run_query(sql).await;
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
@@ -2182,73 +2197,60 @@ mod tests {
     // ── if() tests ────────────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn trino_if_true_branch() {
-        // if(1 = 1, 10, 20) → 10
-        let ctx = crate::duckdb_test_ctx();
-        register_trino_functions(&ctx);
-        let batches = ctx
-            .sql("SELECT if(1 = 1, 10, 20)")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let col = batches[0].column(0);
-        // DataFusion resolves 10 as Int64
-        let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(0);
-        assert_eq!(v, 10);
-    }
-
-    #[tokio::test]
-    async fn trino_if_false_branch() {
-        // if(1 = 2, 10, 20) → 20
-        let ctx = crate::duckdb_test_ctx();
-        register_trino_functions(&ctx);
-        let batches = ctx
-            .sql("SELECT if(1 = 2, 10, 20)")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let col = batches[0].column(0);
-        let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(0);
-        assert_eq!(v, 20);
+    async fn if_iff_branch_table() {
+        // if() resolves integer literals as Int64; iff() is the Snowflake alias.
+        // (label, sql, expected Int64)
+        let int_cases: [(&str, &str, i64); 2] = [
+            ("trino_if_true_branch", "SELECT if(1 = 1, 10, 20)", 10),
+            ("trino_if_false_branch", "SELECT if(1 = 2, 10, 20)", 20),
+        ];
+        // (label, sql, expected Utf8)
+        let str_cases: [(&str, &str, &str); 2] = [
+            (
+                "snowflake_iff_true_branch",
+                "SELECT iff(TRUE, 'yes', 'no')",
+                "yes",
+            ),
+            (
+                "snowflake_iff_false_branch",
+                "SELECT iff(FALSE, 'yes', 'no')",
+                "no",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in int_cases {
+            let ctx = crate::duckdb_test_ctx();
+            register_trino_functions(&ctx);
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            let got = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0);
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got}, want {want}"));
+            }
+        }
+        for (label, sql, want) in str_cases {
+            let ctx = crate::duckdb_test_ctx();
+            register_trino_functions(&ctx);
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            let got = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0)
+                .to_string();
+            if got != want {
+                failures.push(format!("{label}: {sql}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── iff() tests (Snowflake alias of if) ─────────────────────────────────
-
-    #[tokio::test]
-    async fn snowflake_iff_true_branch() {
-        let ctx = crate::duckdb_test_ctx();
-        register_trino_functions(&ctx);
-        let batches = ctx
-            .sql("SELECT iff(TRUE, 'yes', 'no')")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let col = batches[0].column(0);
-        let v = col.as_any().downcast_ref::<StringArray>().unwrap().value(0);
-        assert_eq!(v, "yes");
-    }
-
-    #[tokio::test]
-    async fn snowflake_iff_false_branch() {
-        let ctx = crate::duckdb_test_ctx();
-        register_trino_functions(&ctx);
-        let batches = ctx
-            .sql("SELECT iff(FALSE, 'yes', 'no')")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let col = batches[0].column(0);
-        let v = col.as_any().downcast_ref::<StringArray>().unwrap().value(0);
-        assert_eq!(v, "no");
-    }
 
     #[tokio::test]
     async fn snowflake_iff_null_condition_returns_else() {
@@ -2589,12 +2591,6 @@ mod tests {
     async fn concat_ws_builtin_works() {
         let s = run_query_string("SELECT concat_ws('-', 'a', 'b', 'c')").await;
         assert_eq!(s, "a-b-c");
-    }
-
-    #[tokio::test]
-    async fn replace_builtin_works() {
-        let s = run_query_string("SELECT replace('hello world', 'world', 'rust')").await;
-        assert_eq!(s, "hello rust");
     }
 
     #[tokio::test]

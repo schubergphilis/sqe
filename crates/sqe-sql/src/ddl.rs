@@ -378,249 +378,204 @@ fn split_identifier(input: &str) -> Result<(String, &str)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn create_branch_simple() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE ns.t CREATE BRANCH feature_x")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ddl,
-            RefDdl::CreateBranch {
-                table: "ns.t".to_string(),
-                name: "feature_x".to_string(),
-                snapshot_id: None,
-                retention: BranchRetention::default(),
-            }
-        );
+    fn branch(
+        table: &str,
+        name: &str,
+        snapshot_id: Option<i64>,
+        retention: BranchRetention,
+    ) -> RefDdl {
+        RefDdl::CreateBranch {
+            table: table.to_string(),
+            name: name.to_string(),
+            snapshot_id,
+            retention,
+        }
     }
 
-    #[test]
-    fn create_branch_at_version() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE ns.t CREATE BRANCH hist AS OF VERSION 12345")
-            .unwrap()
-            .unwrap();
-        match ddl {
-            RefDdl::CreateBranch { snapshot_id, .. } => {
-                assert_eq!(snapshot_id, Some(12345));
-            }
-            other => panic!("expected CreateBranch, got {other:?}"),
+    fn tag(
+        table: &str,
+        name: &str,
+        snapshot_id: Option<i64>,
+        create_or_replace: bool,
+        max_ref_age_ms: Option<i64>,
+    ) -> RefDdl {
+        RefDdl::CreateTag {
+            table: table.to_string(),
+            name: name.to_string(),
+            snapshot_id,
+            create_or_replace,
+            max_ref_age_ms,
+        }
+    }
+
+    fn drop_branch(table: &str, name: &str, if_exists: bool) -> RefDdl {
+        RefDdl::DropBranch {
+            table: table.to_string(),
+            name: name.to_string(),
+            if_exists,
+        }
+    }
+
+    fn drop_tag(table: &str, name: &str, if_exists: bool) -> RefDdl {
+        RefDdl::DropTag {
+            table: table.to_string(),
+            name: name.to_string(),
+            if_exists,
         }
     }
 
     #[test]
-    fn create_branch_with_retention() {
-        let sql = "ALTER TABLE ns.t CREATE BRANCH feature_x WITH RETENTION (min_snapshots_to_keep => 5, max_snapshot_age_ms => 100, max_ref_age_ms => 200)";
-        let ddl = try_parse_ref_ddl(sql).unwrap().unwrap();
-        match ddl {
-            RefDdl::CreateBranch { retention, .. } => {
-                assert_eq!(retention.min_snapshots_to_keep, Some(5));
-                assert_eq!(retention.max_snapshot_age_ms, Some(100));
-                assert_eq!(retention.max_ref_age_ms, Some(200));
+    fn ref_ddl_parses_table() {
+        let cases: Vec<(&str, &str, RefDdl)> = vec![
+            (
+                "create_branch_simple",
+                "ALTER TABLE ns.t CREATE BRANCH feature_x",
+                branch("ns.t", "feature_x", None, BranchRetention::default()),
+            ),
+            (
+                "create_branch_at_version",
+                "ALTER TABLE ns.t CREATE BRANCH hist AS OF VERSION 12345",
+                branch("ns.t", "hist", Some(12345), BranchRetention::default()),
+            ),
+            (
+                "create_branch_with_retention",
+                "ALTER TABLE ns.t CREATE BRANCH feature_x WITH RETENTION (min_snapshots_to_keep => 5, max_snapshot_age_ms => 100, max_ref_age_ms => 200)",
+                branch(
+                    "ns.t",
+                    "feature_x",
+                    None,
+                    BranchRetention {
+                        min_snapshots_to_keep: Some(5),
+                        max_snapshot_age_ms: Some(100),
+                        max_ref_age_ms: Some(200),
+                    },
+                ),
+            ),
+            (
+                "create_branch_at_version_with_retention",
+                "ALTER TABLE t CREATE BRANCH b AS OF VERSION 77 WITH RETENTION (min_snapshots_to_keep => 3)",
+                branch(
+                    "t",
+                    "b",
+                    Some(77),
+                    BranchRetention {
+                        min_snapshots_to_keep: Some(3),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                "create_tag_simple",
+                "ALTER TABLE t CREATE TAG v1",
+                tag("t", "v1", None, false, None),
+            ),
+            (
+                "create_or_replace_tag",
+                "ALTER TABLE t CREATE OR REPLACE TAG v1 AS OF VERSION 100",
+                tag("t", "v1", Some(100), true, None),
+            ),
+            (
+                "create_tag_with_retention",
+                "ALTER TABLE t CREATE TAG v1 WITH RETENTION (max_ref_age_ms => 86400000)",
+                tag("t", "v1", None, false, Some(86_400_000)),
+            ),
+            (
+                "drop_branch_if_exists",
+                "ALTER TABLE t DROP BRANCH stale IF EXISTS",
+                drop_branch("t", "stale", true),
+            ),
+            (
+                "drop_branch_without_if_exists",
+                "ALTER TABLE t DROP BRANCH stale",
+                drop_branch("t", "stale", false),
+            ),
+            (
+                "drop_tag_if_exists",
+                "ALTER TABLE t DROP TAG v1 IF EXISTS",
+                drop_tag("t", "v1", true),
+            ),
+            // Iceberg's Spark syntax puts IF EXISTS before the name (#865).
+            (
+                "drop_ref_if_exists_before_the_name/tag",
+                "ALTER TABLE t DROP TAG if  exists v1",
+                drop_tag("t", "v1", true),
+            ),
+            (
+                "drop_ref_if_exists_before_the_name/branch",
+                "ALTER TABLE t DROP BRANCH IF EXISTS stale",
+                drop_branch("t", "stale", true),
+            ),
+            (
+                "drop_ref_named_if_is_a_name",
+                "ALTER TABLE t DROP TAG if",
+                drop_tag("t", "if", false),
+            ),
+            (
+                "quoted_branch_name",
+                "ALTER TABLE t CREATE BRANCH \"feature branch\"",
+                branch("t", "feature branch", None, BranchRetention::default()),
+            ),
+            (
+                "trailing_semicolon_ok",
+                "ALTER TABLE t CREATE BRANCH x;",
+                branch("t", "x", None, BranchRetention::default()),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in cases {
+            match try_parse_ref_ddl(sql) {
+                Ok(Some(got)) if got == want => {}
+                other => failures.push(format!("{label}: got {other:?}, want {want:?}")),
             }
-            other => panic!("expected CreateBranch, got {other:?}"),
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn create_branch_at_version_with_retention() {
-        let sql = "ALTER TABLE t CREATE BRANCH b AS OF VERSION 77 WITH RETENTION (min_snapshots_to_keep => 3)";
-        let ddl = try_parse_ref_ddl(sql).unwrap().unwrap();
-        match ddl {
-            RefDdl::CreateBranch {
-                snapshot_id,
-                retention,
-                ..
-            } => {
-                assert_eq!(snapshot_id, Some(77));
-                assert_eq!(retention.min_snapshots_to_keep, Some(3));
+    fn ref_ddl_rejects_table() {
+        // (label, input, text the error must contain; "" = any error)
+        let errors = [
+            (
+                "as_of_version_requires_integer",
+                "ALTER TABLE t CREATE BRANCH b AS OF VERSION 'abc'",
+                "",
+            ),
+            (
+                "create_or_replace_branch_rejected",
+                "ALTER TABLE t CREATE OR REPLACE BRANCH b",
+                "",
+            ),
+            (
+                "drop_ref_if_exists_on_both_sides_is_refused",
+                "ALTER TABLE t DROP TAG IF EXISTS v1 IF EXISTS",
+                "unexpected tokens",
+            ),
+            (
+                "tag_rejects_branch_options",
+                "ALTER TABLE t CREATE TAG v1 WITH RETENTION (min_snapshots_to_keep => 5)",
+                "tags only accept max_ref_age_ms",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in errors {
+            match try_parse_ref_ddl(sql) {
+                Err(e) if e.to_string().contains(want) => {}
+                other => failures.push(format!("{label}: got {other:?}, want Err({want:?})")),
             }
-            other => panic!("expected CreateBranch, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn create_tag_simple() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t CREATE TAG v1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ddl,
-            RefDdl::CreateTag {
-                table: "t".to_string(),
-                name: "v1".to_string(),
-                snapshot_id: None,
-                create_or_replace: false,
-                max_ref_age_ms: None,
+        // Not a branch/tag statement: falls through to the default parser.
+        for (label, sql) in [
+            ("non_branch_ddl_returns_none/select", "SELECT 1"),
+            (
+                "non_branch_ddl_returns_none/add_column",
+                "ALTER TABLE t ADD COLUMN x INT",
+            ),
+        ] {
+            match try_parse_ref_ddl(sql) {
+                Ok(None) => {}
+                other => failures.push(format!("{label}: got {other:?}, want Ok(None)")),
             }
-        );
-    }
-
-    #[test]
-    fn create_or_replace_tag() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t CREATE OR REPLACE TAG v1 AS OF VERSION 100")
-            .unwrap()
-            .unwrap();
-        match ddl {
-            RefDdl::CreateTag {
-                create_or_replace,
-                snapshot_id,
-                ..
-            } => {
-                assert!(create_or_replace);
-                assert_eq!(snapshot_id, Some(100));
-            }
-            other => panic!("expected CreateTag, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn create_or_replace_branch_rejected() {
-        let result = try_parse_ref_ddl("ALTER TABLE t CREATE OR REPLACE BRANCH b");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn create_tag_with_retention() {
-        let sql = "ALTER TABLE t CREATE TAG v1 WITH RETENTION (max_ref_age_ms => 86400000)";
-        let ddl = try_parse_ref_ddl(sql).unwrap().unwrap();
-        match ddl {
-            RefDdl::CreateTag { max_ref_age_ms, .. } => {
-                assert_eq!(max_ref_age_ms, Some(86_400_000));
-            }
-            other => panic!("expected CreateTag, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tag_rejects_branch_options() {
-        let sql = "ALTER TABLE t CREATE TAG v1 WITH RETENTION (min_snapshots_to_keep => 5)";
-        let err = try_parse_ref_ddl(sql).unwrap_err();
-        assert!(err.to_string().contains("tags only accept max_ref_age_ms"));
-    }
-
-    #[test]
-    fn drop_branch_if_exists() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t DROP BRANCH stale IF EXISTS")
-            .unwrap()
-            .unwrap();
-        match ddl {
-            RefDdl::DropBranch {
-                name, if_exists, ..
-            } => {
-                assert_eq!(name, "stale");
-                assert!(if_exists);
-            }
-            other => panic!("expected DropBranch, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn drop_branch_without_if_exists() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t DROP BRANCH stale")
-            .unwrap()
-            .unwrap();
-        match ddl {
-            RefDdl::DropBranch { if_exists, .. } => assert!(!if_exists),
-            other => panic!("expected DropBranch, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn drop_tag_if_exists() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t DROP TAG v1 IF EXISTS")
-            .unwrap()
-            .unwrap();
-        match ddl {
-            RefDdl::DropTag {
-                name, if_exists, ..
-            } => {
-                assert_eq!(name, "v1");
-                assert!(if_exists);
-            }
-            other => panic!("expected DropTag, got {other:?}"),
-        }
-    }
-
-    // Iceberg's Spark syntax puts IF EXISTS before the name (#865).
-    #[test]
-    fn drop_ref_if_exists_before_the_name() {
-        let tag = try_parse_ref_ddl("ALTER TABLE t DROP TAG if  exists v1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            tag,
-            RefDdl::DropTag {
-                table: "t".to_string(),
-                name: "v1".to_string(),
-                if_exists: true,
-            }
-        );
-        let branch = try_parse_ref_ddl("ALTER TABLE t DROP BRANCH IF EXISTS stale")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            branch,
-            RefDdl::DropBranch {
-                table: "t".to_string(),
-                name: "stale".to_string(),
-                if_exists: true,
-            }
-        );
-    }
-
-    #[test]
-    fn drop_ref_named_if_is_a_name() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t DROP TAG if")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            ddl,
-            RefDdl::DropTag {
-                table: "t".to_string(),
-                name: "if".to_string(),
-                if_exists: false,
-            }
-        );
-    }
-
-    #[test]
-    fn drop_ref_if_exists_on_both_sides_is_refused() {
-        let err = try_parse_ref_ddl("ALTER TABLE t DROP TAG IF EXISTS v1 IF EXISTS").unwrap_err();
-        assert!(err.to_string().contains("unexpected tokens"), "{err}");
-    }
-
-    #[test]
-    fn non_branch_ddl_returns_none() {
-        let ddl = try_parse_ref_ddl("SELECT 1").unwrap();
-        assert!(ddl.is_none());
-        let ddl = try_parse_ref_ddl("ALTER TABLE t ADD COLUMN x INT").unwrap();
-        assert!(ddl.is_none());
-    }
-
-    #[test]
-    fn quoted_branch_name() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t CREATE BRANCH \"feature branch\"")
-            .unwrap()
-            .unwrap();
-        match ddl {
-            RefDdl::CreateBranch { name, .. } => {
-                assert_eq!(name, "feature branch");
-            }
-            other => panic!("expected CreateBranch, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn trailing_semicolon_ok() {
-        let ddl = try_parse_ref_ddl("ALTER TABLE t CREATE BRANCH x;")
-            .unwrap()
-            .unwrap();
-        matches!(ddl, RefDdl::CreateBranch { .. });
-    }
-
-    #[test]
-    fn as_of_version_requires_integer() {
-        let result = try_parse_ref_ddl("ALTER TABLE t CREATE BRANCH b AS OF VERSION 'abc'");
-        assert!(result.is_err());
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

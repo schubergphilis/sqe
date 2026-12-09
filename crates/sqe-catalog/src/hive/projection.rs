@@ -820,40 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_projection_key_is_named() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), "a,b".into());
-        p.insert("projection.dt.bogus".into(), "x".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("projection.dt.bogus"), "{err}");
-    }
-
-    #[test]
-    fn malformed_type_is_named() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "banana".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("projection.dt.type"), "{err}");
-    }
-
-    #[test]
-    fn enum_materializes_standard_layout() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.region.type".into(), "enum".into());
-        p.insert("projection.region.values".into(), "eu,us".into());
-        let cfg = parse_projection(&p, &[key("region")]).unwrap().unwrap();
-        let entries =
-            evaluate_projection(&cfg, "s3://raw/orders", &[], &[], 100).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].location, "s3://raw/orders/region=eu/");
-        assert_eq!(entries[1].location, "s3://raw/orders/region=us/");
-    }
-
-    #[test]
     fn injected_without_context_is_the_null_sentinel() {
         let mut p = BTreeMap::new();
         p.insert("projection.enabled".into(), "true".into());
@@ -887,40 +853,9 @@ mod tests {
         p.insert("projection.n.range".into(), "1,10".into());
         let cfg = parse_projection(&p, &[key("n")]).unwrap().unwrap();
         let err = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 3).unwrap_err();
-        assert!(err.to_string().contains("manifest_max_partition_index_entries"));
-    }
-
-    #[test]
-    fn integer_range_and_digits_pad_the_path() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.n.type".into(), "integer".into());
-        p.insert("projection.n.range".into(), "1,3".into());
-        p.insert("projection.n.digits".into(), "2".into());
-        let cfg = parse_projection(&p, &[key("n")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let locs: Vec<_> = entries.iter().map(|e| e.location.as_str()).collect();
-        assert_eq!(
-            locs,
-            vec![
-                "s3://raw/t/n=01/",
-                "s3://raw/t/n=02/",
-                "s3://raw/t/n=03/"
-            ]
-        );
-    }
-
-    #[test]
-    fn date_range_materializes_each_day() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "date".into());
-        p.insert("projection.dt.range".into(), "2026-01-01,2026-01-03".into());
-        p.insert("projection.dt.format".into(), "yyyy-MM-dd".into());
-        let cfg = parse_projection(&p, &[key("dt")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[1].values.get("dt").unwrap(), "2026-01-02");
+        assert!(err
+            .to_string()
+            .contains("manifest_max_partition_index_entries"));
     }
 
     /// Every date projection in the surveyed Glue catalog ends its range at
@@ -958,40 +893,6 @@ mod tests {
         );
     }
 
-    /// `yyyyMM` carries no day, so a parser that demands one rejects it, and
-    /// a renderer that emits `2026-01-01` builds a prefix that does not
-    /// exist. Four tables in the surveyed catalog use this format.
-    #[test]
-    fn month_precision_formats_round_trip() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.m.type".into(), "date".into());
-        p.insert("projection.m.format".into(), "yyyyMM".into());
-        p.insert("projection.m.range".into(), "202601,202603".into());
-        p.insert("projection.m.interval".into(), "1".into());
-        p.insert("projection.m.interval.unit".into(), "MONTHS".into());
-        let cfg = parse_projection(&p, &[key("m")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("m").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["202601", "202602", "202603"]);
-    }
-
-    #[test]
-    fn cartesian_product_of_two_axes() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), "a,b".into());
-        p.insert("projection.region.type".into(), "enum".into());
-        p.insert("projection.region.values".into(), "eu,us".into());
-        let cfg = parse_projection(&p, &[key("dt"), key("region")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        assert_eq!(entries.len(), 4);
-    }
-
     #[test]
     fn enabled_false_evaluates_to_nothing() {
         let mut p = BTreeMap::new();
@@ -1004,146 +905,6 @@ mod tests {
         assert!(entries.is_empty());
     }
 
-    #[test]
-    fn enabled_true_requires_a_type_on_every_partition_key() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), "a".into());
-        let err = parse_projection(&p, &[key("dt"), key("region")]).unwrap_err();
-        assert!(err.to_string().contains("projection.region.type"), "{err}");
-    }
-
-    #[test]
-    fn projected_column_must_be_a_declared_partition_key() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.nope.type".into(), "enum".into());
-        p.insert("projection.nope.values".into(), "a".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("projection.nope.type"), "{err}");
-    }
-
-    #[test]
-    fn inverted_integer_range_is_named() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.n.type".into(), "integer".into());
-        p.insert("projection.n.range".into(), "10,1".into());
-        let err = parse_projection(&p, &[key("n")]).unwrap_err();
-        assert!(err.to_string().contains("projection.n.range"), "{err}");
-    }
-
-    #[test]
-    fn injected_in_list_materializes_each_literal() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.tenant.type".into(), "injected".into());
-        let cfg = parse_projection(&p, &[key("tenant")]).unwrap().unwrap();
-        let filters = vec![Expr::Column(Column::new_unqualified("tenant")).in_list(
-            vec![lit("acme"), lit("globex")],
-            false,
-        )];
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &filters, &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("tenant").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["acme", "globex"]);
-    }
-
-    #[test]
-    fn empty_enum_values_are_named() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), " , , ".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("projection.dt.values"), "{err}");
-    }
-
-    #[test]
-    fn projection_properties_require_enabled() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), "a".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("projection.enabled"), "{err}");
-    }
-
-    #[test]
-    fn enabled_must_be_true_or_false() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "maybe".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), "a".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("projection.enabled"), "{err}");
-    }
-
-    #[test]
-    fn unknown_interval_unit_is_named() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "date".into());
-        p.insert("projection.dt.range".into(), "2026-01-01,2026-01-03".into());
-        p.insert("projection.dt.interval.unit".into(), "FORTNIGHTS".into());
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(
-            err.to_string().contains("projection.dt.interval.unit"),
-            "{err}"
-        );
-    }
-
-    /// Athena's unit list runs from YEARS down to MILLIS. Anything below a
-    /// day needs the instant representation to survive the round trip.
-    #[test]
-    fn sub_day_units_keep_their_time_of_day() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.ts.type".into(), "date".into());
-        p.insert("projection.ts.format".into(), "yyyy-MM-dd-HH".into());
-        p.insert(
-            "projection.ts.range".into(),
-            "2026-01-01-00,2026-01-01-03".into(),
-        );
-        p.insert("projection.ts.interval".into(), "1".into());
-        p.insert("projection.ts.interval.unit".into(), "HOURS".into());
-        let cfg = parse_projection(&p, &[key("ts")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("ts").unwrap().as_str())
-            .collect();
-        assert_eq!(
-            vals,
-            vec![
-                "2026-01-01-00",
-                "2026-01-01-01",
-                "2026-01-01-02",
-                "2026-01-01-03"
-            ]
-        );
-    }
-
-    #[test]
-    fn weeks_are_a_supported_unit() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "date".into());
-        p.insert("projection.dt.format".into(), "yyyy-MM-dd".into());
-        p.insert("projection.dt.range".into(), "2026-01-01,2026-01-15".into());
-        p.insert("projection.dt.interval".into(), "1".into());
-        p.insert("projection.dt.interval.unit".into(), "WEEKS".into());
-        let cfg = parse_projection(&p, &[key("dt")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("dt").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["2026-01-01", "2026-01-08", "2026-01-15"]);
-    }
-
     /// `MM` (months) and `mm` (minutes) differ only by case, so a
     /// replace-in-sequence translator mangles any pattern holding both.
     #[test]
@@ -1153,25 +914,6 @@ mod tests {
             "%Y-%m-%d %H:%M:%S"
         );
         assert_eq!(java_date_format_to_chrono("yyyyMM"), "%Y%m");
-    }
-
-    /// Stepping monthly from the 31st must not skip February.
-    #[test]
-    fn monthly_steps_clamp_into_short_months() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "date".into());
-        p.insert("projection.dt.format".into(), "yyyy-MM-dd".into());
-        p.insert("projection.dt.range".into(), "2026-01-31,2026-03-31".into());
-        p.insert("projection.dt.interval".into(), "1".into());
-        p.insert("projection.dt.interval.unit".into(), "MONTHS".into());
-        let cfg = parse_projection(&p, &[key("dt")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("dt").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["2026-01-31", "2026-02-28", "2026-03-28"]);
     }
 
     /// The shape 82 tables in the surveyed catalog actually declare:
@@ -1250,91 +992,372 @@ mod tests {
     }
 
     #[test]
-    fn a_location_template_is_refused_rather_than_ignored() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), "a".into());
-        p.insert(
-            "storage.location.template".into(),
-            "s3://raw/t/${dt}/".into(),
-        );
-        let err = parse_projection(&p, &[key("dt")]).unwrap_err();
-        assert!(err.to_string().contains("storage.location.template"), "{err}");
-    }
-
-    #[test]
-    fn zero_interval_is_refused() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.n.type".into(), "integer".into());
-        p.insert("projection.n.range".into(), "1,3".into());
-        p.insert("projection.n.interval".into(), "0".into());
-        let err = parse_projection(&p, &[key("n")]).unwrap_err();
-        assert!(err.to_string().contains("projection.n.interval"), "{err}");
-    }
-
-    #[test]
-    fn integer_interval_skips_values() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.n.type".into(), "integer".into());
-        p.insert("projection.n.range".into(), "1,5".into());
-        p.insert("projection.n.interval".into(), "2".into());
-        let cfg = parse_projection(&p, &[key("n")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("n").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["1", "3", "5"]);
-    }
-
-    #[test]
-    fn date_monthly_interval() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "date".into());
-        p.insert("projection.dt.range".into(), "2026-01-01,2026-03-01".into());
-        p.insert("projection.dt.interval".into(), "1".into());
-        p.insert("projection.dt.interval.unit".into(), "MONTHS".into());
-        let cfg = parse_projection(&p, &[key("dt")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
-            .iter()
-            .map(|e| e.values.get("dt").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["2026-01-01", "2026-02-01", "2026-03-01"]);
-    }
-
-    #[test]
-    fn range_without_a_comma_is_named() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.n.type".into(), "integer".into());
-        p.insert("projection.n.range".into(), "1-10".into());
-        let err = parse_projection(&p, &[key("n")]).unwrap_err();
-        assert!(err.to_string().contains("projection.n.range"), "{err}");
-    }
-
-    #[test]
     fn no_projection_properties_is_none_not_an_error() {
         let p = BTreeMap::new();
         assert!(parse_projection(&p, &[key("dt")]).unwrap().is_none());
     }
 
-    #[test]
-    fn enum_values_trim_whitespace() {
-        let mut p = BTreeMap::new();
-        p.insert("projection.enabled".into(), "true".into());
-        p.insert("projection.dt.type".into(), "enum".into());
-        p.insert("projection.dt.values".into(), " a , b ".into());
-        let cfg = parse_projection(&p, &[key("dt")]).unwrap().unwrap();
-        let entries = evaluate_projection(&cfg, "s3://raw/t", &[], &[], 10).unwrap();
-        let vals: Vec<_> = entries
+    fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
             .iter()
-            .map(|e| e.values.get("dt").unwrap().as_str())
-            .collect();
-        assert_eq!(vals, vec!["a", "b"]);
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    enum ProjWant {
+        Len(usize),
+        Locs(Vec<&'static str>),
+        /// Values of one column, in entry order.
+        Vals(&'static str, Vec<&'static str>),
+    }
+
+    /// Each row: label (the original test name), table properties, partition
+    /// keys, filters, expected output. The 2-3 digit-padded and enum paths
+    /// all go through `parse_projection` + `evaluate_projection`.
+    #[test]
+    fn evaluate_projection_table() {
+        use ProjWant::*;
+        let none: Vec<Expr> = vec![];
+        let rows: Vec<(
+            &str,
+            BTreeMap<String, String>,
+            Vec<&str>,
+            Vec<Expr>,
+            ProjWant,
+        )> = vec![
+            (
+                "enum_materializes_standard_layout",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.region.type", "enum"),
+                    ("projection.region.values", "eu,us"),
+                ]),
+                vec!["region"],
+                none.clone(),
+                Locs(vec!["s3://raw/t/region=eu/", "s3://raw/t/region=us/"]),
+            ),
+            (
+                "integer_range_and_digits_pad_the_path",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.n.type", "integer"),
+                    ("projection.n.range", "1,3"),
+                    ("projection.n.digits", "2"),
+                ]),
+                vec!["n"],
+                none.clone(),
+                Locs(vec![
+                    "s3://raw/t/n=01/",
+                    "s3://raw/t/n=02/",
+                    "s3://raw/t/n=03/",
+                ]),
+            ),
+            (
+                "date_range_materializes_each_day",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "date"),
+                    ("projection.dt.range", "2026-01-01,2026-01-03"),
+                    ("projection.dt.format", "yyyy-MM-dd"),
+                ]),
+                vec!["dt"],
+                none.clone(),
+                Vals("dt", vec!["2026-01-01", "2026-01-02", "2026-01-03"]),
+            ),
+            (
+                "month_precision_formats_round_trip",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.m.type", "date"),
+                    ("projection.m.format", "yyyyMM"),
+                    ("projection.m.range", "202601,202603"),
+                    ("projection.m.interval", "1"),
+                    ("projection.m.interval.unit", "MONTHS"),
+                ]),
+                vec!["m"],
+                none.clone(),
+                Vals("m", vec!["202601", "202602", "202603"]),
+            ),
+            (
+                "cartesian_product_of_two_axes",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", "a,b"),
+                    ("projection.region.type", "enum"),
+                    ("projection.region.values", "eu,us"),
+                ]),
+                vec!["dt", "region"],
+                none.clone(),
+                Len(4),
+            ),
+            (
+                "injected_in_list_materializes_each_literal",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.tenant.type", "injected"),
+                ]),
+                vec!["tenant"],
+                vec![col_expr("tenant").in_list(vec![lit("acme"), lit("globex")], false)],
+                Vals("tenant", vec!["acme", "globex"]),
+            ),
+            (
+                "sub_day_units_keep_their_time_of_day",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.ts.type", "date"),
+                    ("projection.ts.format", "yyyy-MM-dd-HH"),
+                    ("projection.ts.range", "2026-01-01-00,2026-01-01-03"),
+                    ("projection.ts.interval", "1"),
+                    ("projection.ts.interval.unit", "HOURS"),
+                ]),
+                vec!["ts"],
+                none.clone(),
+                Vals(
+                    "ts",
+                    vec![
+                        "2026-01-01-00",
+                        "2026-01-01-01",
+                        "2026-01-01-02",
+                        "2026-01-01-03",
+                    ],
+                ),
+            ),
+            (
+                "weeks_are_a_supported_unit",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "date"),
+                    ("projection.dt.format", "yyyy-MM-dd"),
+                    ("projection.dt.range", "2026-01-01,2026-01-15"),
+                    ("projection.dt.interval", "1"),
+                    ("projection.dt.interval.unit", "WEEKS"),
+                ]),
+                vec!["dt"],
+                none.clone(),
+                Vals("dt", vec!["2026-01-01", "2026-01-08", "2026-01-15"]),
+            ),
+            // Stepping monthly from the 31st must not skip February.
+            (
+                "monthly_steps_clamp_into_short_months",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "date"),
+                    ("projection.dt.format", "yyyy-MM-dd"),
+                    ("projection.dt.range", "2026-01-31,2026-03-31"),
+                    ("projection.dt.interval", "1"),
+                    ("projection.dt.interval.unit", "MONTHS"),
+                ]),
+                vec!["dt"],
+                none.clone(),
+                Vals("dt", vec!["2026-01-31", "2026-02-28", "2026-03-28"]),
+            ),
+            (
+                "integer_interval_skips_values",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.n.type", "integer"),
+                    ("projection.n.range", "1,5"),
+                    ("projection.n.interval", "2"),
+                ]),
+                vec!["n"],
+                none.clone(),
+                Vals("n", vec!["1", "3", "5"]),
+            ),
+            (
+                "date_monthly_interval",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "date"),
+                    ("projection.dt.range", "2026-01-01,2026-03-01"),
+                    ("projection.dt.interval", "1"),
+                    ("projection.dt.interval.unit", "MONTHS"),
+                ]),
+                vec!["dt"],
+                none.clone(),
+                Vals("dt", vec!["2026-01-01", "2026-02-01", "2026-03-01"]),
+            ),
+            (
+                "enum_values_trim_whitespace",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", " a , b "),
+                ]),
+                vec!["dt"],
+                none.clone(),
+                Vals("dt", vec!["a", "b"]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, p, keys, filters, want) in rows {
+            let keys: Vec<GlueColumn> = keys.into_iter().map(key).collect();
+            let cfg = parse_projection(&p, &keys).unwrap().unwrap();
+            let entries = evaluate_projection(&cfg, "s3://raw/t", &filters, &[], 10).unwrap();
+            match want {
+                Len(n) => {
+                    if entries.len() != n {
+                        failures.push(format!("{label}: len {} != {n}", entries.len()));
+                    }
+                }
+                Locs(want) => {
+                    let got: Vec<_> = entries.iter().map(|e| e.location.as_str()).collect();
+                    if got != want {
+                        failures.push(format!("{label}: {got:?} != {want:?}"));
+                    }
+                }
+                Vals(col, want) => {
+                    let got: Vec<_> = entries
+                        .iter()
+                        .map(|e| e.values.get(col).unwrap().as_str())
+                        .collect();
+                    if got != want {
+                        failures.push(format!("{label}: {got:?} != {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn parse_projection_rejects() {
+        // (label, properties, partition keys, text the error must name)
+        let rows: Vec<(&str, BTreeMap<String, String>, Vec<&str>, &str)> = vec![
+            (
+                "unknown_projection_key_is_named",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", "a,b"),
+                    ("projection.dt.bogus", "x"),
+                ]),
+                vec!["dt"],
+                "projection.dt.bogus",
+            ),
+            (
+                "malformed_type_is_named",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "banana"),
+                ]),
+                vec!["dt"],
+                "projection.dt.type",
+            ),
+            (
+                "enabled_true_requires_a_type_on_every_partition_key",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", "a"),
+                ]),
+                vec!["dt", "region"],
+                "projection.region.type",
+            ),
+            (
+                "projected_column_must_be_a_declared_partition_key",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.nope.type", "enum"),
+                    ("projection.nope.values", "a"),
+                ]),
+                vec!["dt"],
+                "projection.nope.type",
+            ),
+            (
+                "inverted_integer_range_is_named",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.n.type", "integer"),
+                    ("projection.n.range", "10,1"),
+                ]),
+                vec!["n"],
+                "projection.n.range",
+            ),
+            (
+                "empty_enum_values_are_named",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", " , , "),
+                ]),
+                vec!["dt"],
+                "projection.dt.values",
+            ),
+            (
+                "projection_properties_require_enabled",
+                props(&[
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", "a"),
+                ]),
+                vec!["dt"],
+                "projection.enabled",
+            ),
+            (
+                "enabled_must_be_true_or_false",
+                props(&[
+                    ("projection.enabled", "maybe"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", "a"),
+                ]),
+                vec!["dt"],
+                "projection.enabled",
+            ),
+            (
+                "unknown_interval_unit_is_named",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "date"),
+                    ("projection.dt.range", "2026-01-01,2026-01-03"),
+                    ("projection.dt.interval.unit", "FORTNIGHTS"),
+                ]),
+                vec!["dt"],
+                "projection.dt.interval.unit",
+            ),
+            (
+                "a_location_template_is_refused_rather_than_ignored",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.dt.type", "enum"),
+                    ("projection.dt.values", "a"),
+                    ("storage.location.template", "s3://raw/t/${dt}/"),
+                ]),
+                vec!["dt"],
+                "storage.location.template",
+            ),
+            (
+                "zero_interval_is_refused",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.n.type", "integer"),
+                    ("projection.n.range", "1,3"),
+                    ("projection.n.interval", "0"),
+                ]),
+                vec!["n"],
+                "projection.n.interval",
+            ),
+            (
+                "range_without_a_comma_is_named",
+                props(&[
+                    ("projection.enabled", "true"),
+                    ("projection.n.type", "integer"),
+                    ("projection.n.range", "1-10"),
+                ]),
+                vec!["n"],
+                "projection.n.range",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, p, keys, needle) in rows {
+            let keys: Vec<GlueColumn> = keys.into_iter().map(key).collect();
+            match parse_projection(&p, &keys) {
+                Ok(_) => failures.push(format!("{label}: expected an error")),
+                Err(e) if !e.to_string().contains(needle) => {
+                    failures.push(format!("{label}: `{e}` does not name {needle}"))
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

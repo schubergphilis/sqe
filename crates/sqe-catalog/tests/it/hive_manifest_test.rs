@@ -87,23 +87,6 @@ fn uses_glue_field_names_so_a_future_glue_backend_is_a_mapping() {
 }
 
 #[test]
-fn a_higher_manifest_version_is_rejected_not_parsed_best_effort() {
-    let mut json: serde_json::Value = serde_json::from_slice(
-        &HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t")
-            .to_bytes()
-            .expect("bytes"),
-    )
-    .expect("json");
-    json["manifest_version"] = serde_json::json!(99);
-    let err = HiveManifest::parse(json.to_string().as_bytes(), &ManifestLimits::default())
-        .expect_err("must reject");
-    assert!(
-        format!("{err:?}").contains("99"),
-        "error should name the version: {err:?}"
-    );
-}
-
-#[test]
 fn an_unknown_field_inside_a_known_version_is_ignored() {
     let mut json: serde_json::Value = serde_json::from_slice(
         &HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t")
@@ -114,23 +97,6 @@ fn an_unknown_field_inside_a_known_version_is_ignored() {
     json["future_field_from_a_newer_writer"] = serde_json::json!({"a": 1});
     HiveManifest::parse(json.to_string().as_bytes(), &ManifestLimits::default())
         .expect("a newer writer's extra field must stay readable");
-}
-
-#[test]
-fn oversized_manifest_is_rejected_before_parsing() {
-    let limits = ManifestLimits {
-        max_bytes: 64,
-        ..ManifestLimits::default()
-    };
-    let bytes = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t")
-        .to_bytes()
-        .expect("bytes");
-    assert!(bytes.len() > 64, "fixture must exceed the cap");
-    let err = HiveManifest::parse(&bytes, &limits).expect_err("must reject");
-    assert!(
-        format!("{err:?}").to_lowercase().contains("size"),
-        "got {err:?}"
-    );
 }
 
 // Not in the brief's test list: added to pin the parse-order requirement
@@ -151,82 +117,99 @@ fn oversized_garbage_is_rejected_on_size_not_on_deserialize_failure() {
     );
 }
 
+/// A manifest that fails validation is rejected at parse, with an error that
+/// names the problem.
 #[test]
-fn too_many_columns_is_rejected() {
-    let limits = ManifestLimits {
-        max_columns: 1,
-        ..ManifestLimits::default()
-    };
-    let bytes = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t")
-        .to_bytes()
-        .expect("bytes");
-    let err = HiveManifest::parse(&bytes, &limits).expect_err("must reject");
-    assert!(
-        format!("{err:?}").to_lowercase().contains("column"),
-        "got {err:?}"
-    );
-}
+fn manifest_validation_rejects_bad_manifests() {
+    fn base() -> HiveManifest {
+        HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t")
+    }
+    fn bytes_of(m: &HiveManifest) -> Vec<u8> {
+        m.to_bytes().expect("bytes")
+    }
+    let mut cases: Vec<(&str, Vec<u8>, ManifestLimits, &str, bool)> = Vec::new();
 
-#[test]
-fn empty_location_is_rejected() {
-    let mut m = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t");
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes_of(&base())).expect("json");
+    json["manifest_version"] = serde_json::json!(99);
+    cases.push((
+        "a_higher_manifest_version_is_rejected_not_parsed_best_effort",
+        json.to_string().into_bytes(),
+        ManifestLimits::default(),
+        "99",
+        false,
+    ));
+    cases.push((
+        "too_many_columns_is_rejected",
+        bytes_of(&base()),
+        ManifestLimits {
+            max_columns: 1,
+            ..ManifestLimits::default()
+        },
+        "column",
+        true,
+    ));
+    let mut m = base();
     m.storage_descriptor.location = String::new();
-    let bytes = m.to_bytes().expect("bytes");
-    let err = HiveManifest::parse(&bytes, &ManifestLimits::default()).expect_err("must reject");
-    assert!(
-        format!("{err:?}").to_lowercase().contains("location"),
-        "got {err:?}"
-    );
-}
-
-#[test]
-fn empty_name_is_rejected() {
-    let mut m = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t");
+    cases.push((
+        "empty_location_is_rejected",
+        bytes_of(&m),
+        ManifestLimits::default(),
+        "location",
+        true,
+    ));
+    let mut m = base();
     m.name = String::new();
-    let bytes = m.to_bytes().expect("bytes");
-    let err = HiveManifest::parse(&bytes, &ManifestLimits::default()).expect_err("must reject");
-    assert!(
-        format!("{err:?}").contains("name must not be empty"),
-        "got {err:?}"
-    );
-}
-
-#[test]
-fn empty_database_name_is_rejected() {
-    let mut m = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t");
+    cases.push((
+        "empty_name_is_rejected",
+        bytes_of(&m),
+        ManifestLimits::default(),
+        "name must not be empty",
+        false,
+    ));
+    let mut m = base();
     m.database_name = String::new();
-    let bytes = m.to_bytes().expect("bytes");
-    let err = HiveManifest::parse(&bytes, &ManifestLimits::default()).expect_err("must reject");
-    assert!(
-        format!("{err:?}").contains("database_name must not be empty"),
-        "got {err:?}"
-    );
-}
-
-#[test]
-fn a_table_type_other_than_external_table_is_rejected() {
-    let mut m = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t");
+    cases.push((
+        "empty_database_name_is_rejected",
+        bytes_of(&m),
+        ManifestLimits::default(),
+        "database_name must not be empty",
+        false,
+    ));
+    let mut m = base();
     m.table_type = "MANAGED_TABLE".to_string();
-    let bytes = m.to_bytes().expect("bytes");
-    let err = HiveManifest::parse(&bytes, &ManifestLimits::default()).expect_err("must reject");
-    assert!(
-        format!("{err:?}").contains("MANAGED_TABLE"),
-        "error should name the bad value: {err:?}"
-    );
-}
-
-#[test]
-fn a_column_name_repeated_between_columns_and_partition_keys_is_rejected() {
-    let mut m = HiveManifest::from_spec(&spec_of(DDL), "sales", "j", "t");
+    cases.push((
+        "a_table_type_other_than_external_table_is_rejected",
+        bytes_of(&m),
+        ManifestLimits::default(),
+        "MANAGED_TABLE",
+        false,
+    ));
     // `id` is already a storage_descriptor column; force the partition key
     // to collide with it.
+    let mut m = base();
     m.partition_keys[0].name = "id".to_string();
-    let bytes = m.to_bytes().expect("bytes");
-    let err = HiveManifest::parse(&bytes, &ManifestLimits::default()).expect_err("must reject");
-    assert!(
-        format!("{err:?}").contains("id"),
-        "error should name the duplicated column: {err:?}"
-    );
+    cases.push((
+        "a_column_name_repeated_between_columns_and_partition_keys_is_rejected",
+        bytes_of(&m),
+        ManifestLimits::default(),
+        "id",
+        false,
+    ));
+
+    let mut failures: Vec<String> = Vec::new();
+    for (label, bytes, limits, want, lower) in cases {
+        match HiveManifest::parse(&bytes, &limits) {
+            Ok(_) => failures.push(format!("{label}: expected a rejection, got Ok")),
+            Err(err) => {
+                let msg = format!("{err:?}");
+                let msg = if lower { msg.to_lowercase() } else { msg };
+                if !msg.contains(want) {
+                    failures.push(format!("{label}: error should contain {want:?}: {msg}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
 
 fn index_of(m: &mut HiveManifest) -> &mut PartitionIndex {

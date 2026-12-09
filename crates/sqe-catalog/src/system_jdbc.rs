@@ -790,22 +790,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_types_table_schema() {
-        let table = build_types_table().unwrap();
-        let schema = table.schema();
-        assert_eq!(schema.field(0).name(), "type_name");
-        assert_eq!(schema.field(1).name(), "data_type");
-        assert!(schema.fields().len() >= 18);
-    }
-
-    #[test]
-    fn test_catalogs_table() {
-        let table = build_catalogs_table(&["my_warehouse".to_string()]).unwrap();
-        let schema = table.schema();
-        assert_eq!(schema.field(0).name(), "table_cat");
-    }
-
-    #[test]
     fn catalogs_table_lists_every_reachable_catalog() {
         // The catalogs table emits one row per reachable catalog name, in the
         // order given (primary/default first). Dedup of entries happens in
@@ -846,70 +830,21 @@ mod tests {
         assert_eq!(names.len(), read_by_driver.len());
     }
 
+    /// `build_types_table` schema: exactly 18 columns, named per the JDBC spec.
     #[test]
-    fn test_iceberg_type_to_jdbc_string() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::String));
-        assert_eq!(code, 12);
-        assert_eq!(name, "varchar");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_long() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Long));
-        assert_eq!(code, -5);
-        assert_eq!(name, "bigint");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_boolean() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Boolean));
-        assert_eq!(code, 16);
-        assert_eq!(name, "boolean");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_timestamp() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Timestamp));
-        assert_eq!(code, 93);
-        assert_eq!(name, "timestamp");
-    }
-
-    // -------------------------------------------------------------------------
-    // build_types_table — row count, JDBC codes, schema column count
-    // -------------------------------------------------------------------------
-
-    /// `build_types_table` must build successfully and contain the correct schema.
-    #[test]
-    fn test_types_table_has_12_rows() {
-        let table = build_types_table().unwrap();
-        // The schema has 18 columns as documented in the implementation.
-        assert_eq!(table.schema().fields().len(), 18);
-        // Verify the first two column names as a basic sanity check.
-        let schema = table.schema();
-        assert_eq!(schema.field(0).name(), "type_name");
-        assert_eq!(schema.field(1).name(), "data_type");
-    }
-
-    /// `build_types_table` schema must have exactly 18 columns.
-    #[test]
-    fn test_types_table_schema_column_count() {
-        let table = build_types_table().unwrap();
-        assert_eq!(
-            table.schema().fields().len(),
-            18,
-            "types table should have exactly 18 columns"
-        );
-    }
-
-    /// `build_types_table` schema column names must match the JDBC spec.
-    #[test]
-    fn test_types_table_schema_column_names() {
+    fn types_table_schema() {
+        let mut failures: Vec<String> = Vec::new();
         let table = build_types_table().unwrap();
         let schema = table.schema();
+        // test_types_table_has_12_rows, test_types_table_schema_column_count
+        // and test_types_table_schema (>= 18) all hold under == 18.
+        if schema.fields().len() != 18 {
+            failures.push(format!(
+                "types table should have exactly 18 columns, got {}",
+                schema.fields().len()
+            ));
+        }
+        // test_types_table_schema_column_names
         let expected_names = [
             "type_name",
             "data_type",
@@ -931,158 +866,165 @@ mod tests {
             "num_prec_radix",
         ];
         for (i, name) in expected_names.iter().enumerate() {
-            assert_eq!(schema.field(i).name(), *name, "column {i} name mismatch");
+            if i >= schema.fields().len() || schema.field(i).name() != name {
+                failures.push(format!("column {i} name mismatch, want {name}"));
+            }
         }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 
-    // -------------------------------------------------------------------------
-    // build_catalogs_table — single row, correct value, schema column count
-    // -------------------------------------------------------------------------
-
-    /// `build_catalogs_table` schema must have exactly 1 column named `table_cat`.
+    /// `build_catalogs_table`: one `table_cat` column, builds for any warehouse name.
     #[test]
-    fn test_catalogs_table_schema_column_count() {
+    fn catalogs_table_builds() {
+        let mut failures: Vec<String> = Vec::new();
+        // test_catalogs_table, test_catalogs_table_schema_column_count
         let table = build_catalogs_table(&["my_warehouse".to_string()]).unwrap();
-        assert_eq!(
-            table.schema().fields().len(),
-            1,
-            "catalogs table should have exactly 1 column"
-        );
-        assert_eq!(table.schema().field(0).name(), "table_cat");
-    }
-
-    /// `build_catalogs_table` must build without error for an arbitrary warehouse name.
-    #[test]
-    fn test_catalogs_table_builds_for_any_warehouse_name() {
-        for name in &["warehouse1", "my-wh", "", "üñîcödé-wh"] {
-            let result = build_catalogs_table(&[name.to_string()]);
-            assert!(
-                result.is_ok(),
-                "build_catalogs_table should succeed for warehouse name '{name}'"
-            );
+        let schema = table.schema();
+        if schema.fields().len() != 1 {
+            failures.push("catalogs table should have exactly 1 column".to_string());
         }
+        if schema.field(0).name() != "table_cat" {
+            failures.push("column 0 should be table_cat".to_string());
+        }
+        // test_catalogs_table_builds_for_any_warehouse_name
+        for name in &["warehouse1", "my-wh", "", "üñîcödé-wh"] {
+            if build_catalogs_table(&[name.to_string()]).is_err() {
+                failures.push(format!("build fails for warehouse name '{name}'"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 
-    // -------------------------------------------------------------------------
-    // iceberg_type_to_jdbc — exhaustive primitive type coverage
-    // -------------------------------------------------------------------------
-
+    /// `iceberg_type_to_jdbc`: every primitive maps to its JDBC code and name;
+    /// complex (non-primitive) types fall back to `varchar` so JDBC clients
+    /// always receive a usable type name.
     #[test]
-    fn test_iceberg_type_to_jdbc_int() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Int));
-        assert_eq!(code, 4, "Int should map to JDBC INTEGER (4)");
-        assert_eq!(name, "integer");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_float() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Float));
-        assert_eq!(code, 7, "Float should map to JDBC REAL (7)");
-        assert_eq!(name, "real");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_double() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Double));
-        assert_eq!(code, 8, "Double should map to JDBC DOUBLE (8)");
-        assert_eq!(name, "double");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_decimal() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Decimal {
-            precision: 38,
-            scale: 10,
-        }));
-        assert_eq!(code, 3, "Decimal should map to JDBC DECIMAL (3)");
-        assert_eq!(name, "decimal");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_date() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Date));
-        assert_eq!(code, 91, "Date should map to JDBC DATE (91)");
-        assert_eq!(name, "date");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_time() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Time));
-        assert_eq!(code, 92, "Time should map to JDBC TIME (92)");
-        assert_eq!(name, "time");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_timestamptz() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Timestamptz));
-        assert_eq!(code, 93, "Timestamptz should map to JDBC TIMESTAMP (93)");
-        assert_eq!(name, "timestamp with time zone");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_timestamp_ns() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::TimestampNs));
-        assert_eq!(code, 93, "TimestampNs should map to JDBC TIMESTAMP (93)");
-        assert_eq!(name, "timestamp");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_timestamptz_ns() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::TimestamptzNs));
-        assert_eq!(code, 93);
-        assert_eq!(name, "timestamp with time zone");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_uuid() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Uuid));
-        assert_eq!(code, 12, "UUID should map to JDBC VARCHAR (12)");
-        assert_eq!(name, "varchar");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_fixed() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Fixed(16)));
-        assert_eq!(code, -3, "Fixed should map to JDBC VARBINARY (-3)");
-        assert_eq!(name, "varbinary");
-    }
-
-    #[test]
-    fn test_iceberg_type_to_jdbc_binary() {
-        use iceberg::spec::{PrimitiveType, Type};
-        let (code, name) = iceberg_type_to_jdbc(&Type::Primitive(PrimitiveType::Binary));
-        assert_eq!(code, -3, "Binary should map to JDBC VARBINARY (-3)");
-        assert_eq!(name, "varbinary");
-    }
-
-    /// Complex (non-primitive) Iceberg types (e.g. struct, list, map) must fall
-    /// back to `varchar` so that JDBC clients always receive a usable type name.
-    #[test]
-    fn test_iceberg_type_to_jdbc_complex_falls_back_to_varchar() {
+    fn iceberg_type_to_jdbc_maps_every_primitive() {
         use iceberg::spec::{ListType, NestedField, PrimitiveType, Type};
         use std::sync::Arc;
-        // Build a List<string> type as a representative complex type
-        let inner_field = Arc::new(NestedField::required(
-            1,
-            "element",
-            Type::Primitive(PrimitiveType::String),
-        ));
         let list_type = Type::List(ListType {
-            element_field: inner_field,
+            element_field: Arc::new(NestedField::required(
+                1,
+                "element",
+                Type::Primitive(PrimitiveType::String),
+            )),
         });
-        let (code, name) = iceberg_type_to_jdbc(&list_type);
-        assert_eq!(code, 12, "Complex types should fall back to VARCHAR (12)");
-        assert_eq!(name, "varchar");
+        let cases: Vec<(&str, Type, i32, &str)> = vec![
+            (
+                "test_iceberg_type_to_jdbc_string",
+                Type::Primitive(PrimitiveType::String),
+                12,
+                "varchar",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_long",
+                Type::Primitive(PrimitiveType::Long),
+                -5,
+                "bigint",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_boolean",
+                Type::Primitive(PrimitiveType::Boolean),
+                16,
+                "boolean",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_timestamp",
+                Type::Primitive(PrimitiveType::Timestamp),
+                93,
+                "timestamp",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_int",
+                Type::Primitive(PrimitiveType::Int),
+                4,
+                "integer",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_float",
+                Type::Primitive(PrimitiveType::Float),
+                7,
+                "real",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_double",
+                Type::Primitive(PrimitiveType::Double),
+                8,
+                "double",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_decimal",
+                Type::Primitive(PrimitiveType::Decimal {
+                    precision: 38,
+                    scale: 10,
+                }),
+                3,
+                "decimal",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_date",
+                Type::Primitive(PrimitiveType::Date),
+                91,
+                "date",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_time",
+                Type::Primitive(PrimitiveType::Time),
+                92,
+                "time",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_timestamptz",
+                Type::Primitive(PrimitiveType::Timestamptz),
+                93,
+                "timestamp with time zone",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_timestamp_ns",
+                Type::Primitive(PrimitiveType::TimestampNs),
+                93,
+                "timestamp",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_timestamptz_ns",
+                Type::Primitive(PrimitiveType::TimestamptzNs),
+                93,
+                "timestamp with time zone",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_uuid",
+                Type::Primitive(PrimitiveType::Uuid),
+                12,
+                "varchar",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_fixed",
+                Type::Primitive(PrimitiveType::Fixed(16)),
+                -3,
+                "varbinary",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_binary",
+                Type::Primitive(PrimitiveType::Binary),
+                -3,
+                "varbinary",
+            ),
+            (
+                "test_iceberg_type_to_jdbc_complex_falls_back_to_varchar",
+                list_type,
+                12,
+                "varchar",
+            ),
+        ];
+        let mut failures: Vec<String> = Vec::new();
+        for (label, ty, want_code, want_name) in cases {
+            let (code, name) = iceberg_type_to_jdbc(&ty);
+            if code != want_code || name != want_name {
+                failures.push(format!(
+                    "{label}: got ({code}, {name:?}), want ({want_code}, {want_name:?})"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 }

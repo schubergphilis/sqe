@@ -135,19 +135,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_from_becomes_plain_trim() {
-        assert_eq!(
-            rewrite_trim_both_from("SELECT trim(BOTH FROM tag.name) FROM t"),
-            "SELECT TRIM(tag.name) FROM t"
-        );
-    }
-
-    #[test]
-    fn leading_and_trailing_map_to_ltrim_rtrim() {
-        assert_eq!(
-            rewrite_trim_both_from("SELECT TRIM(LEADING FROM x), trim( trailing   from y) FROM t"),
-            "SELECT LTRIM(x), RTRIM(y) FROM t"
-        );
+    fn rewrite_trim_exact_table() {
+        let cases = [
+            (
+                "both_from_becomes_plain_trim",
+                "SELECT trim(BOTH FROM tag.name) FROM t",
+                "SELECT TRIM(tag.name) FROM t",
+            ),
+            (
+                "leading_and_trailing_map_to_ltrim_rtrim",
+                "SELECT TRIM(LEADING FROM x), trim( trailing   from y) FROM t",
+                "SELECT LTRIM(x), RTRIM(y) FROM t",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = rewrite_trim_both_from(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

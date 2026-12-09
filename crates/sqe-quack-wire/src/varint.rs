@@ -78,34 +78,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unsigned_encodes_zero_as_single_zero_byte() {
-        let mut buf = Vec::new();
-        encode_unsigned(0, &mut buf);
-        assert_eq!(buf, &[0x00]);
-    }
-
-    #[test]
-    fn unsigned_encodes_single_byte_for_values_below_128() {
-        let mut buf = Vec::new();
-        encode_unsigned(0x7F, &mut buf);
-        assert_eq!(buf, &[0x7F]);
-    }
-
-    #[test]
-    fn unsigned_encodes_128_as_two_bytes() {
-        let mut buf = Vec::new();
-        encode_unsigned(128, &mut buf);
-        assert_eq!(buf, &[0x80, 0x01]);
-    }
-
-    #[test]
-    fn unsigned_encodes_u64_max_as_ten_bytes() {
-        let mut buf = Vec::new();
-        encode_unsigned(u64::MAX, &mut buf);
-        assert_eq!(
-            buf,
-            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
-        );
+    fn unsigned_encode_table() {
+        // (label, value, expected bytes)
+        let cases: [(&str, u64, &[u8]); 4] = [
+            ("unsigned_encodes_zero_as_single_zero_byte", 0, &[0x00]),
+            (
+                "unsigned_encodes_single_byte_for_values_below_128",
+                0x7F,
+                &[0x7F],
+            ),
+            ("unsigned_encodes_128_as_two_bytes", 128, &[0x80, 0x01]),
+            (
+                "unsigned_encodes_u64_max_as_ten_bytes",
+                u64::MAX,
+                &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, value, want) in cases {
+            let mut buf = Vec::new();
+            encode_unsigned(value, &mut buf);
+            if buf != want {
+                failures.push(format!("{label}: got {buf:02X?}, want {want:02X?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -120,48 +117,62 @@ mod tests {
     }
 
     #[test]
-    fn decode_unsigned_reports_eof_when_continuation_unterminated() {
-        let buf = [0x80u8, 0x80, 0x80]; // continuation bits but no terminator
-        let err = decode_unsigned(&buf).unwrap_err();
-        assert!(matches!(err, crate::WireError::UnexpectedEof));
+    fn decode_unsigned_error_table() {
+        // (label, input, predicate on the error)
+        type Check = fn(&crate::WireError) -> bool;
+        let cases: [(&str, &[u8], Check); 2] = [
+            (
+                // continuation bits but no terminator
+                "decode_unsigned_reports_eof_when_continuation_unterminated",
+                &[0x80, 0x80, 0x80],
+                |e| matches!(e, crate::WireError::UnexpectedEof),
+            ),
+            (
+                "decode_unsigned_reports_overflow_at_eleven_bytes",
+                &[0xFF; 11],
+                |e| matches!(e, crate::WireError::VarintOverflow),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, buf, is_expected) in cases {
+            match decode_unsigned(buf) {
+                Ok(v) => failures.push(format!("{label}: decoded {v:?}")),
+                Err(e) if !is_expected(&e) => failures.push(format!("{label}: wrong error {e:?}")),
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn decode_unsigned_reports_overflow_at_eleven_bytes() {
-        let buf = [0xFFu8; 11];
-        let err = decode_unsigned(&buf).unwrap_err();
-        assert!(matches!(err, crate::WireError::VarintOverflow));
-    }
-
-    #[test]
-    fn signed_encodes_zero_as_single_zero_byte() {
-        let mut buf = Vec::new();
-        encode_signed(0, &mut buf);
-        assert_eq!(buf, &[0x00]);
-    }
-
-    #[test]
-    fn signed_encodes_minus_one_as_single_seven_f() {
-        // -1 fits in one byte: low 7 bits all set, sign-extend matches.
-        let mut buf = Vec::new();
-        encode_signed(-1, &mut buf);
-        assert_eq!(buf, &[0x7F]);
-    }
-
-    #[test]
-    fn signed_encodes_sixty_four_with_continuation() {
-        // 64 has bit 6 set, would look negative without a continuation byte.
-        let mut buf = Vec::new();
-        encode_signed(64, &mut buf);
-        assert_eq!(buf, &[0xC0, 0x00]);
-    }
-
-    #[test]
-    fn signed_encodes_minus_sixty_four_as_single_byte() {
-        // -64 = 0b1000000 truncated to 7 bits = 0x40, sign-extends to -1.
-        let mut buf = Vec::new();
-        encode_signed(-64, &mut buf);
-        assert_eq!(buf, &[0x40]);
+    fn signed_encode_table() {
+        // (label, value, expected bytes)
+        let cases: [(&str, i64, &[u8]); 4] = [
+            ("signed_encodes_zero_as_single_zero_byte", 0, &[0x00]),
+            // -1 fits in one byte: low 7 bits all set, sign-extend matches.
+            ("signed_encodes_minus_one_as_single_seven_f", -1, &[0x7F]),
+            // 64 has bit 6 set, would look negative without a continuation byte.
+            (
+                "signed_encodes_sixty_four_with_continuation",
+                64,
+                &[0xC0, 0x00],
+            ),
+            // -64 = 0b1000000 truncated to 7 bits = 0x40, sign-extends to -1.
+            (
+                "signed_encodes_minus_sixty_four_as_single_byte",
+                -64,
+                &[0x40],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, value, want) in cases {
+            let mut buf = Vec::new();
+            encode_signed(value, &mut buf);
+            if buf != want {
+                failures.push(format!("{label}: got {buf:02X?}, want {want:02X?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

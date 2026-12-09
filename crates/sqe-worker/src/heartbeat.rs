@@ -265,22 +265,47 @@ mod tests {
         )
     }
 
+    /// Heartbeating a non-existent coordinator should return an error
+    /// (connection refused), not panic, and leave the channel cache empty.
     #[tokio::test]
-    async fn heartbeat_to_unreachable_coordinator_returns_error() {
-        // Attempting to heartbeat a non-existent coordinator should return an
-        // error (connection refused), not panic.
-        let mut cached: Option<Channel> = None;
-        let result = send_heartbeat(
-            "http://127.0.0.1:19999",
-            &hello(),
-            "",
+    async fn heartbeat_unreachable_table() {
+        // The config the bootstrap path actually builds.
+        let tls = sqe_core::tls::tonic_client(
+            &sqe_core::config::TlsConfig {
+                ca_file: format!(
+                    "{}/../sqe-core/tests/fixtures/tls/ca.crt",
+                    env!("CARGO_MANIFEST_DIR")
+                ),
+                ..Default::default()
+            },
             None,
-            None,
-            &mut cached,
         )
-        .await;
-        assert!(result.is_err());
-        assert!(cached.is_none(), "failed connect should leave cache empty");
+        .unwrap();
+        // (label, coordinator URL, supplied client TLS)
+        let cases = [
+            (
+                "heartbeat_to_unreachable_coordinator_returns_error",
+                "http://127.0.0.1:19999",
+                None,
+            ),
+            (
+                "heartbeat_uses_the_supplied_client_tls",
+                "https://127.0.0.1:19999",
+                Some(&tls),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, url, client_tls) in cases {
+            let mut cached: Option<Channel> = None;
+            let result = send_heartbeat(url, &hello(), "", client_tls, None, &mut cached).await;
+            if result.is_ok() {
+                failures.push(format!("{label}: nothing listens on 19999, want Err"));
+            }
+            if cached.is_some() {
+                failures.push(format!("{label}: failed connect should leave cache empty"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
@@ -313,65 +338,37 @@ mod tests {
         );
     }
 
+    /// The background task should be spawnable even when the coordinator is
+    /// unreachable, with or without a shared secret; it simply logs warnings
+    /// and retries.
     #[tokio::test]
-    async fn heartbeat_uses_the_supplied_client_tls() {
-        // Same as above but with the config the bootstrap path actually builds.
-        let tls = sqe_core::tls::tonic_client(
-            &sqe_core::config::TlsConfig {
-                ca_file: format!(
-                    "{}/../sqe-core/tests/fixtures/tls/ca.crt",
-                    env!("CARGO_MANIFEST_DIR")
-                ),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-        let mut cached: Option<Channel> = None;
-        let result = send_heartbeat(
-            "https://127.0.0.1:19999",
-            &hello(),
-            "",
-            Some(&tls),
-            None,
-            &mut cached,
-        )
-        .await;
-        assert!(result.is_err(), "nothing listens on port 19999");
-        assert!(cached.is_none(), "failed connect should leave cache empty");
-    }
-
-    #[tokio::test]
-    async fn start_heartbeat_task_does_not_panic() {
-        // The background task should be spawnable even when the coordinator
-        // is unreachable, it simply logs warnings and retries.
-        let handle = start_heartbeat_task(
-            "http://127.0.0.1:19999".to_string(),
-            "http://127.0.0.1:50052".to_string(),
-            Duration::from_millis(50),
-            String::new(),
-            None,
-            None,
-            WorkerStatus::new(),
-        );
-        // Give it a moment to run a couple of iterations.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn start_heartbeat_task_with_secret_does_not_panic() {
-        let handle = start_heartbeat_task(
-            "http://127.0.0.1:19999".to_string(),
-            "http://127.0.0.1:50052".to_string(),
-            Duration::from_millis(50),
-            "shared-secret".to_string(),
-            None,
-            None,
-            WorkerStatus::new(),
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        handle.abort();
+    async fn start_heartbeat_task_secret_table() {
+        // (label, worker secret)
+        let cases = [
+            ("start_heartbeat_task_does_not_panic", ""),
+            (
+                "start_heartbeat_task_with_secret_does_not_panic",
+                "shared-secret",
+            ),
+        ];
+        for (label, secret) in cases {
+            let handle = start_heartbeat_task(
+                "http://127.0.0.1:19999".to_string(),
+                "http://127.0.0.1:50052".to_string(),
+                Duration::from_millis(50),
+                secret.to_string(),
+                None,
+                None,
+                WorkerStatus::new(),
+            );
+            // Give it a moment to run a couple of iterations.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                !handle.is_finished(),
+                "{label}: the heartbeat task must keep running"
+            );
+            handle.abort();
+        }
     }
 
     #[test]

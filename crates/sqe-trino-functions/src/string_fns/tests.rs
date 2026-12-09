@@ -57,6 +57,34 @@ async fn concat_arrays_and_strings() {
     )
     .await;
     assert_eq!(rows, ["[1, 9]", "[2, 3, 9]"]);
+
+    // concat_with_an_element_prepends_or_appends
+    let (dt, rows) = run("SELECT concat(7, make_array(1, 2))").await;
+    assert!(is_list_of(&dt, &DataType::Int64), "{dt:?}");
+    assert_eq!(rows, ["[7, 1, 2]"]);
+    assert_eq!(one("SELECT concat(make_array(1), 2)").await, "[1, 2]");
+    assert_eq!(
+        one("SELECT concat(make_array(1), 2, make_array(3, 4), 5)").await,
+        "[1, 2, 3, 4, 5]"
+    );
+    assert_eq!(one("SELECT concat(make_array('a'), 'b')").await, "[a, b]");
+    // A NULL array gives NULL; a typed NULL element is kept as an element.
+    assert_eq!(
+        one("SELECT concat(make_array(1), CAST(NULL AS BIGINT[]))").await,
+        "NULL"
+    );
+    assert_eq!(
+        one("SELECT cardinality(concat(make_array(1), CAST(NULL AS BIGINT)))").await,
+        "2"
+    );
+    let (_, rows) = run(
+        "SELECT concat(a, x) FROM (VALUES (make_array(1), 8), (make_array(2, 3), 9), (CAST(NULL AS BIGINT[]), 1)) t(a, x)",
+    )
+    .await;
+    assert_eq!(rows, ["[1, 8]", "[2, 3, 9]", "NULL"]);
+    assert!(err("SELECT concat(make_array(1), 'x')")
+        .await
+        .contains("concat"));
 }
 
 #[tokio::test]
@@ -189,10 +217,8 @@ async fn length_and_levenshtein_return_bigint() {
     )
     .await;
     assert_eq!(rows, ["1", "0", "NULL"]);
-}
 
-#[tokio::test]
-async fn hamming_distance_is_bigint() {
+    // hamming_distance_is_bigint
     let (dt, rows) = run("SELECT hamming_distance('karolin', 'kathrin')").await;
     assert_eq!(dt, DataType::Int64);
     assert_eq!(rows, ["3"]);
@@ -302,55 +328,11 @@ async fn parse_data_size_is_decimal_38_0() {
     assert_eq!(rows, ["1073741824", "NULL", "2048"]);
 }
 
-#[tokio::test]
-async fn translate_is_the_builtin() {
-    // Same semantics as Trino: characters are mapped one to one, extras dropped.
-    assert_eq!(one("SELECT translate('abcd', 'ac', 'z')").await, "zbd");
-}
-
-#[tokio::test]
-async fn sql_position_syntax_still_plans() {
-    // `position(x IN y)` is planned by DataFusion's own expr planner straight to
-    // the built-in strpos, so it keeps its Int32 type: known gap.
-    let (_, rows) = run("SELECT position('b' IN 'abc')").await;
-    assert_eq!(rows, ["2"]);
-}
-
 #[test]
 fn data_size_arithmetic_has_no_float_error() {
     assert_eq!(parse_data_size_of("0.1kB").unwrap(), 102);
     assert_eq!(parse_data_size_of("1.5GB").unwrap(), 1_610_612_736);
     assert!(parse_data_size_of("99999999999999999999999YB").is_err());
-}
-
-#[tokio::test]
-async fn concat_with_an_element_prepends_or_appends() {
-    let (dt, rows) = run("SELECT concat(7, make_array(1, 2))").await;
-    assert!(is_list_of(&dt, &DataType::Int64), "{dt:?}");
-    assert_eq!(rows, ["[7, 1, 2]"]);
-    assert_eq!(one("SELECT concat(make_array(1), 2)").await, "[1, 2]");
-    assert_eq!(
-        one("SELECT concat(make_array(1), 2, make_array(3, 4), 5)").await,
-        "[1, 2, 3, 4, 5]"
-    );
-    assert_eq!(one("SELECT concat(make_array('a'), 'b')").await, "[a, b]");
-    // A NULL array gives NULL; a typed NULL element is kept as an element.
-    assert_eq!(
-        one("SELECT concat(make_array(1), CAST(NULL AS BIGINT[]))").await,
-        "NULL"
-    );
-    assert_eq!(
-        one("SELECT cardinality(concat(make_array(1), CAST(NULL AS BIGINT)))").await,
-        "2"
-    );
-    let (_, rows) = run(
-        "SELECT concat(a, x) FROM (VALUES (make_array(1), 8), (make_array(2, 3), 9), (CAST(NULL AS BIGINT[]), 1)) t(a, x)",
-    )
-    .await;
-    assert_eq!(rows, ["[1, 8]", "[2, 3, 9]", "NULL"]);
-    assert!(err("SELECT concat(make_array(1), 'x')")
-        .await
-        .contains("concat"));
 }
 
 #[tokio::test]

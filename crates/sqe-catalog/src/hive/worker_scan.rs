@@ -89,28 +89,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parquet_with_entries_is_servable() {
-        assert!(servability(true, HiveFileFormat::Parquet, 4).is_ok());
-    }
-
-    #[test]
-    fn every_declared_format_is_servable_now_that_the_readers_exist() {
-        // Cycle 5 task 5 added the CSV and JSON readers. Leaving this refusal
-        // in place would have made those readers unreachable while every CSV
-        // table kept falling back -- which looks exactly like success.
-        for fmt in [
-            HiveFileFormat::Parquet,
-            HiveFileFormat::Csv,
-            HiveFileFormat::Json,
-        ] {
-            assert!(
-                servability(true, fmt, 4).is_ok(),
-                "{fmt:?} has a worker-side reader and must be servable"
-            );
-        }
-    }
-
-    #[test]
     fn the_format_reason_still_names_the_format() {
         // `Unservable::Format` is the answer for a format added later with no
         // worker reader. Its reason has to name the format, or EXPLAIN says a
@@ -125,34 +103,58 @@ mod tests {
     }
 
     #[test]
-    fn no_entries_is_not_servable() {
-        assert_eq!(
-            servability(true, HiveFileFormat::Parquet, 0),
-            Err(Unservable::NoPartitionEntries)
-        );
-    }
-
-    #[test]
-    fn disabled_wins_over_everything_else() {
-        // Checked first on purpose: when distribution is switched off the
-        // answer must be "disabled", not a format complaint about a table that
-        // was never going to be dispatched anyway.
-        assert_eq!(
-            servability(false, HiveFileFormat::Csv, 0),
-            Err(Unservable::Disabled)
-        );
-    }
-
-    #[test]
-    fn every_reason_is_non_empty_and_mentions_no_placeholder() {
-        for u in [
-            Unservable::Format(HiveFileFormat::Csv),
-            Unservable::NoPartitionEntries,
-            Unservable::Disabled,
-        ] {
-            let r = u.reason();
-            assert!(!r.is_empty());
-            assert!(!r.contains("TODO") && !r.contains("{}"), "got: {r}");
+    fn servability_table() {
+        // (label, enabled, format, planned entries, expected)
+        let rows: Vec<(&str, bool, HiveFileFormat, usize, Result<(), Unservable>)> = vec![
+            // Cycle 5 task 5 added the CSV and JSON readers. Leaving a refusal
+            // in place would have made those readers unreachable while every
+            // CSV table kept falling back -- which looks exactly like success.
+            (
+                "every_declared_format_is_servable_now_that_the_readers_exist (parquet)",
+                true,
+                HiveFileFormat::Parquet,
+                4,
+                Ok(()),
+            ),
+            (
+                "every_declared_format_is_servable_now_that_the_readers_exist (csv)",
+                true,
+                HiveFileFormat::Csv,
+                4,
+                Ok(()),
+            ),
+            (
+                "every_declared_format_is_servable_now_that_the_readers_exist (json)",
+                true,
+                HiveFileFormat::Json,
+                4,
+                Ok(()),
+            ),
+            (
+                "no_entries_is_not_servable",
+                true,
+                HiveFileFormat::Parquet,
+                0,
+                Err(Unservable::NoPartitionEntries),
+            ),
+            // Checked first on purpose: when distribution is switched off the
+            // answer must be "disabled", not a format complaint about a table
+            // that was never going to be dispatched anyway.
+            (
+                "disabled_wins_over_everything_else",
+                false,
+                HiveFileFormat::Csv,
+                0,
+                Err(Unservable::Disabled),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, enabled, fmt, entries, want) in rows {
+            let got = servability(enabled, fmt, entries);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -417,65 +417,66 @@ async fn fallible_scan_filter_is_lifted_above_the_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nullify_mask_on_bigint_executes_without_type_error() {
-    // Regression test for #84.
-    let (mem, plan) = build_scan("employees");
+async fn nullify_mask_executes_typed_null_for_each_type() {
+    // (label, column, user, expected type). The first row is the regression
+    // test for #84.
+    let cases: [(&str, &str, &str, DataType); 3] = [
+        (
+            "nullify_mask_on_bigint_executes_without_type_error", // #84
+            "customer_id",
+            "bob",
+            DataType::Int64,
+        ),
+        (
+            "nullify_mask_on_decimal_executes_without_type_error",
+            "salary",
+            "c",
+            DataType::Decimal128(18, 2),
+        ),
+        (
+            "nullify_mask_on_timestamp_executes_without_type_error",
+            "hired_at",
+            "d",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, column, username, want_type) in cases {
+        let (mem, plan) = build_scan("employees");
 
-    let store = InMemoryPolicyStore::new();
-    let mut policy = ResolvedPolicy::default();
-    policy
-        .column_masks
-        .insert("customer_id".to_string(), MaskType::Nullify);
-    store.add_table_policy("default", "employees", policy).await;
+        let store = InMemoryPolicyStore::new();
+        let mut policy = ResolvedPolicy::default();
+        policy
+            .column_masks
+            .insert(column.to_string(), MaskType::Nullify);
+        store.add_table_policy("default", "employees", policy).await;
 
-    let rewriter = PolicyPlanRewriter::new(Arc::new(store));
-    let (rewritten, _summary) = rewriter.evaluate(&user("bob", &[]), &sqe_policy::TableScope::default(), plan).await.unwrap();
-
-    let batches = execute(rewritten, mem, "employees").await;
-    let id_col = batches[0].column_by_name("customer_id").unwrap();
-    assert_eq!(id_col.data_type(), &DataType::Int64);
-    assert_eq!(id_col.null_count(), id_col.len());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nullify_mask_on_decimal_executes_without_type_error() {
-    let (mem, plan) = build_scan("employees");
-
-    let store = InMemoryPolicyStore::new();
-    let mut policy = ResolvedPolicy::default();
-    policy
-        .column_masks
-        .insert("salary".to_string(), MaskType::Nullify);
-    store.add_table_policy("default", "employees", policy).await;
-
-    let rewriter = PolicyPlanRewriter::new(Arc::new(store));
-    let (rewritten, _summary) = rewriter.evaluate(&user("c", &[]), &sqe_policy::TableScope::default(), plan).await.unwrap();
-    let batches = execute(rewritten, mem, "employees").await;
-    let salary = batches[0].column_by_name("salary").unwrap();
-    assert_eq!(salary.data_type(), &DataType::Decimal128(18, 2));
-    assert_eq!(salary.null_count(), salary.len());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nullify_mask_on_timestamp_executes_without_type_error() {
-    let (mem, plan) = build_scan("employees");
-
-    let store = InMemoryPolicyStore::new();
-    let mut policy = ResolvedPolicy::default();
-    policy
-        .column_masks
-        .insert("hired_at".to_string(), MaskType::Nullify);
-    store.add_table_policy("default", "employees", policy).await;
-
-    let rewriter = PolicyPlanRewriter::new(Arc::new(store));
-    let (rewritten, _summary) = rewriter.evaluate(&user("d", &[]), &sqe_policy::TableScope::default(), plan).await.unwrap();
-    let batches = execute(rewritten, mem, "employees").await;
-    let ts = batches[0].column_by_name("hired_at").unwrap();
-    assert_eq!(
-        ts.data_type(),
-        &DataType::Timestamp(TimeUnit::Microsecond, None)
-    );
-    assert_eq!(ts.null_count(), ts.len());
+        let rewriter = PolicyPlanRewriter::new(Arc::new(store));
+        let (rewritten, _summary) = rewriter
+            .evaluate(
+                &user(username, &[]),
+                &sqe_policy::TableScope::default(),
+                plan,
+            )
+            .await
+            .unwrap();
+        let batches = execute(rewritten, mem, "employees").await;
+        let col = batches[0].column_by_name(column).unwrap();
+        if col.data_type() != &want_type {
+            failures.push(format!(
+                "{label}: type {:?}, want {want_type:?}",
+                col.data_type()
+            ));
+        }
+        if col.null_count() != col.len() {
+            failures.push(format!(
+                "{label}: {} of {} values NULL",
+                col.null_count(),
+                col.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

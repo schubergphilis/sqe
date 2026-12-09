@@ -286,29 +286,43 @@ mod tests {
     }
 
     #[test]
-    fn qualification_touches_relations_only() {
-        let mut stmt = parse(
-            "SELECT 'information_schema.tables' AS lit, table_name \
-             FROM information_schema.tables -- information_schema.x",
-        );
-        assert!(qualify_information_schema(&mut stmt, "iceberg"));
-        assert_eq!(
-            stmt.to_string(),
-            "SELECT 'information_schema.tables' AS lit, table_name FROM \"iceberg\".information_schema.tables"
-        );
-    }
-
-    #[test]
-    fn qualification_leaves_literal_only_statement_verbatim() {
-        let mut stmt = parse("SELECT 'information_schema.tables'");
-        assert!(!qualify_information_schema(&mut stmt, "iceberg"));
-        assert_eq!(stmt.to_string(), "SELECT 'information_schema.tables'");
-    }
-
-    #[test]
-    fn qualification_skips_already_qualified_names() {
-        let mut stmt = parse("SELECT * FROM other.information_schema.tables");
-        assert!(!qualify_information_schema(&mut stmt, "iceberg"));
+    fn qualify_information_schema_table() {
+        // (label, input, expected changed flag, expected rendered SQL when checked)
+        let cases: [(&str, &str, bool, Option<&str>); 3] = [
+            (
+                "qualification_touches_relations_only",
+                "SELECT 'information_schema.tables' AS lit, table_name \
+                 FROM information_schema.tables -- information_schema.x",
+                true,
+                Some("SELECT 'information_schema.tables' AS lit, table_name FROM \"iceberg\".information_schema.tables"),
+            ),
+            (
+                "qualification_leaves_literal_only_statement_verbatim",
+                "SELECT 'information_schema.tables'",
+                false,
+                Some("SELECT 'information_schema.tables'"),
+            ),
+            (
+                "qualification_skips_already_qualified_names",
+                "SELECT * FROM other.information_schema.tables",
+                false,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want_changed, want_sql) in cases {
+            let mut stmt = parse(input);
+            let changed = qualify_information_schema(&mut stmt, "iceberg");
+            if changed != want_changed {
+                failures.push(format!("{label}: changed {changed}, want {want_changed}"));
+            }
+            if let Some(want) = want_sql {
+                if stmt.to_string() != want {
+                    failures.push(format!("{label}: got {stmt}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -327,54 +341,75 @@ mod tests {
     }
 
     #[test]
-    fn update_type_distinguishes_create_forms() {
-        assert_eq!(
-            update_type(&parse("CREATE VIEW v AS SELECT 1")),
-            Some(UpdateType::CreateView)
-        );
-        assert_eq!(
-            update_type(&parse("CREATE SCHEMA s")),
-            Some(UpdateType::CreateSchema)
-        );
-        assert_eq!(
-            update_type(&parse("CREATE ROLE r")),
-            Some(UpdateType::CreateRole)
-        );
-        assert_eq!(
-            update_type(&parse("CREATE TABLE t (id INT)")),
-            Some(UpdateType::CreateTable)
-        );
-        assert_eq!(
-            update_type(&parse("CREATE TABLE t AS SELECT 1")),
-            Some(UpdateType::CreateTable)
-        );
+    fn update_type_table() {
+        let cases = [
+            (
+                "update_type_distinguishes_create_forms/create_view",
+                "CREATE VIEW v AS SELECT 1",
+                Some(UpdateType::CreateView),
+            ),
+            (
+                "update_type_distinguishes_create_forms/create_schema",
+                "CREATE SCHEMA s",
+                Some(UpdateType::CreateSchema),
+            ),
+            (
+                "update_type_distinguishes_create_forms/create_role",
+                "CREATE ROLE r",
+                Some(UpdateType::CreateRole),
+            ),
+            (
+                "update_type_distinguishes_create_forms/create_table",
+                "CREATE TABLE t (id INT)",
+                Some(UpdateType::CreateTable),
+            ),
+            (
+                "update_type_distinguishes_create_forms/ctas",
+                "CREATE TABLE t AS SELECT 1",
+                Some(UpdateType::CreateTable),
+            ),
+            (
+                "update_type_covers_dml_and_drops/insert",
+                "INSERT INTO t VALUES (1)",
+                Some(UpdateType::Insert),
+            ),
+            (
+                "update_type_covers_dml_and_drops/delete",
+                "DELETE FROM t",
+                Some(UpdateType::Delete),
+            ),
+            (
+                "update_type_covers_dml_and_drops/drop_view",
+                "DROP VIEW v",
+                Some(UpdateType::DropView),
+            ),
+            (
+                "update_type_covers_dml_and_drops/drop_schema",
+                "DROP SCHEMA s",
+                Some(UpdateType::DropSchema),
+            ),
+            (
+                "update_type_covers_dml_and_drops/rename_table",
+                "ALTER TABLE t RENAME TO u",
+                Some(UpdateType::RenameTable),
+            ),
+            ("update_type_covers_dml_and_drops/select", "SELECT 1", None),
+            (
+                "update_type_covers_dml_and_drops/show_tables",
+                "SHOW TABLES",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = update_type(&parse(input));
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        // update_type_distinguishes_create_forms: the wire string of CreateView.
         assert_eq!(UpdateType::CreateView.as_trino_str(), "CREATE VIEW");
-    }
-
-    #[test]
-    fn update_type_covers_dml_and_drops() {
-        assert_eq!(
-            update_type(&parse("INSERT INTO t VALUES (1)")),
-            Some(UpdateType::Insert)
-        );
-        assert_eq!(
-            update_type(&parse("DELETE FROM t")),
-            Some(UpdateType::Delete)
-        );
-        assert_eq!(
-            update_type(&parse("DROP VIEW v")),
-            Some(UpdateType::DropView)
-        );
-        assert_eq!(
-            update_type(&parse("DROP SCHEMA s")),
-            Some(UpdateType::DropSchema)
-        );
-        assert_eq!(
-            update_type(&parse("ALTER TABLE t RENAME TO u")),
-            Some(UpdateType::RenameTable)
-        );
-        assert_eq!(update_type(&parse("SELECT 1")), None);
-        assert_eq!(update_type(&parse("SHOW TABLES")), None);
     }
 
     #[test]

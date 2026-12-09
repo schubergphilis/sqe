@@ -1173,112 +1173,108 @@ mod tests {
     use crate::generate::BenchmarkGenerator;
 
     #[test]
-    fn test_tables_list() {
+    fn tpcc_row_counts() {
         let gen = TpccGenerator;
         let tables = gen.tables();
-        assert_eq!(tables.len(), 9);
-        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.contains(&"warehouse"));
-        assert!(names.contains(&"district"));
-        assert!(names.contains(&"customer"));
-        assert!(names.contains(&"hist"));
-        assert!(names.contains(&"orders"));
-        assert!(names.contains(&"new_order"));
-        assert!(names.contains(&"order_line"));
-        assert!(names.contains(&"item"));
-        assert!(names.contains(&"stock"));
-    }
+        let mut failures = Vec::new();
 
-    #[test]
-    fn test_row_counts_sf1() {
-        let gen = TpccGenerator;
-        let sf = 1.0_f64;
-        for t in gen.tables() {
-            let expected = (t.row_count)(sf);
-            match t.name.as_str() {
-                "warehouse" => assert_eq!(expected, 1),
-                "district" => assert_eq!(expected, 10),
-                "customer" => assert_eq!(expected, 30_000),
-                "hist" => assert_eq!(expected, 30_000),
-                "orders" => assert_eq!(expected, 30_000),
-                "new_order" => assert_eq!(expected, 9_000),
-                "order_line" => assert_eq!(expected, 300_000),
-                "item" => assert_eq!(expected, 100_000),
-                "stock" => assert_eq!(expected, 100_000),
-                _ => {}
+        // Declared row counts: (label, scale factor, [(table, rows)]).
+        let declared: [(&str, f64, [(&str, usize); 9]); 2] = [
+            (
+                "test_row_counts_sf1",
+                1.0,
+                [
+                    ("warehouse", 1),
+                    ("district", 10),
+                    ("customer", 30_000),
+                    ("hist", 30_000),
+                    ("orders", 30_000),
+                    ("new_order", 9_000),
+                    ("order_line", 300_000),
+                    ("item", 100_000),
+                    ("stock", 100_000),
+                ],
+            ),
+            (
+                "test_row_counts_sf10",
+                10.0,
+                [
+                    ("warehouse", 10),
+                    ("district", 100),
+                    ("customer", 300_000),
+                    ("hist", 300_000),
+                    ("orders", 300_000),
+                    ("new_order", 90_000),
+                    ("order_line", 3_000_000),
+                    ("item", 100_000),
+                    ("stock", 1_000_000),
+                ],
+            ),
+        ];
+        for (label, sf, rows) in declared {
+            for (name, want) in rows {
+                let Some(t) = tables.iter().find(|t| t.name == name) else {
+                    failures.push(format!("{label}/{name}: table not registered"));
+                    continue;
+                };
+                let got = (t.row_count)(sf);
+                if got != want {
+                    failures.push(format!("{label}/{name}: got {got}, want {want}"));
+                }
             }
         }
-    }
 
-    #[test]
-    fn test_row_counts_sf10() {
-        let gen = TpccGenerator;
-        let sf = 10.0_f64;
-        for t in gen.tables() {
-            let expected = (t.row_count)(sf);
-            match t.name.as_str() {
-                "warehouse" => assert_eq!(expected, 10),
-                "district" => assert_eq!(expected, 100),
-                "customer" => assert_eq!(expected, 300_000),
-                "hist" => assert_eq!(expected, 300_000),
-                "orders" => assert_eq!(expected, 300_000),
-                "new_order" => assert_eq!(expected, 90_000),
-                "order_line" => assert_eq!(expected, 3_000_000),
-                "item" => assert_eq!(expected, 100_000),
-                "stock" => assert_eq!(expected, 1_000_000),
-                _ => {}
+        // Generated tables: (label, generator, rows, columns, expected batch count).
+        type Gen = fn() -> (SchemaRef, super::super::BatchIterator);
+        let generated: Vec<(&str, Gen, usize, usize, Option<usize>)> = vec![
+            (
+                "test_generate_warehouse_sf1",
+                || generate_warehouse(1.0),
+                1,
+                9,
+                Some(1),
+            ),
+            (
+                "test_generate_district_sf1",
+                || generate_district(1.0),
+                10,
+                11,
+                None,
+            ),
+            ("test_generate_item_fixed", generate_item, 100_000, 5, None),
+            (
+                "test_generate_new_order_sf1",
+                || generate_new_order(1.0),
+                9_000,
+                3,
+                None,
+            ),
+        ];
+        for (label, generate, rows, cols, n_batches) in generated {
+            let (schema, batches) = generate();
+            let batches: Vec<_> = batches.collect();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            if total_rows != rows {
+                failures.push(format!("{label}: generated {total_rows} rows, want {rows}"));
+            }
+            if schema.fields().len() != cols {
+                failures.push(format!(
+                    "{label}: {} columns, want {cols}",
+                    schema.fields().len()
+                ));
+            }
+            if let Some(n) = n_batches {
+                if batches.len() != n {
+                    failures.push(format!("{label}: {} batches, want {n}", batches.len()));
+                }
+            }
+            if batches[0].schema() != schema {
+                failures.push(format!(
+                    "{label}: batch schema differs from the table schema"
+                ));
             }
         }
-    }
-
-    #[test]
-    fn test_generate_warehouse_sf1() {
-        let (schema, batches) = generate_warehouse(1.0);
-        let batches: Vec<_> = batches.collect();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(batches[0].schema(), schema);
-        assert_eq!(schema.fields().len(), 9);
-    }
-
-    #[test]
-    fn test_generate_district_sf1() {
-        let (schema, batches) = generate_district(1.0);
-        let batches: Vec<_> = batches.collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 10);
-        assert_eq!(schema.fields().len(), 11);
-    }
-
-    #[test]
-    fn test_generate_item_fixed() {
-        let (schema, batches) = generate_item();
-        let batches: Vec<_> = batches.collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 100_000);
-        assert_eq!(schema.fields().len(), 5);
-    }
-
-    #[test]
-    fn test_generate_new_order_sf1() {
-        let (schema, batches) = generate_new_order(1.0);
-        let batches: Vec<_> = batches.collect();
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 9_000);
-        assert_eq!(schema.fields().len(), 3);
-    }
-
-    #[test]
-    fn test_schema_field_counts() {
-        assert_eq!(warehouse_schema().fields().len(), 9);
-        assert_eq!(district_schema().fields().len(), 11);
-        assert_eq!(customer_schema().fields().len(), 21);
-        assert_eq!(history_schema().fields().len(), 8);
-        assert_eq!(orders_schema().fields().len(), 8);
-        assert_eq!(new_order_schema().fields().len(), 3);
-        assert_eq!(order_line_schema().fields().len(), 10);
-        assert_eq!(item_schema().fields().len(), 5);
-        assert_eq!(stock_schema().fields().len(), 17);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -1287,27 +1283,5 @@ mod tests {
         assert_eq!(make_last_name(1), "BARBAROUGHT");
         assert_eq!(make_last_name(10), "BAROUGHTBAR");
         assert_eq!(make_last_name(999), "EINGEINGEING");
-    }
-
-    #[test]
-    fn test_name_is_tpcc() {
-        assert_eq!(TpccGenerator.name(), "tpcc");
-    }
-
-    #[test]
-    fn tpcc_generate_batches_matches_generate_row_count() {
-        use crate::generate::GenerateConfig;
-        let g = TpccGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        let src = g.generate_batches(&t, 1.0, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

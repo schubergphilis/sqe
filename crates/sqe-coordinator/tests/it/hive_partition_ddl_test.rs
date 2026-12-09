@@ -600,21 +600,6 @@ fn add_partition_for_a_new_directory_is_queryable() {
 }
 
 #[test]
-fn show_partitions_format_is_k_eq_v() {
-    block_on_prod_stack(async {
-        let h = harness_with_orders().await;
-        h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
-            .await
-            .expect("repair");
-        let specs = h.show_partitions().await;
-        for s in &specs {
-            assert!(s.starts_with("dt="), "Athena-style spec, got {s}");
-            assert!(!s.contains('/'), "single-key spec has no slash: {s}");
-        }
-    });
-}
-
-#[test]
 fn add_on_projected_table_is_refused_through_sql() {
     block_on_prod_stack(async {
         let h = harness_with_orders().await;

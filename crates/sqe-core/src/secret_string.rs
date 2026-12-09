@@ -139,18 +139,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_shows_set_for_non_empty() {
-        let s = SecretString::new("ey-very-secret-jwt".to_string());
-        let d = format!("{:?}", s);
-        assert_eq!(d, "<set>", "got {d}");
-        assert!(!d.contains("ey-very-secret-jwt"));
-    }
-
-    #[test]
-    fn debug_shows_unset_for_empty() {
-        let s = SecretString::default();
-        let d = format!("{:?}", s);
-        assert_eq!(d, "<unset>");
+    fn debug_presence_table() {
+        // (label, secret, want Debug text, text that must not appear)
+        let cases: Vec<(&str, SecretString, &str, Option<&str>)> = vec![
+            (
+                "debug_shows_set_for_non_empty",
+                SecretString::new("ey-very-secret-jwt".to_string()),
+                "<set>",
+                Some("ey-very-secret-jwt"),
+            ),
+            (
+                "debug_shows_unset_for_empty",
+                SecretString::default(),
+                "<unset>",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, secret, want, hidden) in cases {
+            let d = format!("{secret:?}");
+            if d != want {
+                failures.push(format!("{label}: got {d}, want {want}"));
+            }
+            if hidden.is_some_and(|h| d.contains(h)) {
+                failures.push(format!("{label}: leaked in {d}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -189,24 +204,21 @@ mod tests {
     }
 
     #[test]
-    fn ct_eq_matches_equal_strings() {
-        let a = SecretString::new("abc".to_string());
-        let b = SecretString::new("abc".to_string());
-        assert!(a.ct_eq(&b));
-    }
-
-    #[test]
-    fn ct_eq_rejects_different_strings() {
-        let a = SecretString::new("abc".to_string());
-        let b = SecretString::new("abd".to_string());
-        assert!(!a.ct_eq(&b));
-    }
-
-    #[test]
-    fn ct_eq_rejects_different_lengths() {
-        let a = SecretString::new("abc".to_string());
-        let b = SecretString::new("abcd".to_string());
-        assert!(!a.ct_eq(&b));
+    fn ct_eq_table() {
+        // (label, left, right, want equal)
+        let cases = [
+            ("ct_eq_matches_equal_strings", "abc", "abc", true),
+            ("ct_eq_rejects_different_strings", "abc", "abd", false),
+            ("ct_eq_rejects_different_lengths", "abc", "abcd", false),
+        ];
+        let failures: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(label, a, b, want)| {
+                let got = SecretString::new(a.to_string()).ct_eq(&SecretString::new(b.to_string()));
+                (got != want).then(|| format!("{label}: ct_eq({a:?}, {b:?}) = {got}, want {want}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

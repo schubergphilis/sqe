@@ -317,130 +317,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_object_encodes_to_terminator_only() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.end_object();
-        assert_eq!(s.into_bytes(), &[0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn bool_property_encodes_as_field_id_then_raw_byte() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(1);
-        s.write_bool(true);
-        s.end_property();
-        s.end_object();
-        assert_eq!(s.into_bytes(), &[0x01, 0x00, 0x01, 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn u32_property_uses_varint_encoding() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(2);
-        s.write_u32(128); // varint 128 = 0x80 0x01
-        s.end_property();
-        s.end_object();
-        assert_eq!(s.into_bytes(), &[0x02, 0x00, 0x80, 0x01, 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn i64_property_uses_signed_varint_encoding() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(3);
-        s.write_i64(-1); // signed varint -1 = 0x7F
-        s.end_property();
-        s.end_object();
-        assert_eq!(s.into_bytes(), &[0x03, 0x00, 0x7F, 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn f64_property_uses_raw_le_bytes() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(4);
-        s.write_f64(1.0);
-        s.end_property();
-        s.end_object();
-        // 1.0 in IEEE-754 double is 0x3FF0000000000000 (big-endian);
-        // little-endian: 00 00 00 00 00 00 F0 3F
-        assert_eq!(
-            s.into_bytes(),
-            &[0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F, 0xFF, 0xFF]
-        );
-    }
-
-    #[test]
-    fn string_property_is_varint_length_then_bytes() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(5);
-        s.write_string("hi");
-        s.end_property();
-        s.end_object();
-        // length 2 (varint = 0x02), then bytes "hi"
-        assert_eq!(s.into_bytes(), &[0x05, 0x00, 0x02, b'h', b'i', 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn hugeint_property_writes_lower_then_upper() {
-        // DuckDB hugeint serialises as two LEB128 signed values: lower, upper.
-        // For i128 = 1: lower=1, upper=0 -> [0x01, 0x00]
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(6);
-        s.write_hugeint(1);
-        s.end_property();
-        s.end_object();
-        assert_eq!(s.into_bytes(), &[0x06, 0x00, 0x01, 0x00, 0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn optional_property_skips_field_id_when_absent() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_optional_property(7, false);
-        s.end_optional_property(false);
-        s.end_object();
-        // No field_id written for an absent optional.
-        assert_eq!(s.into_bytes(), &[0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn deserializer_reads_empty_object() {
-        let bytes = [0xFFu8, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_object_end().expect("terminator");
-    }
-
-    #[test]
-    fn deserializer_reads_bool_property() {
-        let bytes = [0x01u8, 0x00, 0x01, 0xFF, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_field(1).unwrap();
-        assert!(d.read_bool().unwrap());
-        d.expect_object_end().unwrap();
-    }
-
-    #[test]
-    fn deserializer_reads_u32_varint() {
-        let bytes = [0x02u8, 0x00, 0x80, 0x01, 0xFF, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_field(2).unwrap();
-        assert_eq!(d.read_u32().unwrap(), 128);
-        d.expect_object_end().unwrap();
-    }
-
-    #[test]
-    fn deserializer_reads_string() {
-        let bytes = [0x05u8, 0x00, 0x02, b'h', b'i', 0xFF, 0xFF];
-        let mut d = BinaryDeserializer::new(&bytes);
-        d.expect_field(5).unwrap();
-        assert_eq!(d.read_string().unwrap(), "hi");
-        d.expect_object_end().unwrap();
+    fn serializer_property_encoding_table() {
+        // (label, body written between begin_object and end_object, expected bytes)
+        type Body = fn(&mut BinarySerializer);
+        let cases: Vec<(&str, Body, &[u8])> = vec![
+            (
+                "empty_object_encodes_to_terminator_only",
+                |_| {},
+                &[0xFF, 0xFF],
+            ),
+            (
+                "bool_property_encodes_as_field_id_then_raw_byte",
+                |s| {
+                    s.begin_property(1);
+                    s.write_bool(true);
+                    s.end_property();
+                },
+                &[0x01, 0x00, 0x01, 0xFF, 0xFF],
+            ),
+            (
+                "u32_property_uses_varint_encoding",
+                |s| {
+                    s.begin_property(2);
+                    s.write_u32(128); // varint 128 = 0x80 0x01
+                    s.end_property();
+                },
+                &[0x02, 0x00, 0x80, 0x01, 0xFF, 0xFF],
+            ),
+            (
+                "i64_property_uses_signed_varint_encoding",
+                |s| {
+                    s.begin_property(3);
+                    s.write_i64(-1); // signed varint -1 = 0x7F
+                    s.end_property();
+                },
+                &[0x03, 0x00, 0x7F, 0xFF, 0xFF],
+            ),
+            // 1.0 in IEEE-754 double is 0x3FF0000000000000 (big-endian);
+            // little-endian: 00 00 00 00 00 00 F0 3F
+            (
+                "f64_property_uses_raw_le_bytes",
+                |s| {
+                    s.begin_property(4);
+                    s.write_f64(1.0);
+                    s.end_property();
+                },
+                &[
+                    0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F, 0xFF, 0xFF,
+                ],
+            ),
+            // length 2 (varint = 0x02), then bytes "hi"
+            (
+                "string_property_is_varint_length_then_bytes",
+                |s| {
+                    s.begin_property(5);
+                    s.write_string("hi");
+                    s.end_property();
+                },
+                &[0x05, 0x00, 0x02, b'h', b'i', 0xFF, 0xFF],
+            ),
+            // DuckDB hugeint serialises as two LEB128 signed values: lower,
+            // upper. For i128 = 1: lower=1, upper=0 -> [0x01, 0x00]
+            (
+                "hugeint_property_writes_lower_then_upper",
+                |s| {
+                    s.begin_property(6);
+                    s.write_hugeint(1);
+                    s.end_property();
+                },
+                &[0x06, 0x00, 0x01, 0x00, 0xFF, 0xFF],
+            ),
+            // No field_id written for an absent optional.
+            (
+                "optional_property_skips_field_id_when_absent",
+                |s| {
+                    s.begin_optional_property(7, false);
+                    s.end_optional_property(false);
+                },
+                &[0xFF, 0xFF],
+            ),
+            (
+                "list_begin_writes_count_as_varint",
+                |s| {
+                    s.begin_property(8);
+                    s.begin_list(3);
+                    s.write_u32(10);
+                    s.write_u32(20);
+                    s.write_u32(200); // 200 = 0xC8 0x01 in varint
+                    s.end_list();
+                    s.end_property();
+                },
+                &[0x08, 0x00, 0x03, 0x0A, 0x14, 0xC8, 0x01, 0xFF, 0xFF],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, body, want) in cases {
+            let mut s = BinarySerializer::new();
+            s.begin_object();
+            body(&mut s);
+            s.end_object();
+            let got = s.into_bytes();
+            if got != want {
+                failures.push(format!("{label}: got {got:02X?}, want {want:02X?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -513,37 +494,38 @@ mod tests {
     }
 
     #[test]
-    fn read_u8_rejects_varint_that_does_not_fit() {
-        // A u64 varint of 0x1_0000_0001 must NOT silently truncate to 1.
-        let mut buf = Vec::new();
-        varint::encode_unsigned(0x1_0000_0001, &mut buf);
-        let mut d = BinaryDeserializer::new(&buf);
-        assert!(matches!(
-            d.read_u8().unwrap_err(),
-            crate::WireError::VarintOverflow
-        ));
-    }
-
-    #[test]
-    fn read_u16_rejects_varint_above_u16_max() {
-        let mut buf = Vec::new();
-        varint::encode_unsigned(u16::MAX as u64 + 1, &mut buf);
-        let mut d = BinaryDeserializer::new(&buf);
-        assert!(matches!(
-            d.read_u16().unwrap_err(),
-            crate::WireError::VarintOverflow
-        ));
-    }
-
-    #[test]
-    fn read_u32_rejects_varint_above_u32_max() {
-        let mut buf = Vec::new();
-        varint::encode_unsigned(u32::MAX as u64 + 1, &mut buf);
-        let mut d = BinaryDeserializer::new(&buf);
-        assert!(matches!(
-            d.read_u32().unwrap_err(),
-            crate::WireError::VarintOverflow
-        ));
+    fn read_narrow_uint_overflow_table() {
+        // (label, varint value, reader that must report VarintOverflow)
+        type Reader = fn(&mut BinaryDeserializer) -> crate::Result<()>;
+        let cases: [(&str, u64, Reader); 3] = [
+            // A u64 varint of 0x1_0000_0001 must NOT silently truncate to 1.
+            (
+                "read_u8_rejects_varint_that_does_not_fit",
+                0x1_0000_0001,
+                |d| d.read_u8().map(|_| ()),
+            ),
+            (
+                "read_u16_rejects_varint_above_u16_max",
+                u16::MAX as u64 + 1,
+                |d| d.read_u16().map(|_| ()),
+            ),
+            (
+                "read_u32_rejects_varint_above_u32_max",
+                u32::MAX as u64 + 1,
+                |d| d.read_u32().map(|_| ()),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, value, read) in cases {
+            let mut buf = Vec::new();
+            varint::encode_unsigned(value, &mut buf);
+            let mut d = BinaryDeserializer::new(&buf);
+            match read(&mut d) {
+                Err(crate::WireError::VarintOverflow) => {}
+                other => failures.push(format!("{label}: got {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -580,23 +562,5 @@ mod tests {
         buf.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
         let mut d = BinaryDeserializer::new(&buf);
         assert_eq!(d.read_bounded_count().unwrap(), 3);
-    }
-
-    #[test]
-    fn list_begin_writes_count_as_varint() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        s.begin_property(8);
-        s.begin_list(3);
-        s.write_u32(10);
-        s.write_u32(20);
-        s.write_u32(200); // 200 = 0xC8 0x01 in varint
-        s.end_list();
-        s.end_property();
-        s.end_object();
-        assert_eq!(
-            s.into_bytes(),
-            &[0x08, 0x00, 0x03, 0x0A, 0x14, 0xC8, 0x01, 0xFF, 0xFF]
-        );
     }
 }

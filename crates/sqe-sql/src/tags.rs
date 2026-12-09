@@ -574,285 +574,502 @@ fn parse_snowflake_names(body: &str) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
-    fn parse(sql: &str) -> SetTagsStatement {
-        try_parse_set_tags(sql)
-            .expect("parse must not error")
-            .expect("must recognize as SET TAGS")
+    /// What a parse row asserts about one op; unset fields are not checked.
+    #[derive(Default)]
+    struct OpWant<'a> {
+        column: Option<&'a str>,
+        tags: Option<&'a [&'a str]>,
+        action: Option<TagAction>,
+        /// The whole `values` map.
+        values_exact: Option<&'a [(&'a str, &'a str)]>,
+        /// Entries that must be present in `values`.
+        values_has: &'a [(&'a str, &'a str)],
     }
 
-    #[test]
-    fn native_set_single_column_multi_tag() {
-        let s = parse("ALTER TABLE sales.orders SET TAGS (email = ('PII','GDPR'))");
-        assert_eq!(s.table, "sales.orders");
-        assert_eq!(s.ops.len(), 1);
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["PII", "GDPR"]);
-        assert_eq!(s.ops[0].action, TagAction::Set);
+    struct ParseRow<'a> {
+        label: &'a str,
+        sql: &'a str,
+        table: Option<&'a str>,
+        n_ops: Option<usize>,
+        ops: Vec<OpWant<'a>>,
     }
 
-    #[test]
-    fn native_set_multi_column() {
-        let s = parse("ALTER TABLE t SET TAGS (email = ('PII'), salary = ('PII','CONF'))");
-        assert_eq!(s.ops.len(), 2);
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["PII"]);
-        assert_eq!(s.ops[1].column, "salary");
-        assert_eq!(s.ops[1].tags, vec!["PII", "CONF"]);
-    }
-
-    #[test]
-    fn native_set_bare_identifier_tags() {
-        // Tags may be bare identifiers, not just quoted strings.
-        let s = parse("ALTER TABLE t SET TAGS (email = (PII, GDPR))");
-        assert_eq!(s.ops[0].tags, vec!["PII", "GDPR"]);
-    }
-
-    #[test]
-    fn native_set_refuses_a_value_instead_of_storing_it_as_a_name() {
-        for sql in [
-            "ALTER TABLE t SET TAGS (ssn = ('live.pii' = 'high', 'PII'))",
-            "ALTER TABLE t SET TAGS (ssn = (PII = 'x'))",
-            "ALTER TABLE t SET TAGS (a = ('x'), ssn = ('PII', 'k'='v'))",
-        ] {
-            let err = try_parse_set_tags(sql).expect_err(sql).to_string();
-            assert!(err.contains("takes tag names only"), "{sql}: {err}");
-            assert!(err.contains("ALTER COLUMN ssn SET TAGS"), "{sql}: {err}");
-        }
-        // A quoted name holding `=` is still a name.
-        let s = parse("ALTER TABLE t SET TAGS (ssn = ('a=b'))");
-        assert_eq!(s.ops[0].tags, vec!["a=b"]);
-    }
-
-    #[test]
-    fn native_unset_tags_removes_all() {
-        let s = parse("ALTER TABLE t UNSET TAGS (email, salary)");
-        assert_eq!(s.ops.len(), 2);
-        assert_eq!(s.ops[0].column, "email");
-        assert!(s.ops[0].tags.is_empty());
-        assert_eq!(s.ops[0].action, TagAction::Unset);
-        assert_eq!(s.ops[1].column, "salary");
-        assert_eq!(s.ops[1].action, TagAction::Unset);
-    }
-
-    #[test]
-    fn snowflake_modify_column_set_tag_keeps_the_value() {
-        let s = parse("ALTER TABLE t MODIFY COLUMN email SET TAG PII = 'true'");
-        assert_eq!(s.ops.len(), 1);
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["PII"]);
-        assert_eq!(s.ops[0].action, TagAction::Set);
-        assert_eq!(
-            s.ops[0].values,
-            BTreeMap::from([("PII".to_string(), "true".to_string())])
-        );
-    }
-
-    #[test]
-    fn snowflake_modify_column_multi_tag() {
-        let s = parse("ALTER TABLE t MODIFY COLUMN email SET TAG PII = 'true', GDPR = 'x'");
-        assert_eq!(s.ops[0].tags, vec!["PII", "GDPR"]);
-        assert_eq!(s.ops[0].values.get("GDPR").map(String::as_str), Some("x"));
-    }
-
-    #[test]
-    fn an_empty_or_missing_value_is_key_only() {
-        let s = parse("ALTER TABLE t MODIFY COLUMN email SET TAG PII = '', GDPR");
-        assert_eq!(s.ops[0].tags, vec!["PII", "GDPR"]);
-        assert!(s.ops[0].values.is_empty(), "{:?}", s.ops[0].values);
-        let s = parse("ALTER TABLE t ALTER COLUMN email SET TAGS ('pii' = '')");
-        assert!(s.ops[0].values.is_empty());
-    }
-
-    #[test]
-    fn a_key_given_twice_keeps_the_last_value() {
-        let s = parse("ALTER TABLE t ALTER COLUMN email SET TAGS ('k' = 'a', 'k' = 'b')");
-        assert_eq!(s.ops[0].values.get("k").map(String::as_str), Some("b"));
-    }
-
-    #[test]
-    fn snowflake_alter_column_synonym() {
-        // ALTER COLUMN is a synonym for MODIFY COLUMN.
-        let s = parse("ALTER TABLE t ALTER COLUMN email SET TAG PII");
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["PII"]);
-    }
-
-    #[test]
-    fn snowflake_unset_tag_named() {
-        let s = parse("ALTER TABLE t MODIFY COLUMN email UNSET TAG GDPR");
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["GDPR"]);
-        assert_eq!(s.ops[0].action, TagAction::Unset);
-    }
-
-    #[test]
-    fn databricks_column_set_tags_key_value_and_key_only() {
-        let s = parse("ALTER TABLE c.s.t ALTER COLUMN email SET TAGS ('lt_uc' = 'v', 'pii')");
-        assert_eq!(s.table, "c.s.t");
-        assert_eq!(s.ops.len(), 1);
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["lt_uc", "pii"]);
-        assert_eq!(s.ops[0].action, TagAction::Set);
-        assert_eq!(
-            s.ops[0].values,
-            BTreeMap::from([("lt_uc".to_string(), "v".to_string())])
-        );
-
-        let s = parse("alter table c.s.t alter column email set tags ('lt_uc');");
-        assert_eq!(s.ops[0].tags, vec!["lt_uc"]);
-        assert_eq!(s.ops[0].action, TagAction::Set);
-    }
-
-    #[test]
-    fn databricks_column_unset_tags_names_the_tags() {
-        let s = parse("ALTER TABLE c.s.t ALTER COLUMN email UNSET TAGS ('lt_uc', 'pii')");
-        assert_eq!(s.ops[0].column, "email");
-        assert_eq!(s.ops[0].tags, vec!["lt_uc", "pii"]);
-        assert_eq!(s.ops[0].action, TagAction::Unset);
-    }
-
-    #[test]
-    fn databricks_tag_keys_keep_dots_case_and_quoted_commas() {
-        // A tag key is a string literal: dots, case and commas inside the
-        // quotes are part of it, and an `=` inside a value does not split.
-        let s = parse(
-            "ALTER TABLE t ALTER COLUMN \"Email\" SET TAGS ('Live.PII' = 'a=b', 'x,y', \"dq\")",
-        );
-        assert_eq!(s.ops[0].column, "Email");
-        assert_eq!(s.ops[0].tags, vec!["Live.PII", "x,y", "dq"]);
-        assert_eq!(
-            s.ops[0].values.get("Live.PII").map(String::as_str),
-            Some("a=b")
-        );
-    }
-
-    #[test]
-    fn databricks_unset_tags_with_a_value_errors() {
-        let err = try_parse_set_tags("ALTER TABLE t ALTER COLUMN email UNSET TAGS ('k' = 'v')")
-            .expect_err("UNSET TAGS takes names only");
-        assert!(err.to_string().contains("without a value"), "{err}");
-    }
-
-    #[test]
-    fn databricks_malformed_column_tag_lists_error() {
-        for sql in [
-            "ALTER TABLE t ALTER COLUMN email SET TAGS ()",
-            "ALTER TABLE t ALTER COLUMN email SET TAGS ('k' = )",
-            "ALTER TABLE t ALTER COLUMN email SET TAGS 'k' = 'v'",
-            "ALTER TABLE t ALTER COLUMN email UNSET TAGS ()",
-            "ALTER TABLE t ALTER COLUMN email SET TAGS ('k' = 'v'",
-        ] {
-            assert!(try_parse_set_tags(sql).is_err(), "must error: {sql}");
+    fn row<'a>(label: &'a str, sql: &'a str, ops: Vec<OpWant<'a>>) -> ParseRow<'a> {
+        ParseRow {
+            label,
+            sql,
+            table: None,
+            n_ops: None,
+            ops,
         }
     }
 
     #[test]
-    fn databricks_table_level_tags_are_left_to_the_object_parser() {
-        for sql in [
-            "ALTER TABLE c.s.t SET TAGS ('lt_uc' = 'v')",
-            "ALTER TABLE c.s.t SET TAGS ('lt_uc')",
-            "ALTER TABLE c.s.t UNSET TAGS ('lt_uc')",
-        ] {
-            assert_eq!(try_parse_set_tags(sql).expect(sql), None, "{sql}");
+    fn set_tags_parse_table() {
+        let rows = vec![
+            ParseRow {
+                table: Some("sales.orders"),
+                n_ops: Some(1),
+                ..row(
+                    "native_set_single_column_multi_tag",
+                    "ALTER TABLE sales.orders SET TAGS (email = ('PII','GDPR'))",
+                    vec![OpWant {
+                        column: Some("email"),
+                        tags: Some(&["PII", "GDPR"]),
+                        action: Some(TagAction::Set),
+                        ..Default::default()
+                    }],
+                )
+            },
+            ParseRow {
+                n_ops: Some(2),
+                ..row(
+                    "native_set_multi_column",
+                    "ALTER TABLE t SET TAGS (email = ('PII'), salary = ('PII','CONF'))",
+                    vec![
+                        OpWant {
+                            column: Some("email"),
+                            tags: Some(&["PII"]),
+                            ..Default::default()
+                        },
+                        OpWant {
+                            column: Some("salary"),
+                            tags: Some(&["PII", "CONF"]),
+                            ..Default::default()
+                        },
+                    ],
+                )
+            },
+            // Tags may be bare identifiers, not just quoted strings.
+            row(
+                "native_set_bare_identifier_tags",
+                "ALTER TABLE t SET TAGS (email = (PII, GDPR))",
+                vec![OpWant {
+                    tags: Some(&["PII", "GDPR"]),
+                    ..Default::default()
+                }],
+            ),
+            // A quoted name holding `=` is still a name.
+            row(
+                "native_set_refuses_a_value_instead_of_storing_it_as_a_name/quoted_eq_is_a_name",
+                "ALTER TABLE t SET TAGS (ssn = ('a=b'))",
+                vec![OpWant {
+                    tags: Some(&["a=b"]),
+                    ..Default::default()
+                }],
+            ),
+            ParseRow {
+                n_ops: Some(2),
+                ..row(
+                    "native_unset_tags_removes_all",
+                    "ALTER TABLE t UNSET TAGS (email, salary)",
+                    vec![
+                        OpWant {
+                            column: Some("email"),
+                            tags: Some(&[]),
+                            action: Some(TagAction::Unset),
+                            ..Default::default()
+                        },
+                        OpWant {
+                            column: Some("salary"),
+                            action: Some(TagAction::Unset),
+                            ..Default::default()
+                        },
+                    ],
+                )
+            },
+            ParseRow {
+                n_ops: Some(1),
+                ..row(
+                    "snowflake_modify_column_set_tag_keeps_the_value",
+                    "ALTER TABLE t MODIFY COLUMN email SET TAG PII = 'true'",
+                    vec![OpWant {
+                        column: Some("email"),
+                        tags: Some(&["PII"]),
+                        action: Some(TagAction::Set),
+                        values_exact: Some(&[("PII", "true")]),
+                        ..Default::default()
+                    }],
+                )
+            },
+            row(
+                "snowflake_modify_column_multi_tag",
+                "ALTER TABLE t MODIFY COLUMN email SET TAG PII = 'true', GDPR = 'x'",
+                vec![OpWant {
+                    tags: Some(&["PII", "GDPR"]),
+                    values_has: &[("GDPR", "x")],
+                    ..Default::default()
+                }],
+            ),
+            row(
+                "an_empty_or_missing_value_is_key_only/snowflake",
+                "ALTER TABLE t MODIFY COLUMN email SET TAG PII = '', GDPR",
+                vec![OpWant {
+                    tags: Some(&["PII", "GDPR"]),
+                    values_exact: Some(&[]),
+                    ..Default::default()
+                }],
+            ),
+            row(
+                "an_empty_or_missing_value_is_key_only/databricks",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ('pii' = '')",
+                vec![OpWant {
+                    values_exact: Some(&[]),
+                    ..Default::default()
+                }],
+            ),
+            row(
+                "a_key_given_twice_keeps_the_last_value",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ('k' = 'a', 'k' = 'b')",
+                vec![OpWant {
+                    values_has: &[("k", "b")],
+                    ..Default::default()
+                }],
+            ),
+            // ALTER COLUMN is a synonym for MODIFY COLUMN.
+            row(
+                "snowflake_alter_column_synonym",
+                "ALTER TABLE t ALTER COLUMN email SET TAG PII",
+                vec![OpWant {
+                    column: Some("email"),
+                    tags: Some(&["PII"]),
+                    ..Default::default()
+                }],
+            ),
+            row(
+                "snowflake_unset_tag_named",
+                "ALTER TABLE t MODIFY COLUMN email UNSET TAG GDPR",
+                vec![OpWant {
+                    column: Some("email"),
+                    tags: Some(&["GDPR"]),
+                    action: Some(TagAction::Unset),
+                    ..Default::default()
+                }],
+            ),
+            ParseRow {
+                table: Some("c.s.t"),
+                n_ops: Some(1),
+                ..row(
+                    "databricks_column_set_tags_key_value_and_key_only/key_value",
+                    "ALTER TABLE c.s.t ALTER COLUMN email SET TAGS ('lt_uc' = 'v', 'pii')",
+                    vec![OpWant {
+                        column: Some("email"),
+                        tags: Some(&["lt_uc", "pii"]),
+                        action: Some(TagAction::Set),
+                        values_exact: Some(&[("lt_uc", "v")]),
+                        ..Default::default()
+                    }],
+                )
+            },
+            row(
+                "databricks_column_set_tags_key_value_and_key_only/lower_case_key_only",
+                "alter table c.s.t alter column email set tags ('lt_uc');",
+                vec![OpWant {
+                    tags: Some(&["lt_uc"]),
+                    action: Some(TagAction::Set),
+                    ..Default::default()
+                }],
+            ),
+            row(
+                "databricks_column_unset_tags_names_the_tags",
+                "ALTER TABLE c.s.t ALTER COLUMN email UNSET TAGS ('lt_uc', 'pii')",
+                vec![OpWant {
+                    column: Some("email"),
+                    tags: Some(&["lt_uc", "pii"]),
+                    action: Some(TagAction::Unset),
+                    ..Default::default()
+                }],
+            ),
+            // A tag key is a string literal: dots, case and commas inside the
+            // quotes are part of it, and an `=` inside a value does not split.
+            row(
+                "databricks_tag_keys_keep_dots_case_and_quoted_commas",
+                "ALTER TABLE t ALTER COLUMN \"Email\" SET TAGS ('Live.PII' = 'a=b', 'x,y', \"dq\")",
+                vec![OpWant {
+                    column: Some("Email"),
+                    tags: Some(&["Live.PII", "x,y", "dq"]),
+                    values_has: &[("Live.PII", "a=b")],
+                    ..Default::default()
+                }],
+            ),
+            // `SET TAG` is a prefix of `SET TAGS`; the singular form must
+            // still reach the Snowflake parser.
+            row(
+                "snowflake_singular_forms_still_parse_after_databricks_check/set",
+                "ALTER TABLE t ALTER COLUMN email SET TAG tags_owner = 'x'",
+                vec![OpWant {
+                    tags: Some(&["tags_owner"]),
+                    ..Default::default()
+                }],
+            ),
+            row(
+                "snowflake_singular_forms_still_parse_after_databricks_check/unset",
+                "ALTER TABLE t ALTER COLUMN email UNSET TAG tags_owner",
+                vec![OpWant {
+                    tags: Some(&["tags_owner"]),
+                    action: Some(TagAction::Unset),
+                    ..Default::default()
+                }],
+            ),
+            ParseRow {
+                table: Some("sales.orders"),
+                ..row(
+                    "quoted_table_and_column",
+                    r#"ALTER TABLE "sales"."orders" SET TAGS ("email" = ('PII'))"#,
+                    vec![OpWant {
+                        column: Some("email"),
+                        ..Default::default()
+                    }],
+                )
+            },
+            row(
+                "trailing_semicolon_ok",
+                "ALTER TABLE t SET TAGS (c = ('X'));",
+                vec![OpWant {
+                    tags: Some(&["X"]),
+                    ..Default::default()
+                }],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for r in rows {
+            let s = match try_parse_set_tags(r.sql) {
+                Ok(Some(s)) => s,
+                other => {
+                    failures.push(format!("{}: got {other:?}", r.label));
+                    continue;
+                }
+            };
+            if let Some(t) = r.table {
+                if s.table != t {
+                    failures.push(format!("{}: table {:?}, want {t:?}", r.label, s.table));
+                }
+            }
+            if let Some(n) = r.n_ops {
+                if s.ops.len() != n {
+                    failures.push(format!("{}: {} ops, want {n}", r.label, s.ops.len()));
+                }
+            }
+            for (i, want) in r.ops.iter().enumerate() {
+                let Some(op) = s.ops.get(i) else {
+                    failures.push(format!("{}: op {i} missing", r.label));
+                    continue;
+                };
+                if let Some(c) = want.column {
+                    if op.column != c {
+                        failures.push(format!(
+                            "{}: op {i} column {:?}, want {c:?}",
+                            r.label, op.column
+                        ));
+                    }
+                }
+                if let Some(t) = want.tags {
+                    if op.tags != t {
+                        failures.push(format!(
+                            "{}: op {i} tags {:?}, want {t:?}",
+                            r.label, op.tags
+                        ));
+                    }
+                }
+                if let Some(a) = &want.action {
+                    if op.action != *a {
+                        failures.push(format!(
+                            "{}: op {i} action {:?}, want {a:?}",
+                            r.label, op.action
+                        ));
+                    }
+                }
+                if let Some(v) = want.values_exact {
+                    let want_map: BTreeMap<String, String> = v
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    if op.values != want_map {
+                        failures.push(format!(
+                            "{}: op {i} values {:?}, want {want_map:?}",
+                            r.label, op.values
+                        ));
+                    }
+                }
+                for (k, v) in want.values_has {
+                    if op.values.get(*k).map(String::as_str) != Some(*v) {
+                        failures.push(format!(
+                            "{}: op {i} values {:?} lack {k}={v}",
+                            r.label, op.values
+                        ));
+                    }
+                }
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn a_list_mixing_table_and_column_tags_is_refused() {
-        for sql in [
-            "ALTER TABLE t SET TAGS ('k' = 'v', email = ('pii'))",
-            "ALTER TABLE t SET TAGS (email = ('pii'), 'k' = 'v')",
-            "ALTER TABLE t UNSET TAGS ('k', email)",
-        ] {
-            let msg = try_parse_set_tags(sql).expect_err(sql).to_string();
-            assert!(msg.contains("cannot mix"), "{sql}: {msg}");
+    fn set_tags_error_table() {
+        // (label, input, texts the error must contain; empty = any error)
+        let cases: [(&str, &str, &[&str]); 17] = [
+            // native_set_refuses_a_value_instead_of_storing_it_as_a_name
+            (
+                "native_set_refuses_a_value_instead_of_storing_it_as_a_name/1",
+                "ALTER TABLE t SET TAGS (ssn = ('live.pii' = 'high', 'PII'))",
+                &["takes tag names only", "ALTER COLUMN ssn SET TAGS"],
+            ),
+            (
+                "native_set_refuses_a_value_instead_of_storing_it_as_a_name/2",
+                "ALTER TABLE t SET TAGS (ssn = (PII = 'x'))",
+                &["takes tag names only", "ALTER COLUMN ssn SET TAGS"],
+            ),
+            (
+                "native_set_refuses_a_value_instead_of_storing_it_as_a_name/3",
+                "ALTER TABLE t SET TAGS (a = ('x'), ssn = ('PII', 'k'='v'))",
+                &["takes tag names only", "ALTER COLUMN ssn SET TAGS"],
+            ),
+            (
+                "databricks_unset_tags_with_a_value_errors",
+                "ALTER TABLE t ALTER COLUMN email UNSET TAGS ('k' = 'v')",
+                &["without a value"],
+            ),
+            // databricks_malformed_column_tag_lists_error
+            (
+                "databricks_malformed_column_tag_lists_error/empty_set",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ()",
+                &[],
+            ),
+            (
+                "databricks_malformed_column_tag_lists_error/missing_value",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ('k' = )",
+                &[],
+            ),
+            (
+                "databricks_malformed_column_tag_lists_error/no_parens",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS 'k' = 'v'",
+                &[],
+            ),
+            (
+                "databricks_malformed_column_tag_lists_error/empty_unset",
+                "ALTER TABLE t ALTER COLUMN email UNSET TAGS ()",
+                &[],
+            ),
+            (
+                "databricks_malformed_column_tag_lists_error/unclosed_paren",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ('k' = 'v'",
+                &[],
+            ),
+            // a_list_mixing_table_and_column_tags_is_refused
+            (
+                "a_list_mixing_table_and_column_tags_is_refused/table_first",
+                "ALTER TABLE t SET TAGS ('k' = 'v', email = ('pii'))",
+                &["cannot mix"],
+            ),
+            (
+                "a_list_mixing_table_and_column_tags_is_refused/column_first",
+                "ALTER TABLE t SET TAGS (email = ('pii'), 'k' = 'v')",
+                &["cannot mix"],
+            ),
+            (
+                "a_list_mixing_table_and_column_tags_is_refused/unset",
+                "ALTER TABLE t UNSET TAGS ('k', email)",
+                &["cannot mix"],
+            ),
+            // Recognizably SET TAGS but broken -> Err, not None (clear diagnostic).
+            (
+                "malformed_set_tags_errors/missing_value",
+                "ALTER TABLE t SET TAGS (email = )",
+                &[],
+            ),
+            (
+                "malformed_set_tags_errors/no_parens",
+                "ALTER TABLE t SET TAGS email = ('PII')",
+                &[],
+            ),
+            // `SET TAGS (email = ('PII'` is missing the closing `)` on both the
+            // tag list and the column's value list. Must Err (not None, not a
+            // wrong parse) and name the offending column.
+            (
+                "unbalanced_inner_paren_errors_and_names_column",
+                "ALTER TABLE t SET TAGS (email = ('PII'",
+                &["email"],
+            ),
+            // Junk after the closing `)` of the tag list must not be silently
+            // ignored: it indicates a malformed statement.
+            (
+                "trailing_garbage_after_tag_list_errors",
+                "ALTER TABLE t SET TAGS (email = ('PII')) junk",
+                &[],
+            ),
+            // An unterminated double-quote in an identifier must error instead
+            // of silently truncating the rest of the statement.
+            (
+                "unterminated_quoted_identifier_errors",
+                r#"ALTER TABLE "orders SET TAGS (email = ('PII'))"#,
+                &["unterminated"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, texts) in cases {
+            match try_parse_set_tags(sql) {
+                Err(e) => {
+                    let msg = e.to_string();
+                    for t in texts {
+                        if !msg.contains(t) {
+                            failures.push(format!("{label}: error {msg:?} lacks {t:?}"));
+                        }
+                    }
+                }
+                other => failures.push(format!("{label}: got {other:?}, want Err")),
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn snowflake_singular_forms_still_parse_after_databricks_check() {
-        // `SET TAG` is a prefix of `SET TAGS`; the singular form must still
-        // reach the Snowflake parser.
-        let s = parse("ALTER TABLE t ALTER COLUMN email SET TAG tags_owner = 'x'");
-        assert_eq!(s.ops[0].tags, vec!["tags_owner"]);
-        let s = parse("ALTER TABLE t ALTER COLUMN email UNSET TAG tags_owner");
-        assert_eq!(s.ops[0].tags, vec!["tags_owner"]);
-        assert_eq!(s.ops[0].action, TagAction::Unset);
-    }
-
-    #[test]
-    fn quoted_table_and_column() {
-        let s = parse(r#"ALTER TABLE "sales"."orders" SET TAGS ("email" = ('PII'))"#);
-        assert_eq!(s.table, "sales.orders");
-        assert_eq!(s.ops[0].column, "email");
-    }
-
-    #[test]
-    fn trailing_semicolon_ok() {
-        let s = parse("ALTER TABLE t SET TAGS (c = ('X'));");
-        assert_eq!(s.ops[0].tags, vec!["X"]);
-    }
-
-    #[test]
-    fn not_set_tags_returns_none() {
-        // SET TBLPROPERTIES, ADD COLUMN, ALTER COLUMN TYPE, CREATE/DROP TAG must
-        // all fall through (Ok(None)).
-        for sql in [
-            "ALTER TABLE t SET TBLPROPERTIES ('write.format.default' = 'parquet')",
-            "ALTER TABLE t ADD COLUMN x INT",
-            "ALTER TABLE t ALTER COLUMN x TYPE BIGINT",
-            "ALTER TABLE t CREATE TAG v1",
-            "ALTER TABLE t DROP TAG v1",
-            "SELECT 1",
-        ] {
-            assert!(
-                try_parse_set_tags(sql).unwrap().is_none(),
-                "must not claim: {sql}"
-            );
+    fn set_tags_not_claimed_table() {
+        // Databricks table-level tags are left to the object parser; the rest
+        // (SET TBLPROPERTIES, ADD COLUMN, ALTER COLUMN TYPE, CREATE/DROP TAG)
+        // must all fall through (Ok(None)).
+        let cases = [
+            (
+                "databricks_table_level_tags_are_left_to_the_object_parser/set_kv",
+                "ALTER TABLE c.s.t SET TAGS ('lt_uc' = 'v')",
+            ),
+            (
+                "databricks_table_level_tags_are_left_to_the_object_parser/set_key",
+                "ALTER TABLE c.s.t SET TAGS ('lt_uc')",
+            ),
+            (
+                "databricks_table_level_tags_are_left_to_the_object_parser/unset",
+                "ALTER TABLE c.s.t UNSET TAGS ('lt_uc')",
+            ),
+            (
+                "not_set_tags_returns_none/tblproperties",
+                "ALTER TABLE t SET TBLPROPERTIES ('write.format.default' = 'parquet')",
+            ),
+            (
+                "not_set_tags_returns_none/add_column",
+                "ALTER TABLE t ADD COLUMN x INT",
+            ),
+            (
+                "not_set_tags_returns_none/alter_column_type",
+                "ALTER TABLE t ALTER COLUMN x TYPE BIGINT",
+            ),
+            (
+                "not_set_tags_returns_none/create_tag",
+                "ALTER TABLE t CREATE TAG v1",
+            ),
+            (
+                "not_set_tags_returns_none/drop_tag",
+                "ALTER TABLE t DROP TAG v1",
+            ),
+            ("not_set_tags_returns_none/select", "SELECT 1"),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            match try_parse_set_tags(sql) {
+                Ok(None) => {}
+                other => failures.push(format!("{label}: got {other:?}, want Ok(None)")),
+            }
         }
-    }
-
-    #[test]
-    fn malformed_set_tags_errors() {
-        // Recognizably SET TAGS but broken -> Err, not None (clear diagnostic).
-        assert!(try_parse_set_tags("ALTER TABLE t SET TAGS (email = )").is_err());
-        assert!(try_parse_set_tags("ALTER TABLE t SET TAGS email = ('PII')").is_err());
-    }
-
-    #[test]
-    fn unbalanced_inner_paren_errors_and_names_column() {
-        // `SET TAGS (email = ('PII'` — missing the closing `)` on both the tag
-        // list and the column's value list. Must Err (not None, not a wrong
-        // parse) and name the offending column.
-        let err = try_parse_set_tags("ALTER TABLE t SET TAGS (email = ('PII'")
-            .expect_err("unbalanced parens must error");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("email"),
-            "error must name the column, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn trailing_garbage_after_tag_list_errors() {
-        // Junk after the closing `)` of the tag list must not be silently
-        // ignored -- it indicates a malformed statement.
-        assert!(
-            try_parse_set_tags("ALTER TABLE t SET TAGS (email = ('PII')) junk").is_err(),
-            "trailing garbage after the tag list must error"
-        );
-    }
-
-    #[test]
-    fn unterminated_quoted_identifier_errors() {
-        // An unterminated double-quote in an identifier must error instead of
-        // silently truncating the rest of the statement.
-        let err = try_parse_set_tags(r#"ALTER TABLE "orders SET TAGS (email = ('PII'))"#)
-            .expect_err("unterminated quote must error");
-        assert!(
-            err.to_string().contains("unterminated"),
-            "error must mention the unterminated quote, got: {err}"
-        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
 
@@ -886,22 +1103,6 @@ mod masking_policy_parse_tests {
             assert_eq!(op.policy, None, "{sql}: UNSET always detaches");
             assert_eq!(op.column, "ssn");
         }
-    }
-
-    /// THE ordering test. "SET MASKING POLICY" is a SUFFIX of
-    /// "UNSET MASKING POLICY", so checking SET first matches the UNSET input and
-    /// turns a detach into an attach: it would leave the column masked when the
-    /// caller asked to unmask, or attach a garbage policy name.
-    ///
-    /// Mutation-verified: forcing the SET branch to be evaluated first fails this
-    /// test and `the_detach_form_parses_with_and_without_a_name`.
-    #[test]
-    fn unset_is_never_read_as_set() {
-        let op =
-            try_parse_masking_policy("ALTER TABLE c.ns.t MODIFY COLUMN ssn UNSET MASKING POLICY")
-                .expect("parse")
-                .expect("recognised");
-        assert_eq!(op.policy, None, "UNSET must detach, never attach");
     }
 
     #[test]

@@ -332,27 +332,44 @@ mod tests {
     }
 
     #[test]
-    fn single_i64_ascending() {
-        let out = z(vec![i64col(vec![Some(1), Some(2), Some(100)])]);
-        assert!(out[0] < out[1]);
-        assert!(out[1] < out[2]);
-    }
-
-    #[test]
-    fn single_i64_negatives() {
-        let out = z(vec![i64col(vec![Some(-5), Some(-1), Some(0), Some(3)])]);
-        assert!(out[0] < out[1]);
-        assert!(out[1] < out[2]);
-        assert!(out[2] < out[3]);
-    }
-
-    #[test]
-    fn single_f64_ordering() {
-        let out = z(vec![
-            Arc::new(Float64Array::from(vec![Some(-1.5), Some(0.0), Some(2.5)])) as ArrayRef,
-        ]);
-        assert!(out[0] < out[1]);
-        assert!(out[1] < out[2]);
+    fn zorder_key_is_order_preserving_table() {
+        // Each column is given in ascending order; the keys must be strictly
+        // ascending too.
+        let cases: Vec<(&str, ArrayRef)> = vec![
+            (
+                "single_i64_ascending",
+                i64col(vec![Some(1), Some(2), Some(100)]),
+            ),
+            (
+                "single_i64_negatives",
+                i64col(vec![Some(-5), Some(-1), Some(0), Some(3)]),
+            ),
+            (
+                "single_f64_ordering",
+                Arc::new(Float64Array::from(vec![Some(-1.5), Some(0.0), Some(2.5)])) as ArrayRef,
+            ),
+            // null must sort before any non-null here
+            ("null_sorts_first", i64col(vec![None, Some(-1), Some(5)])),
+            (
+                "boolean_false_before_true",
+                Arc::new(BooleanArray::from(vec![Some(false), Some(true)])) as ArrayRef,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, col) in cases {
+            let out = z(vec![col]);
+            for (i, w) in out.windows(2).enumerate() {
+                if w[0] >= w[1] {
+                    failures.push(format!(
+                        "{label}: key {i} {:?} is not below key {} {:?}",
+                        w[0],
+                        i + 1,
+                        w[1]
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -382,21 +399,6 @@ mod tests {
             Some(b"aba"),
         ])) as ArrayRef]);
         assert_eq!(plain, bin);
-    }
-
-    #[test]
-    fn null_sorts_first() {
-        let out = z(vec![i64col(vec![None, Some(-1), Some(5)])]);
-        assert!(out[0] < out[1], "null must sort before any non-null here");
-        assert!(out[1] < out[2]);
-    }
-
-    #[test]
-    fn boolean_false_before_true() {
-        let out = z(vec![
-            Arc::new(BooleanArray::from(vec![Some(false), Some(true)])) as ArrayRef,
-        ]);
-        assert!(out[0] < out[1]);
     }
 
     #[test]

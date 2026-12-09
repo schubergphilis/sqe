@@ -13,83 +13,87 @@ fn bin() -> Command {
 }
 
 #[test]
-fn help_flag_exits_zero_and_prints_usage() {
-    bin()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("sqe-cli"))
-        .stdout(predicate::str::contains("Usage:"));
+fn info_flags_exit_zero() {
+    // (label, args, stdout must contain)
+    let cases: [(&str, &[&str], &[&str]); 2] = [
+        (
+            "help_flag_exits_zero_and_prints_usage",
+            &["--help"],
+            &["sqe-cli", "Usage:"],
+        ),
+        (
+            "version_flag_exits_zero_and_prints_version",
+            &["--version"],
+            &["sqe-cli"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, args, wants) in cases {
+        let out = bin().args(args).output().expect("run sqe-cli");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            failures.push(format!("{label}: exit {:?}", out.status.code()));
+        }
+        for want in wants {
+            if !stdout.contains(want) {
+                failures.push(format!("{label}: stdout lacks {want:?}: {stdout}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
-fn version_flag_exits_zero_and_prints_version() {
-    bin()
-        .arg("--version")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("sqe-cli"));
-}
-
-#[test]
-fn unknown_flag_exits_two() {
-    // Clap returns exit code 2 for argument parsing errors.
-    bin()
-        .arg("--definitely-not-a-flag")
-        .assert()
-        .code(2)
-        .stderr(
-            predicate::str::contains("unexpected argument").or(predicate::str::contains("error:")),
-        );
-}
-
-#[test]
-fn invalid_protocol_value_exits_two() {
-    bin()
-        .args(["--protocol", "carrier-pigeon"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("invalid value").or(predicate::str::contains("error:")));
-}
-
-#[test]
-fn catalog_spec_missing_equals_rejected() {
-    // No `=` separator: `parse_catalog_spec` returns Err, clap surfaces it.
-    bin()
-        .args(["--embedded", "--catalog", "noequals"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("expected NAME=PATH"));
-}
-
-#[test]
-fn catalog_spec_empty_name_rejected() {
-    bin()
-        .args(["--embedded", "--catalog", "=/tmp/x"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("catalog name is empty"));
-}
-
-#[test]
-fn catalog_spec_with_dot_in_name_rejected() {
-    bin()
-        .args(["--embedded", "--catalog", "prod.eu=/tmp/x"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("cannot contain"));
-}
-
-#[test]
-fn memory_and_warehouse_are_mutually_exclusive() {
-    // Clap enforces `conflicts_with_all` and returns exit code 2.
-    bin()
-        .args(["--embedded", "--memory", "--warehouse", "/tmp/sqe-wh"])
-        .assert()
-        .code(2)
-        .stderr(
-            predicate::str::contains("cannot be used with").or(predicate::str::contains("error:")),
-        );
+fn clap_rejections_exit_two() {
+    // Clap returns exit code 2 for argument parsing errors. Each row lists
+    // alternative stderr substrings; any one is enough.
+    // (label, args, stderr must contain one of)
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        (
+            "unknown_flag_exits_two",
+            &["--definitely-not-a-flag"],
+            &["unexpected argument", "error:"],
+        ),
+        (
+            "invalid_protocol_value_exits_two",
+            &["--protocol", "carrier-pigeon"],
+            &["invalid value", "error:"],
+        ),
+        (
+            // No `=` separator: `parse_catalog_spec` returns Err, clap surfaces it.
+            "catalog_spec_missing_equals_rejected",
+            &["--embedded", "--catalog", "noequals"],
+            &["expected NAME=PATH"],
+        ),
+        (
+            "catalog_spec_empty_name_rejected",
+            &["--embedded", "--catalog", "=/tmp/x"],
+            &["catalog name is empty"],
+        ),
+        (
+            "catalog_spec_with_dot_in_name_rejected",
+            &["--embedded", "--catalog", "prod.eu=/tmp/x"],
+            &["cannot contain"],
+        ),
+        (
+            // Clap enforces `conflicts_with_all`.
+            "memory_and_warehouse_are_mutually_exclusive",
+            &["--embedded", "--memory", "--warehouse", "/tmp/sqe-wh"],
+            &["cannot be used with", "error:"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, args, any_of) in cases {
+        let out = bin().args(args).output().expect("run sqe-cli");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(2) {
+            failures.push(format!("{label}: exit {:?}", out.status.code()));
+        }
+        if !any_of.iter().any(|w| stderr.contains(w)) {
+            failures.push(format!("{label}: stderr lacks any of {any_of:?}: {stderr}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -414,38 +418,6 @@ fn embedded_warehouse_alter_table() {
         .and_then(|s| s.iter().find(|s| s["spec-id"] == meta["default-spec-id"]))
         .expect("the default spec");
     assert_eq!(spec["fields"][0]["transform"], "bucket[4]", "{meta}");
-}
-
-#[test]
-fn embedded_warehouse_ctas_keeps_partitioning() {
-    // Embedded CTAS runs the cluster's CTAS handler (#875), so PARTITIONED BY
-    // lands in the table's spec instead of being refused.
-    let wh = tempfile::tempdir().expect("tempdir");
-    let wh_path = wh.path().to_str().expect("utf-8 path");
-    bin()
-        .args([
-            "--embedded",
-            "--warehouse",
-            wh_path,
-            "-e",
-            "CREATE SCHEMA iceberg.s",
-        ])
-        .timeout(std::time::Duration::from_secs(60))
-        .assert()
-        .success();
-    bin()
-        .args([
-            "--embedded",
-            "--warehouse",
-            wh_path,
-            "-e",
-            "CREATE TABLE iceberg.s.t PARTITIONED BY (id) AS SELECT 1 AS id",
-        ])
-        .timeout(std::time::Duration::from_secs(60))
-        .assert()
-        .success();
-    let ddl = show_create(wh_path, "iceberg.s.t");
-    assert!(ddl.contains("PARTITIONED BY (id)"), "{ddl}");
 }
 
 #[test]

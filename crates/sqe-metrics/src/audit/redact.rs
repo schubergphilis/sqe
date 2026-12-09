@@ -251,103 +251,215 @@ mod tests {
     }
 
     #[test]
-    fn drop_mode_removes_identifier_entirely() {
-        let sql = "SELECT email FROM users";
-        let out = mask_gdpr_columns(sql, &["email".into()], GdprIdentifierMode::Drop, "s1");
-        assert!(!out.contains("email"));
+    fn mask_gdpr_columns_table() {
+        // (label, sql, mode, substrings the output must hold, substrings it
+        // must not, whether the output must equal the input)
+        let cases: Vec<(&str, &str, GdprIdentifierMode, Vec<&str>, Vec<&str>, bool)> = vec![
+            (
+                "drop_mode_removes_identifier_entirely",
+                "SELECT email FROM users",
+                GdprIdentifierMode::Drop,
+                vec![],
+                vec!["email"],
+                false,
+            ),
+            (
+                "keep_mode_keeps_identifier_but_strips_value",
+                "SELECT id FROM users WHERE email = 'alice@x.io'",
+                GdprIdentifierMode::Keep,
+                vec!["email"],
+                vec!["alice@x.io"],
+                false,
+            ),
+            (
+                "non_gdpr_columns_untouched",
+                "SELECT id FROM users WHERE country = 'NL'",
+                GdprIdentifierMode::Tokenize,
+                vec![],
+                vec![],
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, mode, present, absent, unchanged) in cases {
+            let out = mask_gdpr_columns(sql, &["email".into()], mode, "s1");
+            for needle in present {
+                if !out.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {out}"));
+                }
+            }
+            for needle in absent {
+                if out.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} must not appear in {out}"));
+                }
+            }
+            if unchanged && out != sql {
+                failures.push(format!("{label}: got {out:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn keep_mode_keeps_identifier_but_strips_value() {
-        let sql = "SELECT id FROM users WHERE email = 'alice@x.io'";
-        let out = mask_gdpr_columns(sql, &["email".into()], GdprIdentifierMode::Keep, "s1");
-        assert!(out.contains("email"));
-        assert!(!out.contains("alice@x.io"));
+    fn redact_pii_patterns_table() {
+        // (label, sql, substrings the output must hold, substrings it must not)
+        let cases = [
+            (
+                "redact_email_in_where_clause",
+                "SELECT * FROM users WHERE email = 'alice@example.com'",
+                vec!["[EMAIL]"],
+                vec!["alice@example.com"],
+            ),
+            (
+                "redact_ssn",
+                "SELECT * FROM records WHERE ssn = '123-45-6789'",
+                vec!["[SSN]"],
+                vec!["123-45-6789"],
+            ),
+            (
+                "redact_phone",
+                "SELECT * FROM contacts WHERE phone = '(555) 123-4567'",
+                vec!["[PHONE]"],
+                vec![],
+            ),
+            (
+                "redact_multiple_patterns",
+                "INSERT INTO users (email, ssn) VALUES ('bob@test.com', '987-65-4321')",
+                vec!["[EMAIL]", "[SSN]"],
+                vec!["bob@test.com"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, present, absent) in cases {
+            let redacted = redact_pii(sql);
+            for needle in present {
+                if !redacted.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {redacted}"));
+                }
+            }
+            for needle in absent {
+                if redacted.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} must not appear in {redacted}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn non_gdpr_columns_untouched() {
-        let sql = "SELECT id FROM users WHERE country = 'NL'";
-        let out = mask_gdpr_columns(sql, &["email".into()], GdprIdentifierMode::Tokenize, "s1");
-        assert_eq!(out, sql);
-    }
-
-    #[test]
-    fn redact_email_in_where_clause() {
-        let sql = "SELECT * FROM users WHERE email = 'alice@example.com'";
-        let redacted = redact_pii(sql);
-        assert!(!redacted.contains("alice@example.com"));
-        assert!(redacted.contains("[EMAIL]"));
-    }
-
-    #[test]
-    fn redact_ssn() {
-        let sql = "SELECT * FROM records WHERE ssn = '123-45-6789'";
-        let redacted = redact_pii(sql);
-        assert!(!redacted.contains("123-45-6789"));
-        assert!(redacted.contains("[SSN]"));
-    }
-
-    #[test]
-    fn redact_phone() {
-        let sql = "SELECT * FROM contacts WHERE phone = '(555) 123-4567'";
-        let redacted = redact_pii(sql);
-        assert!(redacted.contains("[PHONE]"));
-    }
-
-    #[test]
-    fn no_redaction_for_normal_sql() {
-        let sql = "SELECT id, name FROM products WHERE category = 'electronics'";
-        let redacted = redact_pii(sql);
-        assert_eq!(redacted, sql);
-    }
-
-    #[test]
-    fn redact_multiple_patterns() {
-        let sql = "INSERT INTO users (email, ssn) VALUES ('bob@test.com', '987-65-4321')";
-        let redacted = redact_pii(sql);
-        assert!(redacted.contains("[EMAIL]"));
-        assert!(redacted.contains("[SSN]"));
-        assert!(!redacted.contains("bob@test.com"));
+    fn redact_pii_unchanged_table() {
+        let cases = [
+            (
+                "no_redaction_for_normal_sql",
+                "SELECT id, name FROM products WHERE category = 'electronics'",
+            ),
+            (
+                "redact_does_not_touch_column_named_token",
+                "SELECT token FROM creds WHERE id = 1",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in cases {
+            let redacted = redact_pii(sql);
+            if redacted != sql {
+                failures.push(format!("{label}: got {redacted:?}, want unchanged {sql:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // --- Secret-literal redaction (issue #4 regression tests) ---
 
     #[test]
-    fn redact_create_secret_bearer_token() {
-        let sql = "CREATE SECRET my_token (TYPE bearer, TOKEN 'eyJhbGciOiJSUzI1NiJ9.payload.sig')";
-        let redacted = redact_pii(sql);
-        assert!(
-            !redacted.contains("eyJhbGciOiJSUzI1NiJ9.payload.sig"),
-            "bearer token literal must not survive: {redacted}"
-        );
-        assert!(redacted.contains("[REDACTED]"));
-        assert!(redacted.to_uppercase().contains("TOKEN"));
-    }
-
-    #[test]
-    fn redact_create_secret_password() {
-        let sql = "CREATE SECRET my_pw (TYPE password, PASSWORD 'hunter2!correct horse')";
-        let redacted = redact_pii(sql);
-        assert!(!redacted.contains("hunter2!correct horse"));
-        assert!(redacted.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn redact_create_secret_aws_keys() {
-        // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- AWS's documented example key, redaction test input
-        let sql = "CREATE SECRET aws (TYPE aws, ACCESS_KEY_ID 'AKIAIOSFODNN7EXAMPLE', \
-            SECRET_ACCESS_KEY 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', \
-            SESSION_TOKEN 'FQoDYXdzEPv...EXAMPLE')";
-        let redacted = redact_pii(sql);
-        // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- AWS's documented example key, asserting it is redacted
-        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"), "{redacted}");
-        assert!(
-            !redacted.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-            "{redacted}"
-        );
-        assert!(!redacted.contains("FQoDYXdzEPv...EXAMPLE"), "{redacted}");
-        assert!(redacted.matches("[REDACTED]").count() >= 3);
+    fn redact_secret_literals_table() {
+        // (label, sql, literals that must not survive, substrings the output
+        // must hold, minimum [REDACTED] count, substring of the uppercased
+        // output)
+        let cases: Vec<(&str, &str, Vec<&str>, Vec<&str>, usize, Option<&str>)> = vec![
+            (
+                "redact_create_secret_bearer_token",
+                "CREATE SECRET my_token (TYPE bearer, TOKEN 'eyJhbGciOiJSUzI1NiJ9.payload.sig')",
+                vec!["eyJhbGciOiJSUzI1NiJ9.payload.sig"],
+                vec![],
+                1,
+                Some("TOKEN"),
+            ),
+            (
+                "redact_create_secret_password",
+                "CREATE SECRET my_pw (TYPE password, PASSWORD 'hunter2!correct horse')",
+                vec!["hunter2!correct horse"],
+                vec![],
+                1,
+                None,
+            ),
+            (
+                "redact_create_secret_aws_keys",
+                // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- AWS's documented example key, redaction test input
+                "CREATE SECRET aws (TYPE aws, ACCESS_KEY_ID 'AKIAIOSFODNN7EXAMPLE', \
+                SECRET_ACCESS_KEY 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', \
+                SESSION_TOKEN 'FQoDYXdzEPv...EXAMPLE')",
+                // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- AWS's documented example key, asserting it is redacted
+                vec![
+                    "AKIAIOSFODNN7EXAMPLE",
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                    "FQoDYXdzEPv...EXAMPLE",
+                ],
+                vec![],
+                3,
+                None,
+            ),
+            (
+                "redact_secret_kv_equals_style",
+                "CREATE SECRET s WITH (token = 'abc.def.ghi', password = 'hunter2')",
+                vec!["abc.def.ghi", "hunter2"],
+                vec![],
+                0,
+                None,
+            ),
+            (
+                "redact_secret_case_insensitive",
+                "CREATE SECRET x (token 'abc', Password 'def', api_key 'ghi')",
+                vec!["'abc'", "'def'", "'ghi'"],
+                vec![],
+                0,
+                None,
+            ),
+            (
+                // #733: `''` inside the literal must not end the match early.
+                "redact_secret_with_doubled_quote_escape",
+                "CREATE SECRET s (TYPE password, PASSWORD 'it''s-secret-tail')",
+                vec!["secret-tail"],
+                vec!["PASSWORD '[REDACTED]'"],
+                0,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, leaked, present, min_redacted, upper) in cases {
+            let redacted = redact_pii(sql);
+            for needle in leaked {
+                if redacted.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} survived: {redacted}"));
+                }
+            }
+            for needle in present {
+                if !redacted.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {redacted}"));
+                }
+            }
+            let count = redacted.matches("[REDACTED]").count();
+            if count < min_redacted {
+                failures.push(format!(
+                    "{label}: {count} [REDACTED] markers, want >= {min_redacted}: {redacted}"
+                ));
+            }
+            if let Some(needle) = upper {
+                if !redacted.to_uppercase().contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {redacted}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// DuckDB-style S3 secrets spell the access key id `KEY_ID`. The pattern
@@ -366,32 +478,6 @@ mod tests {
         // A column that merely ends in _ID is not a credential keyword.
         let plain = redact_pii("SELECT * FROM t WHERE customer_id = '42'");
         assert!(plain.contains("'42'"), "{plain}");
-    }
-
-    #[test]
-    fn redact_secret_kv_equals_style() {
-        let sql = "CREATE SECRET s WITH (token = 'abc.def.ghi', password = 'hunter2')";
-        let redacted = redact_pii(sql);
-        assert!(!redacted.contains("abc.def.ghi"));
-        assert!(!redacted.contains("hunter2"));
-    }
-
-    #[test]
-    fn redact_secret_case_insensitive() {
-        let sql = "CREATE SECRET x (token 'abc', Password 'def', api_key 'ghi')";
-        let redacted = redact_pii(sql);
-        assert!(!redacted.contains("'abc'"));
-        assert!(!redacted.contains("'def'"));
-        assert!(!redacted.contains("'ghi'"));
-    }
-
-    #[test]
-    fn redact_secret_with_doubled_quote_escape() {
-        // #733: `''` inside the literal must not end the match early.
-        let sql = "CREATE SECRET s (TYPE password, PASSWORD 'it''s-secret-tail')";
-        let redacted = redact_pii(sql);
-        assert!(!redacted.contains("secret-tail"), "{redacted}");
-        assert!(redacted.contains("PASSWORD '[REDACTED]'"), "{redacted}");
     }
 
     #[test]
@@ -444,13 +530,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn redact_does_not_touch_column_named_token() {
-        let sql = "SELECT token FROM creds WHERE id = 1";
-        let redacted = redact_pii(sql);
-        assert_eq!(redacted, sql);
-    }
-
     // --- SQL-07: literal stripping for lineage sinks ---
 
     #[test]
@@ -495,30 +574,45 @@ mod tests {
     }
 
     #[test]
-    fn strip_literals_handles_escaped_quotes() {
-        let sql = "SELECT * FROM t WHERE name = 'O''Brien'";
-        let stripped = strip_sql_literals(sql);
-        assert!(
-            !stripped.contains("Brien"),
-            "escaped-quote literal leaked: {stripped}"
-        );
-        assert!(stripped.contains("'?'"));
-    }
-
-    #[test]
-    fn strip_literals_total_on_unterminated_quote() {
-        // Must not panic; consumes to end of input.
-        let sql = "SELECT * FROM t WHERE x = 'oops";
-        let stripped = strip_sql_literals(sql);
-        assert!(!stripped.contains("oops"));
-    }
-
-    #[test]
-    fn strip_literals_preserves_non_ascii_structure() {
-        // Non-ASCII identifier/comment bytes must pass through without panic.
-        let sql = "SELECT * FROM t -- café WHERE x = 'sécret'";
-        let stripped = strip_sql_literals(sql);
-        assert!(!stripped.contains("sécret"));
-        assert!(stripped.contains("café"));
+    fn strip_sql_literals_table() {
+        // (label, sql, substrings the output must not hold, substrings it must)
+        let cases = [
+            (
+                "strip_literals_handles_escaped_quotes",
+                "SELECT * FROM t WHERE name = 'O''Brien'",
+                vec!["Brien"],
+                vec!["'?'"],
+            ),
+            // Must not panic; consumes to end of input.
+            (
+                "strip_literals_total_on_unterminated_quote",
+                "SELECT * FROM t WHERE x = 'oops",
+                vec!["oops"],
+                vec![],
+            ),
+            // Non-ASCII identifier/comment bytes must pass through without
+            // panic.
+            (
+                "strip_literals_preserves_non_ascii_structure",
+                "SELECT * FROM t -- café WHERE x = 'sécret'",
+                vec!["sécret"],
+                vec!["café"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, absent, present) in cases {
+            let stripped = strip_sql_literals(sql);
+            for needle in absent {
+                if stripped.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} leaked: {stripped}"));
+                }
+            }
+            for needle in present {
+                if !stripped.contains(needle) {
+                    failures.push(format!("{label}: {needle:?} missing from {stripped}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

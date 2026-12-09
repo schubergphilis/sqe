@@ -507,315 +507,239 @@ mod tests {
         }
     }
 
+    /// Each row converts its filters (AND-ed together) and expects either a
+    /// predicate or `None` (not pushed down).
     #[test]
-    fn test_eq() {
-        let expr = binary(col("a"), Operator::Eq, lit_i64(42));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("a").equal_to(Datum::long(42)));
-    }
-
-    #[test]
-    fn test_neq() {
-        let expr = binary(col("a"), Operator::NotEq, lit_i64(7));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("a").not_equal_to(Datum::long(7)));
-    }
-
-    #[test]
-    fn test_lt() {
-        let expr = binary(col("a"), Operator::Lt, lit_i64(10));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("a").less_than(Datum::long(10)));
-    }
-
-    #[test]
-    fn test_lteq() {
-        let expr = binary(col("a"), Operator::LtEq, lit_i64(10));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("a").less_than_or_equal_to(Datum::long(10))
-        );
-    }
-
-    #[test]
-    fn test_gt() {
-        let expr = binary(col("a"), Operator::Gt, lit_i64(10));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("a").greater_than(Datum::long(10)));
-    }
-
-    #[test]
-    fn test_gteq() {
-        let expr = binary(col("a"), Operator::GtEq, lit_i64(10));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("a").greater_than_or_equal_to(Datum::long(10))
-        );
-    }
-
-    // ─── Reversed operand (literal on left) ────────────────────────
-
-    #[test]
-    fn test_reversed_operand() {
-        // 5 < col  =>  col > 5
-        let expr = binary(lit_i64(5), Operator::Lt, col("x"));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("x").greater_than(Datum::long(5)));
-    }
-
-    // ─── IS NULL / IS NOT NULL ─────────────────────────────────────
-
-    #[test]
-    fn test_is_null() {
-        let expr = Expr::IsNull(Box::new(col("a")));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("a").is_null());
-    }
-
-    #[test]
-    fn test_is_not_null() {
-        let expr = Expr::IsNotNull(Box::new(col("a")));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("a").is_not_null());
-    }
-
-    // ─── AND / OR / NOT ────────────────────────────────────────────
-
-    #[test]
-    fn test_and() {
-        let left = binary(col("a"), Operator::Gt, lit_i64(1));
-        let right = binary(col("b"), Operator::Eq, lit_str("x"));
-        let expr = binary(left, Operator::And, right);
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        let expected = Predicate::and(
-            Reference::new("a").greater_than(Datum::long(1)),
-            Reference::new("b").equal_to(Datum::string("x")),
-        );
-        assert_eq!(pred, expected);
-    }
-
-    #[test]
-    fn test_or() {
-        let left = binary(col("a"), Operator::Gt, lit_i64(1));
-        let right = binary(col("b"), Operator::Lt, lit_i64(5));
-        let expr = binary(left, Operator::Or, right);
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        let expected = Predicate::or(
-            Reference::new("a").greater_than(Datum::long(1)),
-            Reference::new("b").less_than(Datum::long(5)),
-        );
-        assert_eq!(pred, expected);
-    }
-
-    #[test]
-    fn test_not() {
-        let inner = binary(col("a"), Operator::Eq, lit_i64(1));
-        let expr = Expr::Not(Box::new(inner));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, !Reference::new("a").equal_to(Datum::long(1)));
-    }
-
-    // ─── IN / NOT IN ───────────────────────────────────────────────
-
-    #[test]
-    fn test_in_list() {
-        let expr = Expr::InList(datafusion::logical_expr::expr::InList {
-            expr: Box::new(col("a")),
-            list: vec![lit_i64(1), lit_i64(2), lit_i64(3)],
-            negated: false,
-        });
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("a").is_in([Datum::long(1), Datum::long(2), Datum::long(3)])
-        );
-    }
-
-    #[test]
-    fn test_not_in_list() {
-        let expr = Expr::InList(datafusion::logical_expr::expr::InList {
-            expr: Box::new(col("a")),
-            list: vec![lit_i64(1), lit_i64(2)],
-            negated: true,
-        });
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("a").is_not_in([Datum::long(1), Datum::long(2)])
-        );
-    }
-
-    // ─── LIKE (prefix pattern) ─────────────────────────────────────
-
-    #[test]
-    fn test_like_prefix() {
-        let expr = Expr::Like(Like {
-            negated: false,
-            expr: Box::new(col("name")),
-            pattern: Box::new(lit_str("foo%")),
-            escape_char: None,
-            case_insensitive: false,
-        });
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("name").starts_with(Datum::string("foo"))
-        );
-    }
-
-    #[test]
-    fn test_not_like_prefix() {
-        let expr = Expr::Like(Like {
-            negated: true,
-            expr: Box::new(col("name")),
-            pattern: Box::new(lit_str("bar%")),
-            escape_char: None,
-            case_insensitive: false,
-        });
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("name").not_starts_with(Datum::string("bar"))
-        );
-    }
-
-    #[test]
-    fn test_like_complex_pattern_not_pushed_down() {
-        let expr = Expr::Like(Like {
-            negated: false,
-            expr: Box::new(col("name")),
-            pattern: Box::new(lit_str("fo%o")),
-            escape_char: None,
-            case_insensitive: false,
-        });
-        assert!(convert_filters_to_predicate(&[expr]).is_none());
-    }
-
-    #[test]
-    fn test_ilike_not_pushed_down() {
-        let expr = Expr::Like(Like {
-            negated: false,
-            expr: Box::new(col("name")),
-            pattern: Box::new(lit_str("foo%")),
-            escape_char: None,
-            case_insensitive: true,
-        });
-        assert!(convert_filters_to_predicate(&[expr]).is_none());
-    }
-
-    // ─── Multiple filters combined with AND ────────────────────────
-
-    #[test]
-    fn test_multiple_filters() {
-        let f1 = binary(col("a"), Operator::Gt, lit_i64(5));
-        let f2 = binary(col("b"), Operator::Eq, lit_str("hello"));
-        let pred = convert_filters_to_predicate(&[f1, f2]).unwrap();
-        let expected = Predicate::and(
-            Reference::new("a").greater_than(Datum::long(5)),
-            Reference::new("b").equal_to(Datum::string("hello")),
-        );
-        assert_eq!(pred, expected);
-    }
-
-    // ─── Unsupported expressions ───────────────────────────────────
-
-    #[test]
-    fn test_unsupported_returns_none() {
-        // Addition is not a pushdown-able expression
-        let expr = binary(col("a"), Operator::Plus, lit_i64(1));
-        assert!(convert_filters_to_predicate(&[expr]).is_none());
-    }
-
-    #[test]
-    fn test_empty_filters() {
-        assert!(convert_filters_to_predicate(&[]).is_none());
-    }
-
-    // ─── Scalar value conversions ──────────────────────────────────
-
-    #[test]
-    fn test_boolean_literal() {
-        let expr = binary(col("flag"), Operator::Eq, lit_bool(true));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("flag").equal_to(Datum::bool(true)));
-    }
-
-    #[test]
-    fn test_float_literal() {
-        let expr = binary(col("price"), Operator::Lt, lit_f64(9.99));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("price").less_than(Datum::double(9.99)));
-    }
-
-    #[test]
-    fn test_date32_literal() {
-        let expr = binary(
-            col("d"),
-            Operator::Eq,
-            Expr::Literal(ScalarValue::Date32(Some(19000)), None),
-        );
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(pred, Reference::new("d").equal_to(Datum::date(19000)));
-    }
-
-    #[test]
-    fn test_timestamp_micros_literal() {
+    fn convert_filters_to_predicate_table() {
+        let like = |negated: bool, pattern: &str, case_insensitive: bool| {
+            Expr::Like(Like {
+                negated,
+                expr: Box::new(col("name")),
+                pattern: Box::new(lit_str(pattern)),
+                escape_char: None,
+                case_insensitive,
+            })
+        };
+        let in_list = |list: Vec<Expr>, negated: bool| {
+            Expr::InList(datafusion::logical_expr::expr::InList {
+                expr: Box::new(col("a")),
+                list,
+                negated,
+            })
+        };
         let ts = 1672876800000000i64;
-        let expr = binary(
-            col("ts"),
-            Operator::GtEq,
-            Expr::Literal(ScalarValue::TimestampMicrosecond(Some(ts), None), None),
-        );
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Reference::new("ts").greater_than_or_equal_to(Datum::timestamp_micros(ts))
-        );
+        // (label, filters, expected)
+        let cases: Vec<(&str, Vec<Expr>, Option<Predicate>)> = vec![
+            (
+                "test_eq",
+                vec![binary(col("a"), Operator::Eq, lit_i64(42))],
+                Some(Reference::new("a").equal_to(Datum::long(42))),
+            ),
+            (
+                "test_neq",
+                vec![binary(col("a"), Operator::NotEq, lit_i64(7))],
+                Some(Reference::new("a").not_equal_to(Datum::long(7))),
+            ),
+            (
+                "test_lt",
+                vec![binary(col("a"), Operator::Lt, lit_i64(10))],
+                Some(Reference::new("a").less_than(Datum::long(10))),
+            ),
+            (
+                "test_lteq",
+                vec![binary(col("a"), Operator::LtEq, lit_i64(10))],
+                Some(Reference::new("a").less_than_or_equal_to(Datum::long(10))),
+            ),
+            (
+                "test_gt",
+                vec![binary(col("a"), Operator::Gt, lit_i64(10))],
+                Some(Reference::new("a").greater_than(Datum::long(10))),
+            ),
+            (
+                "test_gteq",
+                vec![binary(col("a"), Operator::GtEq, lit_i64(10))],
+                Some(Reference::new("a").greater_than_or_equal_to(Datum::long(10))),
+            ),
+            // Reversed operand (literal on left): 5 < col  =>  col > 5
+            (
+                "test_reversed_operand",
+                vec![binary(lit_i64(5), Operator::Lt, col("x"))],
+                Some(Reference::new("x").greater_than(Datum::long(5))),
+            ),
+            (
+                "test_is_null",
+                vec![Expr::IsNull(Box::new(col("a")))],
+                Some(Reference::new("a").is_null()),
+            ),
+            (
+                "test_is_not_null",
+                vec![Expr::IsNotNull(Box::new(col("a")))],
+                Some(Reference::new("a").is_not_null()),
+            ),
+            (
+                "test_and",
+                vec![binary(
+                    binary(col("a"), Operator::Gt, lit_i64(1)),
+                    Operator::And,
+                    binary(col("b"), Operator::Eq, lit_str("x")),
+                )],
+                Some(Predicate::and(
+                    Reference::new("a").greater_than(Datum::long(1)),
+                    Reference::new("b").equal_to(Datum::string("x")),
+                )),
+            ),
+            (
+                "test_or",
+                vec![binary(
+                    binary(col("a"), Operator::Gt, lit_i64(1)),
+                    Operator::Or,
+                    binary(col("b"), Operator::Lt, lit_i64(5)),
+                )],
+                Some(Predicate::or(
+                    Reference::new("a").greater_than(Datum::long(1)),
+                    Reference::new("b").less_than(Datum::long(5)),
+                )),
+            ),
+            (
+                "test_not",
+                vec![Expr::Not(Box::new(binary(
+                    col("a"),
+                    Operator::Eq,
+                    lit_i64(1),
+                )))],
+                Some(!Reference::new("a").equal_to(Datum::long(1))),
+            ),
+            (
+                "test_in_list",
+                vec![in_list(vec![lit_i64(1), lit_i64(2), lit_i64(3)], false)],
+                Some(Reference::new("a").is_in([Datum::long(1), Datum::long(2), Datum::long(3)])),
+            ),
+            (
+                "test_not_in_list",
+                vec![in_list(vec![lit_i64(1), lit_i64(2)], true)],
+                Some(Reference::new("a").is_not_in([Datum::long(1), Datum::long(2)])),
+            ),
+            (
+                "test_like_prefix",
+                vec![like(false, "foo%", false)],
+                Some(Reference::new("name").starts_with(Datum::string("foo"))),
+            ),
+            (
+                "test_not_like_prefix",
+                vec![like(true, "bar%", false)],
+                Some(Reference::new("name").not_starts_with(Datum::string("bar"))),
+            ),
+            (
+                "test_like_complex_pattern_not_pushed_down",
+                vec![like(false, "fo%o", false)],
+                None,
+            ),
+            (
+                "test_ilike_not_pushed_down",
+                vec![like(false, "foo%", true)],
+                None,
+            ),
+            // Multiple filters combined with AND.
+            (
+                "test_multiple_filters",
+                vec![
+                    binary(col("a"), Operator::Gt, lit_i64(5)),
+                    binary(col("b"), Operator::Eq, lit_str("hello")),
+                ],
+                Some(Predicate::and(
+                    Reference::new("a").greater_than(Datum::long(5)),
+                    Reference::new("b").equal_to(Datum::string("hello")),
+                )),
+            ),
+            // Addition is not a pushdown-able expression.
+            (
+                "test_unsupported_returns_none",
+                vec![binary(col("a"), Operator::Plus, lit_i64(1))],
+                None,
+            ),
+            ("test_empty_filters", vec![], None),
+            // Scalar value conversions.
+            (
+                "test_boolean_literal",
+                vec![binary(col("flag"), Operator::Eq, lit_bool(true))],
+                Some(Reference::new("flag").equal_to(Datum::bool(true))),
+            ),
+            (
+                "test_float_literal",
+                vec![binary(col("price"), Operator::Lt, lit_f64(9.99))],
+                Some(Reference::new("price").less_than(Datum::double(9.99))),
+            ),
+            (
+                "test_date32_literal",
+                vec![binary(
+                    col("d"),
+                    Operator::Eq,
+                    Expr::Literal(ScalarValue::Date32(Some(19000)), None),
+                )],
+                Some(Reference::new("d").equal_to(Datum::date(19000))),
+            ),
+            (
+                "test_timestamp_micros_literal",
+                vec![binary(
+                    col("ts"),
+                    Operator::GtEq,
+                    Expr::Literal(ScalarValue::TimestampMicrosecond(Some(ts), None), None),
+                )],
+                Some(Reference::new("ts").greater_than_or_equal_to(Datum::timestamp_micros(ts))),
+            ),
+            // Bare boolean column.
+            (
+                "test_bare_boolean_column",
+                vec![col("active")],
+                Some(Predicate::Binary(BinaryExpression::new(
+                    PredicateOperator::Eq,
+                    Reference::new("active"),
+                    Datum::bool(true),
+                ))),
+            ),
+            (
+                "test_not_bare_boolean_column",
+                vec![Expr::Not(Box::new(col("active")))],
+                Some(Predicate::Binary(BinaryExpression::new(
+                    PredicateOperator::Eq,
+                    Reference::new("active"),
+                    Datum::bool(false),
+                ))),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, filters, want) in cases {
+            let got = convert_filters_to_predicate(&filters);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    // ─── Bare boolean column ───────────────────────────────────────
-
     #[test]
-    fn test_bare_boolean_column() {
-        let pred = convert_filters_to_predicate(&[col("active")]).unwrap();
-        assert_eq!(
-            pred,
-            Predicate::Binary(BinaryExpression::new(
-                PredicateOperator::Eq,
-                Reference::new("active"),
-                Datum::bool(true),
-            ))
-        );
-    }
-
-    #[test]
-    fn test_not_bare_boolean_column() {
-        let expr = Expr::Not(Box::new(col("active")));
-        let pred = convert_filters_to_predicate(&[expr]).unwrap();
-        assert_eq!(
-            pred,
-            Predicate::Binary(BinaryExpression::new(
-                PredicateOperator::Eq,
-                Reference::new("active"),
-                Datum::bool(false),
-            ))
-        );
-    }
-
-    // ─── is_filter_pushdown_supported ──────────────────────────────
-
-    #[test]
-    fn test_pushdown_supported() {
-        let expr = binary(col("a"), Operator::Eq, lit_i64(1));
-        assert!(is_filter_pushdown_supported(&expr, None));
-    }
-
-    #[test]
-    fn test_pushdown_unsupported() {
-        let expr = binary(col("a"), Operator::Plus, lit_i64(1));
-        assert!(!is_filter_pushdown_supported(&expr, None));
+    fn pushdown_support_flags() {
+        // (label, expression, supported)
+        let cases: [(&str, Expr, bool); 2] = [
+            (
+                "test_pushdown_supported",
+                binary(col("a"), Operator::Eq, lit_i64(1)),
+                true,
+            ),
+            (
+                "test_pushdown_unsupported",
+                binary(col("a"), Operator::Plus, lit_i64(1)),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, expr, want) in cases {
+            let got = is_filter_pushdown_supported(&expr, None);
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

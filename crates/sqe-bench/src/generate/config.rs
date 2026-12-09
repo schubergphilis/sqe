@@ -204,39 +204,60 @@ mod tests {
     }
 
     #[test]
-    fn partition_splits_evenly_with_remainder_in_last() {
-        let ranges = partition(100, 4);
-        assert_eq!(ranges.len(), 4);
-        assert_eq!(ranges[0], 0..25);
-        assert_eq!(ranges[1], 25..50);
-        assert_eq!(ranges[2], 50..75);
-        assert_eq!(ranges[3], 75..100);
-    }
-
-    #[test]
-    fn partition_with_remainder_stuffs_last() {
-        let ranges = partition(103, 4);
-        assert_eq!(ranges.last().unwrap().end, 103);
-        // union covers 0..103 exactly
-        let last_end = ranges.last().unwrap().end;
-        assert_eq!(last_end, 103);
-    }
-
-    #[test]
-    fn partition_zero_rows_gives_empty_ranges() {
-        let ranges = partition(0, 4);
-        assert_eq!(ranges.len(), 4);
-        for r in &ranges {
-            assert_eq!(r.len(), 0);
+    fn partition_ranges() {
+        // (label, rows, parts, exact ranges, last range end)
+        type Case = (
+            &'static str,
+            usize,
+            usize,
+            Option<Vec<std::ops::Range<usize>>>,
+            Option<usize>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "partition_splits_evenly_with_remainder_in_last",
+                100,
+                4,
+                Some(vec![0..25, 25..50, 50..75, 75..100]),
+                None,
+            ),
+            (
+                "partition_with_remainder_stuffs_last",
+                103,
+                4,
+                None,
+                Some(103),
+            ),
+            // every range is empty: the lengths sum to zero
+            ("partition_zero_rows_gives_empty_ranges", 0, 4, None, None),
+            // total covers 0..3, some ranges are empty
+            ("partition_more_parts_than_rows", 3, 8, None, None),
+        ];
+        let mut failures = Vec::new();
+        for (label, rows, parts, exact, last_end) in cases {
+            let ranges = partition(rows, parts);
+            if ranges.len() != parts {
+                failures.push(format!("{label}: {} ranges, want {parts}", ranges.len()));
+            }
+            let total: usize = ranges.iter().map(|r| r.len()).sum();
+            if total != rows {
+                failures.push(format!("{label}: ranges cover {total} rows, want {rows}"));
+            }
+            if let Some(want) = exact {
+                if ranges != want {
+                    failures.push(format!("{label}: got {ranges:?}, want {want:?}"));
+                }
+            }
+            if let Some(want) = last_end {
+                if ranges.last().unwrap().end != want {
+                    failures.push(format!(
+                        "{label}: last end {:?}, want {want}",
+                        ranges.last()
+                    ));
+                }
+            }
         }
-    }
-
-    #[test]
-    fn partition_more_parts_than_rows() {
-        let ranges = partition(3, 8);
-        assert_eq!(ranges.len(), 8);
-        // total covers 0..3, some ranges are empty
-        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), 3);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

@@ -350,25 +350,33 @@ fn assert_count_mismatch(err: WireError) {
 }
 
 #[test]
-fn row_count_u32_max_over_empty_fixed_column_is_rejected_at_decode() {
-    // A 4-byte chunk claiming 4 billion rows: the fixed-width decoder must
-    // refuse it before anything is sized from the header.
-    let chunk = DataChunk {
-        row_count: u32::MAX,
-        columns: vec![int_vector(&[])],
-    };
-    let bytes = encode_chunk(&chunk);
-    assert_count_mismatch(decode_chunk(&bytes).unwrap_err());
-}
-
-#[test]
-fn row_count_u32_max_over_empty_varchar_column_is_rejected_at_decode() {
-    let chunk = DataChunk {
-        row_count: u32::MAX,
-        columns: vec![Vector::new_strings(vec![])],
-    };
-    let bytes = encode_chunk(&chunk);
-    assert_count_mismatch(decode_chunk(&bytes).unwrap_err());
+fn row_count_u32_max_decode_table() {
+    // #612: a chunk claiming 4 billion rows over an empty column must be
+    // refused before anything is sized from the header.
+    let rows: [(&str, Vector); 2] = [
+        // A 4-byte chunk: the fixed-width decoder must refuse it.
+        (
+            "row_count_u32_max_over_empty_fixed_column_is_rejected_at_decode",
+            int_vector(&[]),
+        ),
+        (
+            "row_count_u32_max_over_empty_varchar_column_is_rejected_at_decode",
+            Vector::new_strings(vec![]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, column) in rows {
+        let chunk = DataChunk {
+            row_count: u32::MAX,
+            columns: vec![column],
+        };
+        let bytes = encode_chunk(&chunk);
+        match decode_chunk(&bytes) {
+            Err(WireError::CountExceedsRemaining { .. }) => {}
+            other => failures.push(format!("{label}: got {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

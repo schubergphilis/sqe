@@ -67,38 +67,58 @@ mod tests {
     }
 
     #[test]
-    fn bare_from_selects_every_column() {
-        assert_eq!(
-            expand("FROM marts.revenue_by_month"),
-            (true, "SELECT * FROM marts.revenue_by_month".to_string())
-        );
-    }
-
-    #[test]
-    fn keeps_order_by_and_limit() {
-        assert_eq!(
-            expand("FROM t ORDER BY a LIMIT 5"),
-            (true, "SELECT * FROM t ORDER BY a LIMIT 5".to_string())
-        );
-    }
-
-    #[test]
-    fn reaches_ctes_subqueries_unions_and_inserts() {
-        let (changed, sql) =
-            expand("WITH c AS (FROM a) SELECT x FROM (FROM b) AS s UNION ALL FROM c");
-        assert!(changed);
-        assert_eq!(
-            sql,
-            "WITH c AS (SELECT * FROM a) SELECT x FROM (SELECT * FROM b) AS s UNION ALL SELECT * FROM c"
-        );
-        let (changed, sql) = expand("INSERT INTO t2 FROM t1");
-        assert!(changed);
-        assert_eq!(sql, "INSERT INTO t2 SELECT * FROM t1");
-    }
-
-    #[test]
-    fn leaves_from_first_with_select_and_plain_select_alone() {
-        assert!(!expand("FROM t SELECT a").0);
-        assert!(!expand("SELECT a FROM t").0);
+    fn expand_from_first_table() {
+        // (label, input, expected changed flag, expected SQL when it changed)
+        let cases: [(&str, &str, bool, Option<&str>); 6] = [
+            (
+                "bare_from_selects_every_column",
+                "FROM marts.revenue_by_month",
+                true,
+                Some("SELECT * FROM marts.revenue_by_month"),
+            ),
+            (
+                "keeps_order_by_and_limit",
+                "FROM t ORDER BY a LIMIT 5",
+                true,
+                Some("SELECT * FROM t ORDER BY a LIMIT 5"),
+            ),
+            (
+                "reaches_ctes_subqueries_unions_and_inserts/cte_subquery_union",
+                "WITH c AS (FROM a) SELECT x FROM (FROM b) AS s UNION ALL FROM c",
+                true,
+                Some("WITH c AS (SELECT * FROM a) SELECT x FROM (SELECT * FROM b) AS s UNION ALL SELECT * FROM c"),
+            ),
+            (
+                "reaches_ctes_subqueries_unions_and_inserts/insert",
+                "INSERT INTO t2 FROM t1",
+                true,
+                Some("INSERT INTO t2 SELECT * FROM t1"),
+            ),
+            (
+                "leaves_from_first_with_select_and_plain_select_alone/from_first_with_select",
+                "FROM t SELECT a",
+                false,
+                None,
+            ),
+            (
+                "leaves_from_first_with_select_and_plain_select_alone/plain_select",
+                "SELECT a FROM t",
+                false,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want_changed, want_sql) in cases {
+            let (changed, sql) = expand(input);
+            if changed != want_changed {
+                failures.push(format!("{label}: changed {changed}, want {want_changed}"));
+            }
+            if let Some(want) = want_sql {
+                if sql != want {
+                    failures.push(format!("{label}: got {sql:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

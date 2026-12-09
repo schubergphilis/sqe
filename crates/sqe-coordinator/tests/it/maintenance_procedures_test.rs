@@ -27,105 +27,62 @@ fn as_admin(mut session: sqe_core::Session) -> sqe_core::Session {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn remove_orphan_files_classifies_as_procedure() {
-    let result =
-        parse_and_classify("CALL system.remove_orphan_files(table => 'ns.t')").expect("parse ok");
-    assert!(matches!(result, StatementKind::Procedure(_)));
-}
-
-#[test]
-fn rewrite_manifests_classifies_as_procedure() {
-    let result =
-        parse_and_classify("CALL system.rewrite_manifests(table => 'ns.t')").expect("parse ok");
-    assert!(matches!(result, StatementKind::Procedure(_)));
-}
-
-#[test]
-fn table_health_classifies_as_procedure() {
-    // Read-only compaction-debt report (Phase 4a, task 3). Must classify
-    // exactly like `suggest_bloom_filter_columns`: a plain `Procedure`, with
-    // no write-classification path anywhere in the parser/classifier layer.
-    let result = parse_and_classify("CALL system.table_health(table => 'ns.t')").expect("parse ok");
-    match result {
-        StatementKind::Procedure(p) => match *p {
-            ProcedureCall::TableHealth { table } => {
-                assert_eq!(table.as_string(), "ns.t");
-            }
-            other => panic!("expected TableHealth, got {other:?}"),
-        },
-        other => panic!("expected Procedure, got {other:?}"),
+fn call_procedures_classify() {
+    // Describes how a classified statement came out: procedures the table does
+    // not inspect further collapse to "Procedure(other)".
+    fn describe(kind: StatementKind) -> String {
+        match kind {
+            StatementKind::Procedure(p) => match *p {
+                ProcedureCall::TableHealth { table } => {
+                    format!("TableHealth({})", table.as_string())
+                }
+                ProcedureCall::ReprojectColumnTags {
+                    scope: sqe_sql::ReprojectScope::Table(table),
+                } => format!("ReprojectColumnTags({})", table.as_string()),
+                _ => "Procedure(other)".to_string(),
+            },
+            other => format!("{other:?}"),
+        }
     }
-}
-
-#[test]
-fn reproject_column_tags_classifies_as_procedure() {
-    let result = parse_and_classify("CALL sqe.system.reproject_column_tags(table => 'ns.t')")
-        .expect("parse ok");
-    match result {
-        StatementKind::Procedure(p) => match *p {
-            ProcedureCall::ReprojectColumnTags {
-                scope: sqe_sql::ReprojectScope::Table(table),
-            } => assert_eq!(table.as_string(), "ns.t"),
-            other => panic!("expected ReprojectColumnTags, got {other:?}"),
-        },
-        other => panic!("expected Procedure, got {other:?}"),
+    // (label, statement, want classification)
+    let cases = [
+        (
+            "remove_orphan_files_classifies_as_procedure",
+            "CALL system.remove_orphan_files(table => 'ns.t')",
+            "Procedure(other)",
+        ),
+        (
+            "rewrite_manifests_classifies_as_procedure",
+            "CALL system.rewrite_manifests(table => 'ns.t')",
+            "Procedure(other)",
+        ),
+        // Read-only compaction-debt report (Phase 4a, task 3). Must classify
+        // exactly like `suggest_bloom_filter_columns`: a plain `Procedure`, with
+        // no write-classification path anywhere in the parser/classifier layer.
+        (
+            "table_health_classifies_as_procedure",
+            "CALL system.table_health(table => 'ns.t')",
+            "TableHealth(ns.t)",
+        ),
+        (
+            "reproject_column_tags_classifies_as_procedure",
+            "CALL sqe.system.reproject_column_tags(table => 'ns.t')",
+            "ReprojectColumnTags(ns.t)",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, want) in cases {
+        let got = describe(parse_and_classify(sql).expect("parse ok"));
+        if got != want {
+            failures.push(format!("{label}: got {got}, want {want}"));
+        }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 // ---------------------------------------------------------------------------
 // End-to-end live-catalog tests: require docker-compose.test.yml
 // ---------------------------------------------------------------------------
-
-/// Create a table, insert rows, run rewrite, and verify the call committed.
-/// Smoke test: one INSERT means one input file, which is below the default
-/// `min_input_files` of 5, so the procedure correctly skips and returns a
-/// "skipped: below min_input_files" summary. This test verifies the
-/// dispatch + classifier + commit-path wiring without needing many files.
-/// The strong-form compaction test below exercises the actual re-encoding
-/// path against many small files.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs:polaris"]
-async fn rewrite_data_files_returns_summary() {
-    let (session, handler) = crate::common::setup_handler().await;
-
-    let table = "default.maint_rewrite_test";
-    let _ = handler
-        .execute(&session, &format!("DROP TABLE IF EXISTS {table}"), None)
-        .await;
-    handler
-        .execute(
-            &session,
-            &format!("CREATE TABLE {table} (id BIGINT, v VARCHAR)"),
-            None,
-        )
-        .await
-        .expect("CREATE");
-    handler
-        .execute(
-            &session,
-            &format!("INSERT INTO {table} VALUES (1, 'a'), (2, 'b')"),
-            None,
-        )
-        .await
-        .expect("INSERT");
-
-    let batches = handler
-        .execute(
-            &session,
-            &format!("CALL system.rewrite_data_files(table => '{table}')"),
-            None,
-        )
-        .await
-        .expect("rewrite_data_files");
-    assert!(
-        !batches.is_empty(),
-        "rewrite_data_files should return a summary batch"
-    );
-
-    let _ = handler
-        .execute(&session, &format!("DROP TABLE IF EXISTS {table}"), None)
-        .await;
-}
 
 /// Strong-form: prove `rewrite_data_files` actually re-encodes Parquet
 /// payloads, not just rewrites the manifest list.

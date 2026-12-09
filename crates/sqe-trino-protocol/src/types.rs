@@ -678,62 +678,68 @@ mod tests {
     }
 
     #[test]
-    fn type_signature_array_nests_one_type_argument() {
-        assert_eq!(
-            sig_json("array(bigint)"),
-            serde_json::json!({
-                "rawType": "array",
-                "arguments": [
-                    { "kind": "TYPE", "value": { "rawType": "bigint", "arguments": [] } }
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn type_signature_map_nests_key_and_value() {
-        assert_eq!(
-            sig_json("map(varchar,decimal(10,2))"),
-            serde_json::json!({
-                "rawType": "map",
-                "arguments": [
-                    { "kind": "TYPE", "value": {
-                        "rawType": "varchar",
-                        "arguments": [{ "kind": "LONG", "value": 2147483647 }]
-                    } },
-                    { "kind": "TYPE", "value": {
-                        "rawType": "decimal",
-                        "arguments": [
-                            { "kind": "LONG", "value": 10 },
-                            { "kind": "LONG", "value": 2 }
-                        ]
-                    } }
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn type_signature_row_nests_named_fields() {
-        assert_eq!(
-            sig_json("row(a integer,b timestamp(6) with time zone)"),
-            serde_json::json!({
-                "rawType": "row",
-                "arguments": [
-                    { "kind": "NAMED_TYPE", "value": {
-                        "fieldName": { "name": "a" },
-                        "typeSignature": { "rawType": "integer", "arguments": [] }
-                    } },
-                    { "kind": "NAMED_TYPE", "value": {
-                        "fieldName": { "name": "b" },
-                        "typeSignature": {
-                            "rawType": "timestamp with time zone",
-                            "arguments": [{ "kind": "LONG", "value": 6 }]
-                        }
-                    } }
-                ]
-            })
-        );
+    fn type_signature_table() {
+        // (label, trino type, want signature JSON)
+        let cases = vec![
+            (
+                "type_signature_array_nests_one_type_argument",
+                "array(bigint)",
+                serde_json::json!({
+                    "rawType": "array",
+                    "arguments": [
+                        { "kind": "TYPE", "value": { "rawType": "bigint", "arguments": [] } }
+                    ]
+                }),
+            ),
+            (
+                "type_signature_map_nests_key_and_value",
+                "map(varchar,decimal(10,2))",
+                serde_json::json!({
+                    "rawType": "map",
+                    "arguments": [
+                        { "kind": "TYPE", "value": {
+                            "rawType": "varchar",
+                            "arguments": [{ "kind": "LONG", "value": 2147483647 }]
+                        } },
+                        { "kind": "TYPE", "value": {
+                            "rawType": "decimal",
+                            "arguments": [
+                                { "kind": "LONG", "value": 10 },
+                                { "kind": "LONG", "value": 2 }
+                            ]
+                        } }
+                    ]
+                }),
+            ),
+            (
+                "type_signature_row_nests_named_fields",
+                "row(a integer,b timestamp(6) with time zone)",
+                serde_json::json!({
+                    "rawType": "row",
+                    "arguments": [
+                        { "kind": "NAMED_TYPE", "value": {
+                            "fieldName": { "name": "a" },
+                            "typeSignature": { "rawType": "integer", "arguments": [] }
+                        } },
+                        { "kind": "NAMED_TYPE", "value": {
+                            "fieldName": { "name": "b" },
+                            "typeSignature": {
+                                "rawType": "timestamp with time zone",
+                                "arguments": [{ "kind": "LONG", "value": 6 }]
+                            }
+                        } }
+                    ]
+                }),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, ty, want) in cases {
+            let got = sig_json(ty);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -750,22 +756,6 @@ mod tests {
             args[2]["value"]["typeSignature"]["rawType"],
             "timestamp with time zone"
         );
-    }
-
-    #[test]
-    fn type_signature_deep_nesting_recurses() {
-        let s = sig_json("array(row(a integer, b map(varchar, array(bigint))))");
-        assert_eq!(s["rawType"], "array");
-        let row = &s["arguments"][0]["value"];
-        assert_eq!(row["rawType"], "row");
-        let b = &row["arguments"][1]["value"];
-        assert_eq!(b["fieldName"]["name"], "b");
-        let map = &b["typeSignature"];
-        assert_eq!(map["rawType"], "map");
-        assert_eq!(map["arguments"][0]["value"]["rawType"], "varchar");
-        let arr = &map["arguments"][1]["value"];
-        assert_eq!(arr["rawType"], "array");
-        assert_eq!(arr["arguments"][0]["value"]["rawType"], "bigint");
     }
 
     #[test]

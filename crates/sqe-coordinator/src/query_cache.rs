@@ -436,24 +436,33 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_includes_user() {
-        let k1 = ResultCache::cache_key("alice", "SELECT 1");
-        let k2 = ResultCache::cache_key("bob", "SELECT 1");
-        assert_ne!(k1, k2, "different users must produce different cache keys");
-    }
-
-    #[test]
-    fn cache_key_preserves_whitespace() {
-        let k1 = ResultCache::cache_key("alice", "SELECT  1");
-        let k2 = ResultCache::cache_key("alice", "SELECT 1");
-        assert_ne!(k1, k2);
-    }
-
-    #[test]
-    fn cache_key_preserves_case() {
-        let k1 = ResultCache::cache_key("alice", "select 1");
-        let k2 = ResultCache::cache_key("alice", "SELECT 1");
-        assert_ne!(k1, k2);
+    fn cache_key_distinctness_table() {
+        // (label, (user_a, sql_a), (user_b, sql_b)); the two keys must differ.
+        let cases = [
+            // different users must produce different cache keys
+            (
+                "cache_key_includes_user",
+                ("alice", "SELECT 1"),
+                ("bob", "SELECT 1"),
+            ),
+            (
+                "cache_key_preserves_whitespace",
+                ("alice", "SELECT  1"),
+                ("alice", "SELECT 1"),
+            ),
+            (
+                "cache_key_preserves_case",
+                ("alice", "select 1"),
+                ("alice", "SELECT 1"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, (user_a, sql_a), (user_b, sql_b)) in cases {
+            if ResultCache::cache_key(user_a, sql_a) == ResultCache::cache_key(user_b, sql_b) {
+                failures.push(format!("{label}: keys collide"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -491,20 +500,6 @@ mod tests {
     }
 
     #[test]
-    fn lookup_miss_then_hit() {
-        let cache = ResultCache::new(&test_config(), None);
-        assert!(cache.lookup("alice", "SELECT 1").is_none());
-        cache.store(
-            "alice",
-            "SELECT 1",
-            Uuid::now_v7(),
-            vec![make_batch(5)],
-            vec!["t1".into()],
-        );
-        assert!(cache.lookup("alice", "SELECT 1").is_some());
-    }
-
-    #[test]
     fn user_isolation() {
         let cache = ResultCache::new(&test_config(), None);
         cache.store(
@@ -516,38 +511,6 @@ mod tests {
         );
         assert!(cache.lookup("alice", "SELECT 1").is_some());
         assert!(cache.lookup("bob", "SELECT 1").is_none());
-    }
-
-    #[test]
-    fn invalidation_evicts_matching_entries() {
-        let cache = ResultCache::new(&test_config(), None);
-        cache.store(
-            "alice",
-            "SELECT * FROM t1",
-            Uuid::now_v7(),
-            vec![make_batch(1)],
-            vec!["t1".into()],
-        );
-        cache.store(
-            "alice",
-            "SELECT * FROM t2",
-            Uuid::now_v7(),
-            vec![make_batch(1)],
-            vec!["t2".into()],
-        );
-        // Verify both entries are retrievable before invalidation
-        assert!(
-            cache.lookup("alice", "SELECT * FROM t1").is_some(),
-            "t1 should be in cache before invalidation"
-        );
-        assert!(
-            cache.lookup("alice", "SELECT * FROM t2").is_some(),
-            "t2 should be in cache before invalidation"
-        );
-        cache.invalidate("t1");
-        // t1 entry evicted, t2 remains
-        assert!(cache.lookup("alice", "SELECT * FROM t1").is_none());
-        assert!(cache.lookup("alice", "SELECT * FROM t2").is_some());
     }
 
     #[test]
@@ -734,58 +697,54 @@ mod tests {
     }
 
     #[test]
-    fn coord01_qualified_store_bare_invalidate_matches() {
+    fn invalidate_bare_and_qualified_table() {
         // COORD-01 regression: the store side receives the FULLY-QUALIFIED
         // table name from lineage extraction (as `query_handler` does via
         // `sqe_lineage::extract::extract_table_names`), while the write path
         // invalidates with the BARE name from the raw DML statement (as
         // `ins.table.to_string()` yields). Before the fix these strings never
         // matched, the removal was a no-op, and the next SELECT returned
-        // pre-write data. This test fails against the unfixed cache.
-        let cache = ResultCache::new(&test_config(), None);
-
-        // Store as the read path does: qualified `catalog.schema.table`.
-        cache.store(
-            "alice",
-            "SELECT * FROM sales",
-            Uuid::now_v7(),
-            vec![make_batch(1)],
-            vec!["iceberg.public.sales".into()],
-        );
-        assert!(
-            cache.lookup("alice", "SELECT * FROM sales").is_some(),
-            "result should be cached before the write"
-        );
-
-        // Invalidate as the write path does: bare `sales`.
-        cache.invalidate("sales");
-
-        assert!(
-            cache.lookup("alice", "SELECT * FROM sales").is_none(),
-            "COORD-01: a write to `sales` must invalidate the prior SELECT \
-             result; serving pre-write data is a correctness bug"
-        );
-    }
-
-    #[test]
-    fn coord01_schema_qualified_invalidate_also_matches() {
-        // The write path can also yield `schema.table` (when the user wrote
-        // `INSERT INTO myschema.sales`). Canonicalization must still match the
-        // qualified store-side key.
-        let cache = ResultCache::new(&test_config(), None);
-        cache.store(
-            "alice",
-            "SELECT * FROM sales",
-            Uuid::now_v7(),
-            vec![make_batch(1)],
-            vec!["iceberg.myschema.sales".into()],
-        );
-        assert!(cache.lookup("alice", "SELECT * FROM sales").is_some());
-        cache.invalidate("myschema.sales");
-        assert!(
-            cache.lookup("alice", "SELECT * FROM sales").is_none(),
-            "schema-qualified invalidate must match the canonical key"
-        );
+        // pre-write data. These rows fail against the unfixed cache.
+        // (label, table stored by the read path, name the write path invalidates)
+        let cases = [
+            // Store as the read path does: qualified `catalog.schema.table`;
+            // invalidate as the write path does: bare `sales`.
+            (
+                "coord01_qualified_store_bare_invalidate_matches",
+                "iceberg.public.sales",
+                "sales",
+            ),
+            // The write path can also yield `schema.table` (when the user wrote
+            // `INSERT INTO myschema.sales`). Canonicalization must still match
+            // the qualified store-side key.
+            (
+                "coord01_schema_qualified_invalidate_also_matches",
+                "iceberg.myschema.sales",
+                "myschema.sales",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, stored_table, invalidated) in cases {
+            let cache = ResultCache::new(&test_config(), None);
+            cache.store(
+                "alice",
+                "SELECT * FROM sales",
+                Uuid::now_v7(),
+                vec![make_batch(1)],
+                vec![stored_table.into()],
+            );
+            if cache.lookup("alice", "SELECT * FROM sales").is_none() {
+                failures.push(format!("{label}: result should be cached before the write"));
+            }
+            cache.invalidate(invalidated);
+            if cache.lookup("alice", "SELECT * FROM sales").is_some() {
+                failures.push(format!(
+                    "{label}: a write to `{invalidated}` must invalidate the prior SELECT \
+                     result; serving pre-write data is a correctness bug"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

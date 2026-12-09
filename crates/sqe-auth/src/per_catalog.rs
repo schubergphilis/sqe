@@ -211,26 +211,54 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn session_bearer_returns_session_token() {
-        let auth = CatalogAuthConfig::SessionBearer;
-        let resolved = resolve_bearer(&auth, "user-session-xyz").await.unwrap();
-        assert_eq!(resolved, "user-session-xyz");
-    }
+    async fn resolve_bearer_table() {
+        // (label, auth, session token, expected bearer)
+        let cases = vec![
+            (
+                "session_bearer_returns_session_token",
+                CatalogAuthConfig::SessionBearer,
+                "user-session-xyz",
+                "user-session-xyz",
+            ),
+            (
+                "default_variant_is_session_bearer",
+                CatalogAuthConfig::default(),
+                "tok",
+                "tok",
+            ),
+            (
+                "static_returns_configured_token_not_session",
+                CatalogAuthConfig::Static {
+                    token: "configured".into(),
+                },
+                "session",
+                "configured",
+            ),
+            (
+                "anonymous_returns_empty",
+                CatalogAuthConfig::Anonymous,
+                "session",
+                "",
+            ),
+            (
+                "aws_returns_empty_for_sdk_chain",
+                CatalogAuthConfig::Aws {
+                    signing_name: None,
+                    signing_region: None,
+                },
+                "session",
+                "",
+            ),
+        ];
 
-    #[tokio::test]
-    async fn default_variant_is_session_bearer() {
-        let auth = CatalogAuthConfig::default();
-        let resolved = resolve_bearer(&auth, "tok").await.unwrap();
-        assert_eq!(resolved, "tok");
-    }
-
-    #[tokio::test]
-    async fn static_returns_configured_token_not_session() {
-        let auth = CatalogAuthConfig::Static {
-            token: "configured".into(),
-        };
-        let resolved = resolve_bearer(&auth, "session").await.unwrap();
-        assert_eq!(resolved, "configured");
+        let mut failures = Vec::new();
+        for (label, auth, session, want) in cases {
+            match resolve_bearer(&auth, session).await {
+                Ok(got) if got == want => {}
+                other => failures.push(format!("{label}: got {other:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// `{:?}` on a catalog's auth (and so on `CatalogConfig` and `SqeConfig`)
@@ -254,23 +282,6 @@ client_secret = "sec-sentinel-2"
             assert!(!shown.contains(secret), "{shown}");
             assert!(shown.contains("<set>"), "{shown}");
         }
-    }
-
-    #[tokio::test]
-    async fn anonymous_returns_empty() {
-        let auth = CatalogAuthConfig::Anonymous;
-        let resolved = resolve_bearer(&auth, "session").await.unwrap();
-        assert!(resolved.is_empty());
-    }
-
-    #[tokio::test]
-    async fn aws_returns_empty_for_sdk_chain() {
-        let auth = CatalogAuthConfig::Aws {
-            signing_name: None,
-            signing_region: None,
-        };
-        let resolved = resolve_bearer(&auth, "session").await.unwrap();
-        assert!(resolved.is_empty());
     }
 
     #[test]

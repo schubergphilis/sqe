@@ -696,43 +696,65 @@ mod tests {
         assert_eq!(doc["resourceToTagIds"]["0"][0], 0);
     }
 
-    /// A tag on two columns must be ONE definition referenced twice, not two
-    /// definitions. Ranger resolves definitions by name, so duplicates would
-    /// collide.
     #[test]
-    fn one_tag_on_two_columns_is_one_definition() {
-        let doc = build_import_document(
-            "query",
-            &TagTableKey::new("ac", "orders"),
-            &tags(&[("ssn", &["pii"]), ("email", &["pii"])]),
-            "add_or_update",
-        );
-        assert_eq!(
-            doc["tagDefinitions"].as_object().unwrap().len(),
-            1,
-            "one tag name means one definition"
-        );
-        assert_eq!(
-            doc["serviceResources"].as_array().unwrap().len(),
-            2,
-            "but two resources, one per tagged column"
-        );
-    }
-
-    #[test]
-    fn a_column_with_no_tags_gets_no_resource() {
-        let doc = build_import_document(
-            "query",
-            &TagTableKey::new("ac", "orders"),
-            &tags(&[("ssn", &[]), ("email", &["pii"])]),
-            "add_or_update",
-        );
-        let resources = doc["serviceResources"].as_array().unwrap();
-        assert_eq!(resources.len(), 1);
-        assert_eq!(
-            resources[0]["resourceElements"]["column"]["values"][0],
-            "email"
-        );
+    fn build_import_document_shapes() {
+        // one_tag_on_two_columns_is_one_definition: a tag on two columns must be
+        // ONE definition referenced twice, not two definitions. Ranger resolves
+        // definitions by name, so duplicates would collide.
+        // (label, tags, serviceResources len, tagDefinitions len if asserted,
+        //  first resource's column if asserted)
+        let cases: Vec<(&str, ColumnTags, usize, Option<usize>, Option<&str>)> = vec![
+            (
+                "one_tag_on_two_columns_is_one_definition",
+                tags(&[("ssn", &["pii"]), ("email", &["pii"])]),
+                2,
+                Some(1),
+                None,
+            ),
+            (
+                "a_column_with_no_tags_gets_no_resource",
+                tags(&[("ssn", &[]), ("email", &["pii"])]),
+                1,
+                None,
+                Some("email"),
+            ),
+            (
+                "an_empty_map_projects_nothing",
+                ColumnTags::new(),
+                0,
+                Some(0),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, column_tags, want_resources, want_defs, want_column) in cases {
+            let doc = build_import_document(
+                "query",
+                &TagTableKey::new("ac", "orders"),
+                &column_tags,
+                "add_or_update",
+            );
+            let resources = doc["serviceResources"].as_array().unwrap();
+            if resources.len() != want_resources {
+                failures.push(format!(
+                    "{label}: {} resources, want {want_resources}",
+                    resources.len()
+                ));
+            }
+            if let Some(want) = want_defs {
+                let got = doc["tagDefinitions"].as_object().unwrap().len();
+                if got != want {
+                    failures.push(format!("{label}: {got} tag definitions, want {want}"));
+                }
+            }
+            if let Some(want) = want_column {
+                let got = &resources[0]["resourceElements"]["column"]["values"][0];
+                if got != want {
+                    failures.push(format!("{label}: first column {got}, want {want}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Pins the convention against the mask path. `resolve_policy_key` sends the
@@ -756,46 +778,13 @@ mod tests {
     }
 
     /// Under `catalog_scoped` the scoped key is projected and the unscoped one
-    /// is cleared of every column it may hold; without it, only the one call.
+    /// is cleared of every column it may hold; without it, only the one call
+    /// (scoped_projection_clears_the_unscoped_resource). Under `catalog_scoped`
+    /// each column also carries its bare tag and the catalog-qualified one, so
+    /// Ranger applies both tag policies (#899, #919,
+    /// scoped_projection_adds_the_catalog_qualified_tag).
     #[tokio::test]
-    async fn scoped_projection_clears_the_unscoped_resource() {
-        #[derive(Default)]
-        struct Rec(std::sync::Mutex<Vec<(String, usize, usize)>>);
-        #[async_trait]
-        impl TagProjector for Rec {
-            async fn project(
-                &self,
-                t: &TagTableKey,
-                prev: &ColumnTags,
-                tags: &ColumnTags,
-            ) -> sqe_core::Result<()> {
-                let call = (t.database.clone(), prev.len(), tags.len());
-                self.0.lock().unwrap().push(call);
-                Ok(())
-            }
-        }
-        let ns = vec!["sales".to_string()];
-        let prev = tags(&[("ssn", &["pii"])]);
-        let now = tags(&[("email", &["pii"])]);
-
-        let rec = Rec::default();
-        let run = project_table_tags(&rec, "a", &ns, "orders", true, &prev, &now);
-        run.await.unwrap();
-        assert_eq!(
-            *rec.0.lock().unwrap(),
-            [("a.sales".into(), 1, 1), ("sales".into(), 2, 0)]
-        );
-
-        let rec = Rec::default();
-        let run = project_table_tags(&rec, "a", &ns, "orders", false, &prev, &now);
-        run.await.unwrap();
-        assert_eq!(*rec.0.lock().unwrap(), [("sales".into(), 1, 1)]);
-    }
-
-    /// Under `catalog_scoped` each column carries its bare tag and the
-    /// catalog-qualified one, so Ranger applies both tag policies (#919).
-    #[tokio::test]
-    async fn scoped_projection_adds_the_catalog_qualified_tag() {
+    async fn scoped_projection_calls() {
         #[derive(Default)]
         struct Rec(std::sync::Mutex<Vec<(String, ColumnTags, ColumnTags)>>);
         #[async_trait]
@@ -819,6 +808,14 @@ mod tests {
         let run = project_table_tags(&rec, "a", &ns, "orders", true, &prev, &now);
         run.await.unwrap();
         let calls = rec.0.lock().unwrap().clone();
+        let shape: Vec<(String, usize, usize)> = calls
+            .iter()
+            .map(|(db, p, n)| (db.clone(), p.len(), n.len()))
+            .collect();
+        assert_eq!(
+            shape,
+            [("a.sales".to_string(), 1, 1), ("sales".to_string(), 2, 0)]
+        );
         assert_eq!(calls[0].0, "a.sales");
         assert_eq!(calls[0].1, tags(&[("ssn", &["pii", "a.pii"])]));
         assert_eq!(calls[0].2, tags(&[("email", &["pii", "a.pii"])]));
@@ -826,19 +823,13 @@ mod tests {
         let rec = Rec::default();
         let run = project_table_tags(&rec, "a", &ns, "orders", false, &prev, &now);
         run.await.unwrap();
-        assert_eq!(rec.0.lock().unwrap()[0].2, now);
-    }
-
-    #[test]
-    fn an_empty_map_projects_nothing() {
-        let doc = build_import_document(
-            "query",
-            &TagTableKey::new("ac", "orders"),
-            &ColumnTags::new(),
-            "add_or_update",
-        );
-        assert!(doc["serviceResources"].as_array().unwrap().is_empty());
-        assert!(doc["tagDefinitions"].as_object().unwrap().is_empty());
+        let calls = rec.0.lock().unwrap().clone();
+        let shape: Vec<(String, usize, usize)> = calls
+            .iter()
+            .map(|(db, p, n)| (db.clone(), p.len(), n.len()))
+            .collect();
+        assert_eq!(shape, [("sales".to_string(), 1, 1)]);
+        assert_eq!(calls[0].2, now);
     }
 
     /// Table tags go on the table's every-column resource (masks) and on its

@@ -4,6 +4,7 @@ use crate::support;
 
 use std::sync::Arc;
 
+use sqe_auth::AuthProvider;
 use sqe_quack_wire::message::{
     decode_message, encode_message, ConnectionRequest, MessageHeader, MessageType, QuackMessage,
 };
@@ -72,40 +73,53 @@ async fn connection_request_returns_response_with_fresh_connection_id() {
 }
 
 #[tokio::test]
-async fn connection_request_with_empty_token_is_rejected_before_provider_runs() {
-    // Even an accept-all provider should never see an empty token — we reject
-    // before calling the chain to avoid burning auth calls on garbage input.
-    let base = spawn_server_with(accept_provider()).await;
-    let resp_bytes = post_quack(&base, sample_connection_request("")).await;
-    let (_, resp_body) = decode_message(&resp_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert!(e.message.starts_with("SQE-AUTH"));
-            assert!(e.message.contains("required"));
+async fn connection_auth_failure_message_table() {
+    // (label, provider, token, wording the SQE-AUTH error must contain)
+    let cases: Vec<(&str, Arc<dyn AuthProvider>, &str, &str)> = vec![
+        // Even an accept-all provider should never see an empty token — we
+        // reject before calling the chain to avoid burning auth calls on
+        // garbage input.
+        (
+            "connection_request_with_empty_token_is_rejected_before_provider_runs",
+            accept_provider(),
+            "",
+            "required",
+        ),
+        (
+            "connection_request_surfaces_auth_failed_message_from_provider",
+            Arc::new(RejectProvider {
+                reason: "token expired".to_string(),
+            }),
+            "expired-jwt",
+            "token expired",
+        ),
+        // SkipProvider always returns NotMyCredentials, simulating a chain
+        // that has no matching provider for the credential type.
+        (
+            "connection_request_reports_no_provider_accepted_credentials",
+            Arc::new(SkipProvider),
+            "some-token",
+            "no provider",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, provider, token, wording) in cases {
+        let base = spawn_server_with(provider).await;
+        let resp_bytes = post_quack(&base, sample_connection_request(token)).await;
+        let (_, resp_body) = decode_message(&resp_bytes).unwrap();
+        match resp_body {
+            QuackMessage::ErrorResponse(e) => {
+                if !e.message.starts_with("SQE-AUTH") {
+                    failures.push(format!("{label}: not an SQE-AUTH error: {}", e.message));
+                }
+                if !e.message.contains(wording) {
+                    failures.push(format!("{label}: {:?} lacks {wording:?}", e.message));
+                }
+            }
+            other => failures.push(format!("{label}: expected ErrorResponse, got {other:?}")),
         }
-        other => panic!("expected ErrorResponse, got {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn connection_request_surfaces_auth_failed_message_from_provider() {
-    let provider = Arc::new(RejectProvider {
-        reason: "token expired".to_string(),
-    });
-    let base = spawn_server_with(provider).await;
-    let resp_bytes = post_quack(&base, sample_connection_request("expired-jwt")).await;
-    let (_, resp_body) = decode_message(&resp_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert!(e.message.starts_with("SQE-AUTH"));
-            assert!(
-                e.message.contains("token expired"),
-                "expected provider reason in error: {}",
-                e.message
-            );
-        }
-        other => panic!("expected ErrorResponse, got {other:?}"),
-    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// QUACK-08 / #562: the pre-auth rate limit lives in the provider chain.
@@ -135,24 +149,4 @@ async fn connection_request_carries_peer_ip_and_maps_rate_limit() {
         Some("127.0.0.1"),
         "the port-stripped loopback peer must travel with the credential"
     );
-}
-
-#[tokio::test]
-async fn connection_request_reports_no_provider_accepted_credentials() {
-    // SkipProvider always returns NotMyCredentials, simulating a chain that
-    // has no matching provider for the credential type.
-    let base = spawn_server_with(Arc::new(SkipProvider)).await;
-    let resp_bytes = post_quack(&base, sample_connection_request("some-token")).await;
-    let (_, resp_body) = decode_message(&resp_bytes).unwrap();
-    match resp_body {
-        QuackMessage::ErrorResponse(e) => {
-            assert!(e.message.starts_with("SQE-AUTH"));
-            assert!(
-                e.message.contains("no provider"),
-                "expected 'no provider accepted' wording: {}",
-                e.message
-            );
-        }
-        other => panic!("expected ErrorResponse, got {other:?}"),
-    }
 }

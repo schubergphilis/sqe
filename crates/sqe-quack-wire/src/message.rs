@@ -630,129 +630,168 @@ mod tests {
         assert!(matches!(err, crate::WireError::UnknownMessageType(50)));
     }
 
-    #[test]
-    fn header_with_query_id_roundtrips() {
-        let header = MessageHeader {
-            r#type: MessageType::PrepareRequest,
-            connection_id: "abc".to_string(),
-            client_query_id: Some(42),
-        };
+    /// Encode `original` as one object, decode it back and compare.
+    fn body_roundtrip<T: PartialEq + std::fmt::Debug>(
+        original: T,
+        encode: fn(&T, &mut BinarySerializer),
+        decode: fn(&mut BinaryDeserializer<'_>) -> crate::Result<T>,
+    ) -> Result<(), String> {
         let mut s = BinarySerializer::new();
         s.begin_object();
-        header.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = MessageHeader::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, header);
-    }
-
-    #[test]
-    fn connection_request_roundtrips() {
-        let original = ConnectionRequest {
-            auth_string: "super_secret".to_string(),
-            client_duckdb_version: "v1.5.2".to_string(),
-            client_platform: "osx_arm64".to_string(),
-            min_supported_quack_version: 1,
-            max_supported_quack_version: 1,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ConnectionRequest::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn connection_response_roundtrips() {
-        let original = ConnectionResponse {
-            server_duckdb_version: "v1.5.2".to_string(),
-            server_platform: "linux_amd64".to_string(),
-            quack_version: 1,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
+        encode(&original, &mut s);
         s.end_object();
         let bytes = s.into_bytes();
         let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ConnectionResponse::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
+        let decoded = decode(&mut d).map_err(|e| format!("decode failed: {e:?}"))?;
+        d.expect_object_end()
+            .map_err(|e| format!("object end: {e:?}"))?;
+        if decoded == original {
+            Ok(())
+        } else {
+            Err(format!("got {decoded:?}, want {original:?}"))
+        }
     }
 
     #[test]
-    fn prepare_request_roundtrips() {
-        let original = PrepareRequest {
-            sql_query: "SELECT 1".to_string(),
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = PrepareRequest::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
+    fn message_body_roundtrip_table() {
+        let rows: Vec<(&str, Result<(), String>)> = vec![
+            (
+                "header_with_query_id_roundtrips",
+                body_roundtrip(
+                    MessageHeader {
+                        r#type: MessageType::PrepareRequest,
+                        connection_id: "abc".to_string(),
+                        client_query_id: Some(42),
+                    },
+                    MessageHeader::encode,
+                    MessageHeader::decode,
+                ),
+            ),
+            (
+                "connection_request_roundtrips",
+                body_roundtrip(
+                    ConnectionRequest {
+                        auth_string: "super_secret".to_string(),
+                        client_duckdb_version: "v1.5.2".to_string(),
+                        client_platform: "osx_arm64".to_string(),
+                        min_supported_quack_version: 1,
+                        max_supported_quack_version: 1,
+                    },
+                    ConnectionRequest::encode,
+                    ConnectionRequest::decode,
+                ),
+            ),
+            (
+                "connection_response_roundtrips",
+                body_roundtrip(
+                    ConnectionResponse {
+                        server_duckdb_version: "v1.5.2".to_string(),
+                        server_platform: "linux_amd64".to_string(),
+                        quack_version: 1,
+                    },
+                    ConnectionResponse::encode,
+                    ConnectionResponse::decode,
+                ),
+            ),
+            (
+                "prepare_request_roundtrips",
+                body_roundtrip(
+                    PrepareRequest {
+                        sql_query: "SELECT 1".to_string(),
+                    },
+                    PrepareRequest::encode,
+                    PrepareRequest::decode,
+                ),
+            ),
+            (
+                "fetch_request_roundtrips",
+                body_roundtrip(
+                    FetchRequest {
+                        uuid: 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128 as i128,
+                    },
+                    FetchRequest::encode,
+                    FetchRequest::decode,
+                ),
+            ),
+            (
+                "error_response_roundtrips",
+                body_roundtrip(
+                    ErrorResponse {
+                        message: "SQE-AUTH: token expired".to_string(),
+                    },
+                    ErrorResponse::encode,
+                    ErrorResponse::decode,
+                ),
+            ),
+            (
+                "prepare_response_roundtrips",
+                body_roundtrip(
+                    PrepareResponse {
+                        result_types: vec![LogicalType::new(
+                            crate::data_chunk::LogicalTypeId::Integer,
+                        )],
+                        result_names: vec!["x".to_string()],
+                        needs_more_fetch: false,
+                        results: vec![sample_chunk_integer_column()],
+                        result_uuid: 0,
+                    },
+                    PrepareResponse::encode,
+                    PrepareResponse::decode,
+                ),
+            ),
+            (
+                "fetch_response_roundtrips_with_batch_index",
+                body_roundtrip(
+                    FetchResponse {
+                        results: vec![sample_chunk_integer_column()],
+                        batch_index: Some(7),
+                    },
+                    FetchResponse::encode,
+                    FetchResponse::decode,
+                ),
+            ),
+            (
+                "fetch_response_roundtrips_without_batch_index",
+                body_roundtrip(
+                    FetchResponse {
+                        results: vec![],
+                        batch_index: None,
+                    },
+                    FetchResponse::encode,
+                    FetchResponse::decode,
+                ),
+            ),
+        ];
+        let failures: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(label, r)| r.err().map(|e| format!("{label}: {e}")))
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn fetch_request_roundtrips() {
-        let original = FetchRequest {
-            uuid: 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128 as i128,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = FetchRequest::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn error_response_roundtrips() {
-        let original = ErrorResponse {
-            message: "SQE-AUTH: token expired".to_string(),
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = ErrorResponse::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn success_response_is_empty_object() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        SuccessResponse.encode(&mut s);
-        s.end_object();
-        // Empty body: only the terminator.
-        assert_eq!(s.into_bytes(), &[0xFF, 0xFF]);
-    }
-
-    #[test]
-    fn disconnect_message_is_empty_object() {
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        DisconnectMessage.encode(&mut s);
-        s.end_object();
-        assert_eq!(s.into_bytes(), &[0xFF, 0xFF]);
+    fn empty_body_messages_encode_terminator_only() {
+        let rows: [(&str, fn(&mut BinarySerializer)); 2] = [
+            ("success_response_is_empty_object", |s| {
+                SuccessResponse.encode(s)
+            }),
+            ("disconnect_message_is_empty_object", |s| {
+                DisconnectMessage.encode(s)
+            }),
+        ];
+        let mut failures = Vec::new();
+        for (label, encode) in rows {
+            let mut s = BinarySerializer::new();
+            s.begin_object();
+            encode(&mut s);
+            s.end_object();
+            // Empty body: only the terminator.
+            let bytes = s.into_bytes();
+            if bytes != [0xFF, 0xFF] {
+                failures.push(format!("{label}: got {bytes:02X?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     fn sample_chunk_integer_column() -> DataChunk {
@@ -765,26 +804,6 @@ mod tests {
                 bytes,
             )],
         }
-    }
-
-    #[test]
-    fn prepare_response_roundtrips() {
-        let original = PrepareResponse {
-            result_types: vec![LogicalType::new(crate::data_chunk::LogicalTypeId::Integer)],
-            result_names: vec!["x".to_string()],
-            needs_more_fetch: false,
-            results: vec![sample_chunk_integer_column()],
-            result_uuid: 0,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = PrepareResponse::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
     }
 
     #[test]
@@ -822,73 +841,51 @@ mod tests {
     }
 
     #[test]
-    fn fetch_response_roundtrips_with_batch_index() {
-        let original = FetchResponse {
-            results: vec![sample_chunk_integer_column()],
-            batch_index: Some(7),
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = FetchResponse::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn fetch_response_roundtrips_without_batch_index() {
-        let original = FetchResponse {
-            results: vec![],
-            batch_index: None,
-        };
-        let mut s = BinarySerializer::new();
-        s.begin_object();
-        original.encode(&mut s);
-        s.end_object();
-        let bytes = s.into_bytes();
-        let mut d = BinaryDeserializer::new(&bytes);
-        let decoded = FetchResponse::decode(&mut d).unwrap();
-        d.expect_object_end().unwrap();
-        assert_eq!(decoded, original);
-    }
-
-    #[test]
-    fn envelope_roundtrips_prepare_response() {
-        let header = MessageHeader {
-            r#type: MessageType::PrepareResponse,
-            connection_id: "conn-1".to_string(),
-            client_query_id: Some(7),
-        };
-        let body = QuackMessage::PrepareResponse(PrepareResponse {
-            result_types: vec![LogicalType::new(crate::data_chunk::LogicalTypeId::Integer)],
-            result_names: vec!["x".to_string()],
-            needs_more_fetch: false,
-            results: vec![sample_chunk_integer_column()],
-            result_uuid: 0,
-        });
-        let bytes = encode_message(&header, &body);
-        let (decoded_header, decoded_body) = decode_message(&bytes).unwrap();
-        assert_eq!(decoded_header, header);
-        assert_eq!(decoded_body, body);
-    }
-
-    #[test]
-    fn full_message_roundtrip_via_encode_decode() {
-        let header = MessageHeader {
-            r#type: MessageType::PrepareRequest,
-            connection_id: "conn-1".to_string(),
-            client_query_id: Some(7),
-        };
-        let body = QuackMessage::PrepareRequest(PrepareRequest {
-            sql_query: "SELECT 1".to_string(),
-        });
-        let bytes = encode_message(&header, &body);
-        let (decoded_header, decoded_body) = decode_message(&bytes).unwrap();
-        assert_eq!(decoded_header, header);
-        assert_eq!(decoded_body, body);
+    fn message_envelope_roundtrip_table() {
+        let rows: Vec<(&str, MessageHeader, QuackMessage)> = vec![
+            (
+                "envelope_roundtrips_prepare_response",
+                MessageHeader {
+                    r#type: MessageType::PrepareResponse,
+                    connection_id: "conn-1".to_string(),
+                    client_query_id: Some(7),
+                },
+                QuackMessage::PrepareResponse(PrepareResponse {
+                    result_types: vec![LogicalType::new(crate::data_chunk::LogicalTypeId::Integer)],
+                    result_names: vec!["x".to_string()],
+                    needs_more_fetch: false,
+                    results: vec![sample_chunk_integer_column()],
+                    result_uuid: 0,
+                }),
+            ),
+            (
+                "full_message_roundtrip_via_encode_decode",
+                MessageHeader {
+                    r#type: MessageType::PrepareRequest,
+                    connection_id: "conn-1".to_string(),
+                    client_query_id: Some(7),
+                },
+                QuackMessage::PrepareRequest(PrepareRequest {
+                    sql_query: "SELECT 1".to_string(),
+                }),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, header, body) in rows {
+            let bytes = encode_message(&header, &body);
+            match decode_message(&bytes) {
+                Ok((h, b)) => {
+                    if h != header {
+                        failures.push(format!("{label}: header {h:?} != {header:?}"));
+                    }
+                    if b != body {
+                        failures.push(format!("{label}: body {b:?} != {body:?}"));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: decode failed {e:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

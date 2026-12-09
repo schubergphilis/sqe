@@ -2476,176 +2476,141 @@ mod tests {
     }
 
     #[test]
-    fn resolve_compaction_params_falls_back_to_global_when_no_props() {
+    fn resolve_compaction_params_table() {
         let cfg = default_compaction_cfg();
-        let params = resolve_compaction_params(&cfg, &HashMap::new());
-        assert_eq!(params.target_file_size_bytes, cfg.target_file_size_bytes);
-        assert_eq!(params.min_input_files, cfg.min_input_files);
-        assert_eq!(params.delete_file_threshold, cfg.delete_file_threshold);
-        assert_eq!(params.strategy, cfg.strategy);
-    }
-
-    #[test]
-    fn resolve_compaction_params_per_table_override_wins_target_file_size_bytes() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_TARGET_FILE_SIZE_BYTES_PROPERTY.to_string(),
-            "1000".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.target_file_size_bytes, 1000);
-        // Every other field still falls back to global.
-        assert_eq!(params.min_input_files, cfg.min_input_files);
-    }
-
-    #[test]
-    fn resolve_compaction_params_per_table_override_wins_min_input_files() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_MIN_INPUT_FILES_PROPERTY.to_string(),
-            "3".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.min_input_files, 3);
-    }
-
-    #[test]
-    fn resolve_compaction_params_per_table_override_wins_delete_file_threshold() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_DELETE_FILE_THRESHOLD_PROPERTY.to_string(),
-            "1".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.delete_file_threshold, 1);
-    }
-
-    #[test]
-    fn resolve_compaction_params_per_table_override_wins_delete_ratio_threshold() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY.to_string(),
-            "0.3".to_string(),
-        );
-        assert_eq!(
-            resolve_compaction_params(&cfg, &props).delete_ratio_threshold,
-            0.3
-        );
-        // Out of range or unparsable falls back to the global value.
-        for bad in ["1.5", "-0.1", "NaN", "lots"] {
-            props.insert(
-                COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY.to_string(),
-                bad.to_string(),
-            );
-            assert_eq!(
-                resolve_compaction_params(&cfg, &props).delete_ratio_threshold,
-                cfg.delete_ratio_threshold,
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_compaction_params_per_table_override_wins_strategy() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(COMPACTION_STRATEGY_PROPERTY.to_string(), "sort".to_string());
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.strategy, "sort");
-    }
-
-    #[test]
-    fn resolve_compaction_params_all_overrides_apply_together() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_TARGET_FILE_SIZE_BYTES_PROPERTY.to_string(),
-            "2048".to_string(),
-        );
-        props.insert(
-            COMPACTION_MIN_INPUT_FILES_PROPERTY.to_string(),
-            "7".to_string(),
-        );
-        props.insert(
-            COMPACTION_DELETE_FILE_THRESHOLD_PROPERTY.to_string(),
-            "4".to_string(),
-        );
-        props.insert(
-            COMPACTION_STRATEGY_PROPERTY.to_string(),
-            "zorder".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(
-            params,
-            CompactionParams {
-                target_file_size_bytes: 2048,
-                min_input_files: 7,
-                delete_file_threshold: 4,
-                delete_ratio_threshold: 0.0,
-                strategy: "zorder".to_string(),
+        let global = CompactionParams {
+            target_file_size_bytes: cfg.target_file_size_bytes,
+            min_input_files: cfg.min_input_files,
+            delete_file_threshold: cfg.delete_file_threshold,
+            delete_ratio_threshold: cfg.delete_ratio_threshold,
+            strategy: cfg.strategy.clone(),
+        };
+        // (label, table properties, want resolved params). Every field a row does
+        // not override must still fall back to the global value.
+        let cases: Vec<(&str, Vec<(&str, &str)>, CompactionParams)> = vec![
+            (
+                "resolve_compaction_params_falls_back_to_global_when_no_props",
+                vec![],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_target_file_size_bytes",
+                vec![(COMPACTION_TARGET_FILE_SIZE_BYTES_PROPERTY, "1000")],
+                CompactionParams {
+                    target_file_size_bytes: 1000,
+                    ..global.clone()
+                },
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_min_input_files",
+                vec![(COMPACTION_MIN_INPUT_FILES_PROPERTY, "3")],
+                CompactionParams {
+                    min_input_files: 3,
+                    ..global.clone()
+                },
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_delete_file_threshold",
+                vec![(COMPACTION_DELETE_FILE_THRESHOLD_PROPERTY, "1")],
+                CompactionParams {
+                    delete_file_threshold: 1,
+                    ..global.clone()
+                },
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_delete_ratio_threshold",
+                vec![(COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY, "0.3")],
+                CompactionParams {
+                    delete_ratio_threshold: 0.3,
+                    ..global.clone()
+                },
+            ),
+            // Out of range or unparsable falls back to the global value.
+            (
+                "resolve_compaction_params_per_table_override_wins_delete_ratio_threshold (1.5)",
+                vec![(COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY, "1.5")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_delete_ratio_threshold (-0.1)",
+                vec![(COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY, "-0.1")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_delete_ratio_threshold (NaN)",
+                vec![(COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY, "NaN")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_delete_ratio_threshold (lots)",
+                vec![(COMPACTION_DELETE_RATIO_THRESHOLD_PROPERTY, "lots")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_per_table_override_wins_strategy",
+                vec![(COMPACTION_STRATEGY_PROPERTY, "sort")],
+                CompactionParams {
+                    strategy: "sort".to_string(),
+                    ..global.clone()
+                },
+            ),
+            (
+                "resolve_compaction_params_all_overrides_apply_together",
+                vec![
+                    (COMPACTION_TARGET_FILE_SIZE_BYTES_PROPERTY, "2048"),
+                    (COMPACTION_MIN_INPUT_FILES_PROPERTY, "7"),
+                    (COMPACTION_DELETE_FILE_THRESHOLD_PROPERTY, "4"),
+                    (COMPACTION_STRATEGY_PROPERTY, "zorder"),
+                ],
+                CompactionParams {
+                    target_file_size_bytes: 2048,
+                    min_input_files: 7,
+                    delete_file_threshold: 4,
+                    delete_ratio_threshold: 0.0,
+                    strategy: "zorder".to_string(),
+                },
+            ),
+            (
+                "resolve_compaction_params_malformed_u64_falls_back_to_global",
+                vec![(COMPACTION_TARGET_FILE_SIZE_BYTES_PROPERTY, "not-a-number")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_malformed_usize_falls_back_to_global",
+                vec![(COMPACTION_MIN_INPUT_FILES_PROPERTY, "-3")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_negative_delete_file_threshold_falls_back_to_global",
+                vec![(COMPACTION_DELETE_FILE_THRESHOLD_PROPERTY, "abc")],
+                global.clone(),
+            ),
+            // An empty string override must not silently become the active
+            // strategy (which would then fail schema validation deeper in the
+            // rewrite path); it should behave exactly like an absent property.
+            (
+                "resolve_compaction_params_empty_strategy_override_falls_back_to_global",
+                vec![(COMPACTION_STRATEGY_PROPERTY, "")],
+                global.clone(),
+            ),
+            (
+                "resolve_compaction_params_whitespace_only_strategy_override_falls_back_to_global",
+                vec![(COMPACTION_STRATEGY_PROPERTY, "   ")],
+                global.clone(),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, props, want) in cases {
+            let props: HashMap<String, String> = props
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let got = resolve_compaction_params(&cfg, &props);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        );
-    }
-
-    #[test]
-    fn resolve_compaction_params_malformed_u64_falls_back_to_global() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_TARGET_FILE_SIZE_BYTES_PROPERTY.to_string(),
-            "not-a-number".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.target_file_size_bytes, cfg.target_file_size_bytes);
-    }
-
-    #[test]
-    fn resolve_compaction_params_malformed_usize_falls_back_to_global() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_MIN_INPUT_FILES_PROPERTY.to_string(),
-            "-3".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.min_input_files, cfg.min_input_files);
-    }
-
-    #[test]
-    fn resolve_compaction_params_negative_delete_file_threshold_falls_back_to_global() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(
-            COMPACTION_DELETE_FILE_THRESHOLD_PROPERTY.to_string(),
-            "abc".to_string(),
-        );
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.delete_file_threshold, cfg.delete_file_threshold);
-    }
-
-    #[test]
-    fn resolve_compaction_params_empty_strategy_override_falls_back_to_global() {
-        // An empty string override must not silently become the active
-        // strategy (which would then fail schema validation deeper in the
-        // rewrite path); it should behave exactly like an absent property.
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(COMPACTION_STRATEGY_PROPERTY.to_string(), "".to_string());
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.strategy, cfg.strategy);
-    }
-
-    #[test]
-    fn resolve_compaction_params_whitespace_only_strategy_override_falls_back_to_global() {
-        let cfg = default_compaction_cfg();
-        let mut props = HashMap::new();
-        props.insert(COMPACTION_STRATEGY_PROPERTY.to_string(), "   ".to_string());
-        let params = resolve_compaction_params(&cfg, &props);
-        assert_eq!(params.strategy, cfg.strategy);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

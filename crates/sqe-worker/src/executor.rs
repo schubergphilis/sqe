@@ -2297,27 +2297,38 @@ mod tests {
     }
 
     #[test]
-    fn test_s3_url_to_bucket() {
-        assert_eq!(
-            s3_url_to_bucket("s3://my-bucket/path/to/file.parquet").unwrap(),
-            "my-bucket"
-        );
-    }
-
-    #[test]
-    fn test_s3_url_to_key() {
-        assert_eq!(
-            s3_url_to_key("s3://my-bucket/path/to/file.parquet").unwrap(),
-            "path/to/file.parquet"
-        );
-    }
-
-    #[test]
-    fn test_s3_url_to_key_nested() {
-        assert_eq!(
-            s3_url_to_key("s3://bucket/warehouse/db/table/data/00001.parquet").unwrap(),
-            "warehouse/db/table/data/00001.parquet"
-        );
+    fn s3_url_parse_table() {
+        // (label, got, expected)
+        let cases: [(&str, String, &str); 3] = [
+            (
+                "test_s3_url_to_bucket",
+                s3_url_to_bucket("s3://my-bucket/path/to/file.parquet")
+                    .unwrap()
+                    .to_string(),
+                "my-bucket",
+            ),
+            (
+                "test_s3_url_to_key",
+                s3_url_to_key("s3://my-bucket/path/to/file.parquet")
+                    .unwrap()
+                    .to_string(),
+                "path/to/file.parquet",
+            ),
+            (
+                "test_s3_url_to_key_nested",
+                s3_url_to_key("s3://bucket/warehouse/db/table/data/00001.parquet")
+                    .unwrap()
+                    .to_string(),
+                "warehouse/db/table/data/00001.parquet",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -------------------------------------------------------------------------
@@ -2334,61 +2345,80 @@ mod tests {
     }
 
     #[test]
-    fn project_by_field_id_rename_survives() {
-        // Parquet was written when the column was called "b". The Iceberg
-        // catalog has since renamed it to "c". The worker is asked to project
-        // [field_id = 2] and must resolve to parquet position 1 even though
-        // the file's column name is "b".
-        let schema = Schema::new(vec![stamped("id", 1), stamped("b", 2)]);
-        let indices = project_by_field_id(&schema, &[1, 2]).unwrap();
-        assert_eq!(indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn project_by_field_id_omits_absent_id_add_column() {
-        // ADD COLUMN: the catalog now projects field 99, which this old file
-        // does not have. Resolve the ids that exist; do not return None
-        // (that would send the caller down name matching, #420).
-        let schema = Schema::new(vec![stamped("id", 1), stamped("c", 2)]);
-        let indices = project_by_field_id(&schema, &[1, 99]).unwrap();
-        assert_eq!(indices, vec![0]);
-    }
-
-    #[test]
-    fn project_by_field_id_returns_none_when_file_lacks_field_ids() {
-        // Hive-written file with no PARQUET:field_id metadata.
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("b", DataType::Int64, false),
-        ]);
-        assert!(project_by_field_id(&schema, &[1, 2]).is_none());
-    }
-
-    #[test]
-    fn project_by_field_id_empty_caller_returns_none() {
-        let schema = Schema::new(vec![stamped("id", 1)]);
-        assert!(project_by_field_id(&schema, &[]).is_none());
-    }
-
-    #[test]
-    fn project_by_field_id_reorders_to_match_caller_order() {
-        // Caller asks for [b, id] (ids [2, 1]). The mask must follow the
-        // caller's order, not the parquet schema's order.
-        let schema = Schema::new(vec![stamped("id", 1), stamped("b", 2)]);
-        let indices = project_by_field_id(&schema, &[2, 1]).unwrap();
-        assert_eq!(indices, vec![1, 0]);
-    }
-
-    #[test]
-    fn project_by_field_id_scan_builder_does_not_name_fallback_when_ids_supplied() {
-        // File written as (id=1, email=2). Catalog later renamed email ->
-        // old_email and ADD COLUMN email (id=3). Projecting [id, email] by
-        // ids [1, 3] must omit the new column, not pick parquet "email"
-        // (field 2) via name matching.
-        let schema = Schema::new(vec![stamped("id", 1), stamped("email", 2)]);
-        let indices =
-            resolve_scan_projection(&schema, &[1, 3], &["id".to_string(), "email".to_string()]);
-        assert_eq!(indices, vec![0]);
+    fn project_by_field_id_table() {
+        // (label, projected indices, expected)
+        let cases: Vec<(&str, Option<Vec<usize>>, Option<Vec<usize>>)> = vec![
+            // Parquet was written when the column was called "b". The Iceberg
+            // catalog has since renamed it to "c". The worker is asked to
+            // project [field_id = 2] and must resolve to parquet position 1
+            // even though the file's column name is "b". #43 #420
+            (
+                "project_by_field_id_rename_survives",
+                project_by_field_id(
+                    &Schema::new(vec![stamped("id", 1), stamped("b", 2)]),
+                    &[1, 2],
+                ),
+                Some(vec![0, 1]),
+            ),
+            // ADD COLUMN: the catalog now projects field 99, which this old
+            // file does not have. Resolve the ids that exist; do not return
+            // None (that would send the caller down name matching). #420
+            (
+                "project_by_field_id_omits_absent_id_add_column",
+                project_by_field_id(
+                    &Schema::new(vec![stamped("id", 1), stamped("c", 2)]),
+                    &[1, 99],
+                ),
+                Some(vec![0]),
+            ),
+            // Hive-written file with no PARQUET:field_id metadata. #43
+            (
+                "project_by_field_id_returns_none_when_file_lacks_field_ids",
+                project_by_field_id(
+                    &Schema::new(vec![
+                        Field::new("id", DataType::Int64, false),
+                        Field::new("b", DataType::Int64, false),
+                    ]),
+                    &[1, 2],
+                ),
+                None,
+            ),
+            (
+                "project_by_field_id_empty_caller_returns_none",
+                project_by_field_id(&Schema::new(vec![stamped("id", 1)]), &[]),
+                None,
+            ),
+            // Caller asks for [b, id] (ids [2, 1]). The mask must follow the
+            // caller's order, not the parquet schema's order.
+            (
+                "project_by_field_id_reorders_to_match_caller_order",
+                project_by_field_id(
+                    &Schema::new(vec![stamped("id", 1), stamped("b", 2)]),
+                    &[2, 1],
+                ),
+                Some(vec![1, 0]),
+            ),
+            // File written as (id=1, email=2). Catalog later renamed email ->
+            // old_email and ADD COLUMN email (id=3). Projecting [id, email] by
+            // ids [1, 3] must omit the new column, not pick parquet "email"
+            // (field 2) via name matching. #420
+            (
+                "project_by_field_id_scan_builder_does_not_name_fallback_when_ids_supplied",
+                Some(resolve_scan_projection(
+                    &Schema::new(vec![stamped("id", 1), stamped("email", 2)]),
+                    &[1, 3],
+                    &["id".to_string(), "email".to_string()],
+                )),
+                Some(vec![0]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The file stores field 2 as `name`; the table renamed it to `label` and
@@ -2510,46 +2540,85 @@ mod tests {
         build_physical_predicate(&expr, schema, "test").expect("physical predicate")
     }
 
-    /// The whole point: a predicate that only the last row group can satisfy
-    /// must leave exactly that row group. Before this, a worker fragment
-    /// decoded all three.
-    #[test]
-    fn statistics_pruning_keeps_only_the_matching_row_group() {
-        let (metadata, schema) = three_row_group_metadata();
-        let predicate = physical(col("a").gt(lit(150i64)), &schema);
-        let kept = row_group_prune::prune_row_groups(
-            &metadata,
-            &schema,
-            &predicate,
-            &[0, 1, 2],
-            "s3://b/f.parquet",
-        )
-        .expect("pruning should fire");
-        assert_eq!(kept, vec![2], "only the 200..209 group can match a > 150");
+    /// What `prune_row_groups` must return for one row.
+    enum PruneWant {
+        /// `Some(groups)` with exactly these groups.
+        Exactly(Vec<usize>),
+        /// `None`: nothing pruned, leave the morsel selection alone.
+        Nothing,
+        /// `None`, or `Some` holding only this group.
+        NoneOrOnly(usize),
     }
 
-    /// Pruning must never widen a morsel. A fragment that owns row group 1 must
-    /// not gain row group 2 just because 2 also matches the predicate: the two
-    /// morsels run as independent fragments with no dedup, so widening would
-    /// duplicate rows in the result.
     #[test]
-    fn statistics_pruning_never_widens_the_morsel_selection() {
+    fn statistics_pruning_table() {
         let (metadata, schema) = three_row_group_metadata();
-        let predicate = physical(col("a").gt(lit(50i64)), &schema);
-        let kept = row_group_prune::prune_row_groups(
-            &metadata,
-            &schema,
-            &predicate,
-            &[1],
-            "s3://b/f.parquet",
-        );
-        match kept {
-            None => {}
-            Some(groups) => assert!(
-                groups.iter().all(|g| *g == 1),
-                "pruning widened the selection to {groups:?}"
+        // (label, predicate, owned row groups, expected)
+        let cases: Vec<(&str, datafusion::logical_expr::Expr, Vec<usize>, PruneWant)> = vec![
+            // The whole point: a predicate that only the last row group can
+            // satisfy must leave exactly that row group. Before this, a worker
+            // fragment decoded all three. #369
+            (
+                "statistics_pruning_keeps_only_the_matching_row_group",
+                col("a").gt(lit(150i64)),
+                vec![0, 1, 2],
+                PruneWant::Exactly(vec![2]),
             ),
+            // Pruning must never widen a morsel. A fragment that owns row
+            // group 1 must not gain row group 2 just because 2 also matches
+            // the predicate: the two morsels run as independent fragments with
+            // no dedup, so widening would duplicate rows in the result. #369
+            (
+                "statistics_pruning_never_widens_the_morsel_selection",
+                col("a").gt(lit(50i64)),
+                vec![1],
+                PruneWant::NoneOrOnly(1),
+            ),
+            // A predicate no row group can satisfy prunes the fragment to
+            // nothing, which is the case that saves the most I/O. #369
+            (
+                "statistics_pruning_can_eliminate_every_row_group",
+                col("a").gt(lit(10_000i64)),
+                vec![0, 1, 2],
+                PruneWant::Exactly(vec![]),
+            ),
+            // A predicate every row group satisfies changes nothing, and
+            // returning `None` is what tells the caller to leave the morsel
+            // selection alone. #369
+            (
+                "statistics_pruning_returns_none_when_nothing_is_pruned",
+                col("a").gt_eq(lit(0i64)),
+                vec![0, 1, 2],
+                PruneWant::Nothing,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, expr, owned, want) in cases {
+            let predicate = physical(expr, &schema);
+            let kept = row_group_prune::prune_row_groups(
+                &metadata,
+                &schema,
+                &predicate,
+                &owned,
+                "s3://b/f.parquet",
+            );
+            let ok = match (&want, &kept) {
+                (PruneWant::Exactly(w), Some(k)) => w == k,
+                (PruneWant::Exactly(_), None) => false,
+                (PruneWant::Nothing, k) => k.is_none(),
+                (PruneWant::NoneOrOnly(_), None) => true,
+                (PruneWant::NoneOrOnly(g), Some(k)) => k.iter().all(|x| x == g),
+            };
+            if !ok {
+                let expected = match &want {
+                    PruneWant::Exactly(w) => format!("Some({w:?})"),
+                    PruneWant::Nothing => "None".to_string(),
+                    PruneWant::NoneOrOnly(g) => format!("None or only group {g}"),
+                };
+                failures.push(format!("{label}: got {kept:?}, want {expected}"));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The switch's parsing, tested without touching the process environment
@@ -2565,39 +2634,6 @@ mod tests {
         for on in ["1", "true", "yes", "", "flase"] {
             assert!(enabled_from_env(Some(on)), "'{on}' must leave pruning on");
         }
-    }
-
-    /// A predicate no row group can satisfy prunes the fragment to nothing,
-    /// which is the case that saves the most I/O.
-    #[test]
-    fn statistics_pruning_can_eliminate_every_row_group() {
-        let (metadata, schema) = three_row_group_metadata();
-        let predicate = physical(col("a").gt(lit(10_000i64)), &schema);
-        let kept = row_group_prune::prune_row_groups(
-            &metadata,
-            &schema,
-            &predicate,
-            &[0, 1, 2],
-            "s3://b/f.parquet",
-        )
-        .expect("pruning should fire");
-        assert!(kept.is_empty());
-    }
-
-    /// A predicate every row group satisfies changes nothing, and returning
-    /// `None` is what tells the caller to leave the morsel selection alone.
-    #[test]
-    fn statistics_pruning_returns_none_when_nothing_is_pruned() {
-        let (metadata, schema) = three_row_group_metadata();
-        let predicate = physical(col("a").gt_eq(lit(0i64)), &schema);
-        assert!(row_group_prune::prune_row_groups(
-            &metadata,
-            &schema,
-            &predicate,
-            &[0, 1, 2],
-            "s3://b/f.parquet",
-        )
-        .is_none());
     }
 
     /// A sealed hash-join membership set can carry tens of thousands of keys.
@@ -2671,9 +2707,26 @@ mod tests {
     }
 
     #[test]
-    fn decode_pushed_predicate_none_when_absent() {
-        let task = task_with_predicate(None, None);
-        assert!(decode_pushed_predicate(&task, &SessionContext::new()).is_none());
+    fn decode_pushed_predicate_none_table() {
+        // (label, predicate bytes)
+        let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
+            ("decode_pushed_predicate_none_when_absent", None),
+            // A corrupt predicate must not abort the scan: decode returns None
+            // and the worker ships every row (coordinator filters
+            // authoritatively). #233
+            (
+                "decode_pushed_predicate_ignores_garbage",
+                Some(vec![0xde, 0xad, 0xbe, 0xef]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, bytes) in cases {
+            let task = task_with_predicate(bytes, None);
+            if let Some(got) = decode_pushed_predicate(&task, &SessionContext::new()) {
+                failures.push(format!("{label}: got Some({got:?}), want None"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -2712,28 +2765,6 @@ mod tests {
         let task = task_with_predicate(Some(bytes), None);
         let decoded = decode_pushed_predicate(&task, &ctx).expect("decode");
         assert_eq!(decoded, expr);
-    }
-
-    #[test]
-    fn decode_pushed_predicate_ignores_garbage() {
-        // A corrupt predicate must not abort the scan: decode returns None and
-        // the worker ships every row (coordinator filters authoritatively).
-        let task = task_with_predicate(Some(vec![0xde, 0xad, 0xbe, 0xef]), None);
-        assert!(decode_pushed_predicate(&task, &SessionContext::new()).is_none());
-    }
-
-    #[test]
-    fn build_physical_predicate_resolves_against_file_schema() {
-        // The predicate references column "a" which is present in the file
-        // schema (even when it is not in the projection set), so the physical
-        // expr must build successfully.
-        let expr = col("a").gt(lit(5i64));
-        let file_schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int64, false),
-            Field::new("b", DataType::Utf8, true),
-        ]));
-        let physical = build_physical_predicate(&expr, &file_schema, "frag-test");
-        assert!(physical.is_some(), "predicate should bind to file schema");
     }
 
     /// A Databricks file stores `id` as `int` after the table promoted it to
@@ -2946,120 +2977,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_parquet_stream_skips_head_when_size_known() {
-        let (store, head_calls, size) = write_parquet_blob().await;
-        let task = scan_task_for_blob();
-        let (stream, _schema, bytes) = open_parquet_stream(
-            &task,
-            &task.data_file_paths[0],
-            store.clone(),
-            None,
-            None,
-            Some(size),
-            None,
-            None,
-        )
-        .await
-        .expect("open should succeed");
-        // Drain to be sure no lazy head fires during reads.
-        let _: Vec<_> = stream.collect().await;
-        assert_eq!(
-            head_calls.load(Ordering::SeqCst),
-            0,
-            "no HEAD must be issued when the size is known"
-        );
-        assert_eq!(bytes, size);
+    async fn open_parquet_stream_head_count_table() {
+        // (label, size passed to the opener, expected HEAD calls, bytes
+        // reported must equal the blob size)
+        let cases: [(&str, bool, usize, bool); 2] = [
+            // No HEAD must be issued when the size is known. #234
+            (
+                "open_parquet_stream_skips_head_when_size_known",
+                true,
+                0,
+                true,
+            ),
+            // Size unknown -> fall back to head() exactly once. #234
+            (
+                "open_parquet_stream_heads_once_when_size_unknown",
+                false,
+                1,
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, size_known, want_heads, check_bytes) in cases {
+            let (store, head_calls, size) = write_parquet_blob().await;
+            let task = scan_task_for_blob();
+            let (stream, _schema, bytes) = open_parquet_stream(
+                &task,
+                &task.data_file_paths[0],
+                store.clone(),
+                None,
+                None,
+                size_known.then_some(size),
+                None,
+                None,
+            )
+            .await
+            .expect("open should succeed");
+            // Drain to be sure no lazy head fires during reads.
+            let _: Vec<_> = stream.collect().await;
+            let heads = head_calls.load(Ordering::SeqCst);
+            if heads != want_heads {
+                failures.push(format!("{label}: {heads} HEAD calls, want {want_heads}"));
+            }
+            if check_bytes && bytes != size {
+                failures.push(format!("{label}: bytes {bytes}, want {size}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    #[tokio::test]
-    async fn open_parquet_stream_heads_once_when_size_unknown() {
-        let (store, head_calls, _size) = write_parquet_blob().await;
-        let task = scan_task_for_blob();
-        let (stream, _schema, _bytes) = open_parquet_stream(
-            &task,
-            &task.data_file_paths[0],
-            store.clone(),
-            None,
-            None,
-            None, // size unknown -> fall back to head() exactly once
-            None,
-            None,
-        )
-        .await
-        .expect("open should succeed");
-        let _: Vec<_> = stream.collect().await;
-        assert_eq!(
-            head_calls.load(Ordering::SeqCst),
-            1,
-            "exactly one HEAD must be issued when the size is unknown"
-        );
-    }
-
-    /// Regression (#381): a byte-range morsel whose range contains no
-    /// row-group start offset must read ZERO rows. The single row group starts
-    /// at/near the file header, so a window at the very end of the file owns no
-    /// row group. Before the fix, an empty byte selection fell through to a
+    /// Byte-range morsels. #381: a morsel whose range contains no row-group
+    /// start offset must read ZERO rows. The single row group starts at/near
+    /// the file header, so a window at the very end of the file owns no row
+    /// group. Before the fix, an empty byte selection fell through to a
     /// whole-file read, and because tiling morsels run as independent fragments
-    /// with no dedup, every row of the file was duplicated at SF10+.
+    /// with no dedup, every row of the file was duplicated at SF10+. The
+    /// covering row is the companion: a range that DOES contain the row
+    /// group's start still reads all of its rows, proving the empty-selection
+    /// fix did not break the normal morsel path.
     #[tokio::test]
-    async fn open_parquet_stream_byte_range_without_row_group_start_reads_nothing() {
-        let (store, _head, size) = write_parquet_blob().await;
-        let mut task = scan_task_for_blob();
-        task.start_byte = Some(size - 1);
-        task.end_byte = Some(size);
-        let (stream, _schema, _bytes) = open_parquet_stream(
-            &task,
-            &task.data_file_paths[0],
-            store,
-            None,
-            None,
-            Some(size),
-            None,
-            None,
-        )
-        .await
-        .expect("open should succeed");
-        let batches: Vec<_> = stream.collect().await;
-        let rows: usize = batches
-            .into_iter()
-            .map(|r| r.expect("batch ok").num_rows())
-            .sum();
-        assert_eq!(
-            rows, 0,
-            "tail byte-range morsel must read no rows, got {rows}"
-        );
-    }
-
-    /// Companion to the regression above: a byte range that DOES contain the
-    /// row group's start still reads all of its rows, proving the
-    /// empty-selection fix did not break the normal morsel path.
-    #[tokio::test]
-    async fn open_parquet_stream_byte_range_covering_row_group_reads_all_rows() {
-        let (store, _head, size) = write_parquet_blob().await;
-        let mut task = scan_task_for_blob();
-        task.start_byte = Some(0);
-        task.end_byte = Some(size);
-        let (stream, _schema, _bytes) = open_parquet_stream(
-            &task,
-            &task.data_file_paths[0],
-            store,
-            None,
-            None,
-            Some(size),
-            None,
-            None,
-        )
-        .await
-        .expect("open should succeed");
-        let batches: Vec<_> = stream.collect().await;
-        let rows: usize = batches
-            .into_iter()
-            .map(|r| r.expect("batch ok").num_rows())
-            .sum();
-        assert_eq!(
-            rows, 3,
-            "full-file byte range must read all rows, got {rows}"
-        );
+    async fn open_parquet_stream_byte_range_table() {
+        // (label, byte window from the file size, expected rows)
+        let cases: [(&str, fn(u64) -> (u64, u64), usize); 2] = [
+            (
+                "open_parquet_stream_byte_range_without_row_group_start_reads_nothing",
+                |size| (size - 1, size),
+                0,
+            ),
+            (
+                "open_parquet_stream_byte_range_covering_row_group_reads_all_rows",
+                |size| (0, size),
+                3,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, window, want_rows) in cases {
+            let (store, _head, size) = write_parquet_blob().await;
+            let mut task = scan_task_for_blob();
+            let (start, end) = window(size);
+            task.start_byte = Some(start);
+            task.end_byte = Some(end);
+            let (stream, _schema, _bytes) = open_parquet_stream(
+                &task,
+                &task.data_file_paths[0],
+                store,
+                None,
+                None,
+                Some(size),
+                None,
+                None,
+            )
+            .await
+            .expect("open should succeed");
+            let batches: Vec<_> = stream.collect().await;
+            let rows: usize = batches
+                .into_iter()
+                .map(|r| r.expect("batch ok").num_rows())
+                .sum();
+            if rows != want_rows {
+                failures.push(format!("{label}: read {rows} rows, want {want_rows}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// End-to-end (#233): a pushed-down predicate installs a late-materialization

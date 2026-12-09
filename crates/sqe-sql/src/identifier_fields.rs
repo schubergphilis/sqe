@@ -161,37 +161,52 @@ mod tests {
     }
 
     #[test]
-    fn set_single_column_without_parentheses() {
-        let ddl = parse("ALTER TABLE ns.t SET IDENTIFIER FIELDS id");
-        assert_eq!(
-            ddl,
-            IdentifierFieldsDdl {
-                table: "ns.t".into(),
-                set: true,
-                columns: vec!["id".into()],
+    fn identifier_fields_parse_table() {
+        // (label, input, table, set, columns). The original tests for the
+        // list forms asserted only the fields shown here.
+        let cases: [(&str, &str, &str, bool, &[&str]); 4] = [
+            (
+                "set_single_column_without_parentheses",
+                "ALTER TABLE ns.t SET IDENTIFIER FIELDS id",
+                "ns.t",
+                true,
+                &["id"],
+            ),
+            (
+                "set_list_in_parentheses_folds_unquoted_names",
+                "alter table ns.t set identifier fields (ID, \"Region\", s.X);",
+                "ns.t",
+                true,
+                &["id", "Region", "s.x"],
+            ),
+            (
+                "drop_list",
+                "ALTER TABLE \"Ns\".t DROP IDENTIFIER FIELDS a, b",
+                "\"Ns\".t",
+                false,
+                &["a", "b"],
+            ),
+            (
+                "quoted_name_may_hold_a_comma_or_dot",
+                "ALTER TABLE t SET IDENTIFIER FIELDS \"a,b\", \"c.d\"",
+                "t",
+                true,
+                &["a,b", "c.d"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, table, set, columns) in cases {
+            let want = IdentifierFieldsDdl {
+                table: table.into(),
+                set,
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+            };
+            let got = parse(input);
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
             }
-        );
-    }
-
-    #[test]
-    fn set_list_in_parentheses_folds_unquoted_names() {
-        let ddl = parse("alter table ns.t set identifier fields (ID, \"Region\", s.X);");
-        assert!(ddl.set);
-        assert_eq!(ddl.columns, vec!["id", "Region", "s.x"]);
-    }
-
-    #[test]
-    fn drop_list() {
-        let ddl = parse("ALTER TABLE \"Ns\".t DROP IDENTIFIER FIELDS a, b");
-        assert_eq!(ddl.table, "\"Ns\".t");
-        assert!(!ddl.set);
-        assert_eq!(ddl.columns, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn quoted_name_may_hold_a_comma_or_dot() {
-        let ddl = parse("ALTER TABLE t SET IDENTIFIER FIELDS \"a,b\", \"c.d\"");
-        assert_eq!(ddl.columns, vec!["a,b", "c.d"]);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

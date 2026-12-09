@@ -126,6 +126,8 @@ Verdict rules: see `specs/test-suite/spec.md`. Every row below has evidence `rea
 
 ## Deferred (evidence too weak or an owner decision)
 
+Decided in round 2: see § Round 2, Deferred rows.
+
 | test or file | why deferred |
 |---|---|
 | `crates/sqe-coordinator/tests/it/equality_delete_integration.rs::spark_harness_reads_its_own_mor_delete` | Duplicate of `mor_spark_interop` inferred from a doc comment, not read |
@@ -167,3 +169,74 @@ Families of tests with the same setup and only different inputs. Fold each into 
 - Every issue number that appears in a dropped test's comment or name keeps a named surviving test (see the evidence column; #47 and #263 survive in `sqe-write/src/write_handler.rs`, #338 in classifier `test_set_properties_*`, #361 in `day_of_week_iso`, #784 in `unknown_statistics_keeps_hash_join`, #867 in `typeof_returns_trino_type_names`, #807 in sqe-worker `compaction.rs` unit tests).
 - No merge may drop an input row that carries an issue number.
 - **Closed bug or audit issues with no `#NNN` reference anywhere in code or tests.** They were selected by the `bug` label or by a title saying fix, leak, panic, crash, fails or wrong. They are candidates for a follow-up mapping pass; most are probably covered by a test that does not cite the number (103 in total): #23 #32 #67 #80 #88 #97 #112 #124 #125 #128 #129 #140 #143 #144 #145 #156 #158 #164 #165 #166 #168 #172 #187 #189 #190 #191 #199 #202 #209 #218 #222 #229 #243 #247 #256 #262 #264 #265 #266 #269 #270 #273 #282 #358 #396 #398 #399 #400 #406 #413 #419 #437 #438 #440 #457 #461 #487 #491 #499 #502 #508 #509 #515 #518 #519 #522 #525 #534 #547 #548 #550 #567 #571 #597 #601 #619 #625 #629 #632 #635 #644 #663 #708 #713 #714 #722 #732 #736 #737 #745 #748 #751 #752 #753 #757 #764 #794 #795 #872 #914 #915 #944 #945
+
+## Round 2 (2026-12-08, `refactor/test-suite-round2`)
+
+Round 2 reversed the burden of proof: a test stayed only if no survivor could be shown to assert the same thing. It added two evidence classes to the spec's four (now in `specs/test-suite/spec.md`):
+
+- `subsumed-by`: a surviving test runs the same code path with the same or stricter assertions (a superset, not a copy);
+- `upstream-only`: the test exercises only DataFusion, arrow or iceberg-rust behaviour and no SQE code.
+
+Every row is still `read`: the dropped test and its survivor were both opened.
+
+**Result.** Test functions under `crates/` (counted as `#[test]` and `#[tokio::test]` attributes, feature-gated tests included) fell from 7,862 at 72caa9a3b to 5,987 (-1,875):
+
+| step | functions |
+|---|---|
+| drops (`round2-drops.tsv`: 109 subsumed-by, 36 trivial, 28 duplicate-of, 10 upstream-only, 1 removed-feature) | -184 |
+| sqe-auth: 117 tests folded into 28 tables | -89 |
+| table merges in 24 more crates (§ Merge, tasks 3.1-3.3, 3.5-3.7) | about -1,600 |
+
+Merge rules followed: one table test per family, each row labelled with the original function name, every `// #NNN` comment kept on its row, failures collected and asserted once. Never merged: `should_panic` tests, tests with different attributes, fixtures or flavours, and every `#[ignore = "needs:..."]` test (they need `make test-integration`, which round 2 did not run).
+
+**Kept although planned as drops**, because the survivor did not assert the same thing or was missing: tpce `get_generator_returns_tpce`, `test_distributed_scan_exec_properties`, the hive `add_partition_on_an_existing_directory` test, integration_test `test_delete_larger_dataset`, `test_update_larger_dataset` and `test_view_with_aggregation`, v3_e2e `time_travel_on_v3_table`, the lineage `emitter_test`, the trino `concat_ws`/`date_trunc`/`split_part` tests, and ranger `non_matching_user_gets_empty_policy`.
+
+### Deferred rows: decisions
+
+| row | decision |
+|---|---|
+| `equality_delete_integration.rs::spark_harness_reads_its_own_mor_delete` | Drop (round 3). It runs only Spark SQL and asserts Spark's own counts; it is not `#[ignore]`, so it self-skips green. Real interop is `mor_spark_interop.rs` |
+| `access_control_e2e.rs::control_add_column_with_no_policy_at_all`, `control_rename_column_with_no_policy_at_all` | Drop (round 3), subsumed by `distributed_schema_evolution_e2e::files_from_before_add_column_and_rename_read_correctly_on_a_worker`; masked variants live in `spark_mask_parity_e2e`. Retarget the doc comments that name them |
+| `incremental_scan_e2e.rs::incremental_provider_builds_with_empty_plan` | Drop (round 3), subsumed by sqe-catalog `incremental_provider.rs::provider_schema_includes_meta_columns` |
+| `engine_upgrade_hold_test.rs` element_at (3) | Keep: deliberate upgrade tripwire, map cases covered nowhere else |
+| `ranger_config_defaults`, `ranger_policy_config_defaults` | Merge into one test that keeps only the `!accept_invalid_certs` assertion |
+| `sqlite_rs_catalog_test.rs::a_file_written_by_the_sqlx_path_roundtrips_through_sqlite_rs` | Keep and wire: `cargo test -p sqe-catalog --features sql-sqlite,sql-sqlite-rs --test it sqlite_rs_catalog` |
+| `scripts/trino-compat-test.sh` | Keep as a manual tool (needs a real Trino; documented in the book) |
+| tempto harness | Keep as manual and keep `testing/tempto/exclusions.md` as the record. Of #314-#344 every issue has a Rust test except #325 (blocked upstream) and #342 (deferred); #329, #331 and #332 are cited only weakly |
+
+### Spark-interop skip visibility (design, round 3)
+
+`spark_stack_skip_reason()` in `crates/sqe-coordinator/tests/it/common/spark_interop.rs` returns a reason when `SQE_SKIP_SPARK_INTEROP=1`, Docker is unreachable or the Spark container is not running. Callers in 8 files print it and return, so the test reports green.
+
+1. `SQE_REQUIRE_SPARK_INTEROP=1` makes the helper panic instead of returning a reason.
+2. One `skip_or_fail(test_name)` helper in the common module replaces the print-and-return pattern.
+3. When it skips, the helper appends the test name and reason to a skip log (path from an env var).
+4. `make test-spark-interop` starts `scripts/start-spark-interop.sh`, sets the REQUIRE variable and runs the 8 files.
+5. The target prints the skip count and fails if the log is non-empty while REQUIRE is set.
+6. Every Spark test gets `#[ignore = "needs:spark"]`, so a plain `cargo test` lists it as ignored rather than passed.
+7. Drop `spark_harness_reads_its_own_mor_delete` (above).
+8. Document the target and variables in `docs/internal/process/build-and-test.md`.
+
+### Issue coverage after round 2
+
+The 103 closed bug and audit issues no test cited were mapped by fix commit and test name: 59 covered, 3 covered by integration tests only, 21 not a code issue (docs, CI, superseded or removed features), 20 missing. Round 2 added the `#NNN` comment to the covering row for #398, #413, #438, #522 and #550.
+
+Missing, to be written in round 3 (the keyword search may have missed a test under another name for #189, #419, #499, #508, #515, #518, #519, #534, #625, #629, #644 and #872; check before writing):
+
+| issue | proposed test |
+|---|---|
+| #32 | sqe-core secret store: a poisoned lock makes `list()` return `Err` |
+| #67 | sqe-metrics-core: the query counter carries the error-code label |
+| #168 | sqe-lineage: a failing sink yields a generic error without the upstream body |
+| #189 | grants: a management API 4xx body does not reach the SHOW GRANTS error |
+| #191 | sqe-write: a failed commit counts its orphan files in `write_orphan_files_total` |
+| #202 | sqe-auth: the IdP error body is logged at debug level only |
+| #269 | sqe-write: a writer whose `close()` fails returns `Err` and commits nothing |
+| #419 | sqe-sql: view security clause parses and classifies |
+| #499, #508 | sqe-worker: a scan failure reaches the coordinator as a typed Flight status |
+| #515, #625 | sqe-bench / sqe-cli: one shared HTTP client |
+| #518, #519, #629 | sqe-trino-compat: session-header parse errors and failure kinds map to the typed Trino error |
+| #534, #644 | one test per call site that used to swallow its error |
+| #737 | sqe-catalog puffin: blob offset plus length overflow returns `Err` |
+| #757 | sqe-spill: segment files are created owner-only (0600) |
+| #872 | sqe-catalog JDBC: concurrent first builds open one connection |

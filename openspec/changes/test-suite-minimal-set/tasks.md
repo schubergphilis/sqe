@@ -14,16 +14,23 @@
 
 ## 3. Merge (one MR per crate)
 
-- [ ] 3.1 sqe-sql classifier tables
-- [ ] 3.2 sqe-trino-functions, sqe-planner, sqe-trino-compat, sqe-trino-protocol
-- [ ] 3.3 sqe-coordinator src
-- [ ] 3.4 sqe-coordinator it (needs `make test-integration`)
-- [ ] 3.5 sqe-core, sqe-write, sqe-compaction
-- [ ] 3.6 sqe-policy, sqe-auth
-- [ ] 3.7 sqe-metrics-core and the remaining crates
+- [x] 3.1 sqe-sql classifier tables
+- [x] 3.2 sqe-trino-functions, sqe-planner, sqe-trino-compat, sqe-trino-protocol
+- [x] 3.3 sqe-coordinator src
+- [ ] 3.4 sqe-coordinator it (needs `make test-integration`): plain `#[test]`/`#[tokio::test]` families merged in round 2; the `#[ignore = "needs:..."]` families remain
+- [x] 3.5 sqe-core, sqe-write, sqe-compaction
+- [x] 3.6 sqe-policy, sqe-auth
+- [x] 3.7 sqe-metrics-core and the remaining crates
 
 ## 4. Follow-ups
 
-- [ ] 4.1 Decide each `inventory.md` § Deferred row
-- [ ] 4.2 Map the closed issues with no test reference to tests, or write the missing tests
-- [ ] 4.3 Make Spark-interop skips visible
+- [x] 4.1 Decide each `inventory.md` § Deferred row (§ Round 2, Deferred rows)
+- [ ] 4.2 Map the closed issues with no test reference to tests, or write the missing tests: mapped in round 2 (§ Round 2, Issue coverage); the 20 missing tests remain
+- [ ] 4.3 Make Spark-interop skips visible: designed in § Round 2; not implemented
+
+## 5. Round 2 (MR 2, `refactor/test-suite-round2`)
+
+- [x] 5.1 Drop the `subsumed-by`, `upstream-only`, `trivial` and `duplicate-of` rows in `round2-drops.tsv` (184)
+- [x] 5.2 Merge same-shape families in every crate except the ignored integration tests (tasks 3.1-3.3, 3.5-3.7)
+- [x] 5.3 Gates per batch: `cargo check --workspace --all-targets`, `make test`, `make test-sqlite`, `cargo xtask test-groups --check`, `make check-test-layout`
+- [ ] 5.4 Round 3: apply the Deferred drops and merges, write the 20 missing-issue tests, implement Spark skip visibility, merge the ignored integration-test families under `make test-integration`

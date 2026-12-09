@@ -50,17 +50,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scale_formatting_is_identifier_safe() {
-        assert_eq!(format_scale(1.0), "1");
-        assert_eq!(format_scale(10.0), "10");
-        assert_eq!(format_scale(0.01), "0_01");
-        assert_eq!(bench_namespace("tpch", 1.0), "tpch_sf1");
-    }
-
-    #[test]
-    fn suite_namespace_override_and_tpcbb_alias() {
-        assert_eq!(suite_namespace("tpch", 1.0, None), "tpch_sf1");
-        assert_eq!(suite_namespace("tpcbb", 1.0, None), "tpcds_sf1");
-        assert_eq!(suite_namespace("tpch", 1.0, Some("golden")), "golden");
+    fn namespace_naming() {
+        // (label, got, want)
+        let cases: [(&str, String, &str); 7] = [
+            (
+                "scale_formatting_is_identifier_safe/1",
+                format_scale(1.0),
+                "1",
+            ),
+            (
+                "scale_formatting_is_identifier_safe/10",
+                format_scale(10.0),
+                "10",
+            ),
+            (
+                "scale_formatting_is_identifier_safe/0.01",
+                format_scale(0.01),
+                "0_01",
+            ),
+            (
+                "scale_formatting_is_identifier_safe/bench_namespace",
+                bench_namespace("tpch", 1.0),
+                "tpch_sf1",
+            ),
+            (
+                "suite_namespace_override_and_tpcbb_alias/plain",
+                suite_namespace("tpch", 1.0, None),
+                "tpch_sf1",
+            ),
+            (
+                "suite_namespace_override_and_tpcbb_alias/tpcbb_alias",
+                suite_namespace("tpcbb", 1.0, None),
+                "tpcds_sf1",
+            ),
+            (
+                "suite_namespace_override_and_tpcbb_alias/override",
+                suite_namespace("tpch", 1.0, Some("golden")),
+                "golden",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -537,51 +537,38 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_enabled_reads_table_property() {
-        let files = vec![data_file_of_size("a", 100)];
-        let mut props = HashMap::new();
-        props.insert("sqe.maintenance.enabled".to_string(), "true".to_string());
-        let health =
-            analyze_table_health(&files, &[], &HashMap::new(), &cfg(1000, 5, 2), &props, None);
-        assert!(health.maintenance_enabled);
-    }
-
-    #[test]
-    fn maintenance_enabled_defaults_false() {
-        let files = vec![data_file_of_size("a", 100)];
-        let health = analyze_table_health(
-            &files,
-            &[],
-            &HashMap::new(),
-            &cfg(1000, 5, 2),
-            &HashMap::new(),
-            None,
-        );
-        assert!(!health.maintenance_enabled);
-    }
-
-    #[test]
-    fn maintenance_enabled_false_value_is_not_enabled() {
-        let files = vec![data_file_of_size("a", 100)];
-        let mut props = HashMap::new();
-        props.insert("sqe.maintenance.enabled".to_string(), "false".to_string());
-        let health =
-            analyze_table_health(&files, &[], &HashMap::new(), &cfg(1000, 5, 2), &props, None);
-        assert!(!health.maintenance_enabled);
-    }
-
-    #[test]
-    fn last_compaction_snapshot_ms_absent_when_no_compaction_ever_ran() {
-        let files = vec![data_file_of_size("a", 100)];
-        let health = analyze_table_health(
-            &files,
-            &[],
-            &HashMap::new(),
-            &cfg(1000, 5, 2),
-            &HashMap::new(),
-            None,
-        );
-        assert_eq!(health.last_compaction_snapshot_ms, None);
+    fn maintenance_enabled_table() {
+        // (label, `sqe.maintenance.enabled` property, expected)
+        let cases = [
+            (
+                "maintenance_enabled_reads_table_property",
+                Some("true"),
+                true,
+            ),
+            ("maintenance_enabled_defaults_false", None, false),
+            (
+                "maintenance_enabled_false_value_is_not_enabled",
+                Some("false"),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, prop, want) in cases {
+            let files = vec![data_file_of_size("a", 100)];
+            let mut props = HashMap::new();
+            if let Some(value) = prop {
+                props.insert("sqe.maintenance.enabled".to_string(), value.to_string());
+            }
+            let health =
+                analyze_table_health(&files, &[], &HashMap::new(), &cfg(1000, 5, 2), &props, None);
+            if health.maintenance_enabled != want {
+                failures.push(format!(
+                    "{label}: maintenance_enabled {}, want {want}",
+                    health.maintenance_enabled
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

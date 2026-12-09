@@ -65,73 +65,62 @@ fn extracts_every_clause_of_the_full_form() {
     assert_eq!(secret_name(&s), Some("partner"));
 }
 
+/// One row per serde property: (label, sql, property key, decoded bytes).
+///
+/// - Octal: '\001' is Hive's own spelling of FIELDS TERMINATED BY ctrl-A,
+///   the most common delimiter idiom in real Hive DDL (ctrl-A is Hive's
+///   default). The decoded byte must be 0x01 specifically, the same value
+///   sqe-catalog's HIVE_DEFAULT_DELIM uses; not just "some decoding".
+/// - Backslash escape: sqlparser-rs's GenericDialect does not process
+///   backslash escapes in a single-quoted literal, so `'\\'` arrives as two
+///   raw backslashes. Undecoded, the 2-byte value would persist in the
+///   manifest where real Hive/Glue holds exactly one backslash.
+/// - Unrecognized sequence: must not be silently rewritten, so a manifest
+///   written by hand or by real Glue keeps meaning what it says.
 #[test]
-fn octal_field_delimiter_decodes_to_hives_own_ctrl_a_default_byte() {
-    // '\001' is Hive's own way of spelling FIELDS TERMINATED BY ctrl-A, and
-    // it is the single most common delimiter idiom in real Hive DDL because
-    // ctrl-A is Hive's default field delimiter. This asserts the decoded
-    // byte equals 0x01, the same literal value sqe-catalog's
-    // HIVE_DEFAULT_DELIM constant uses for a table declared with no
-    // delimiter at all (see
-    // lazy_simple_serde_with_no_delimiter_defaults_to_ctrl_a_like_hive in
-    // that crate). This test does not compare against that other test's
-    // computed value directly, since the two live in different crates; it
-    // asserts against the same hardcoded 0x01 independently. The point is
-    // that 0x01 specifically, not just "some decoding happened".
-    let s = spec(
-        "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT DELIMITED FIELDS TERMINATED BY '\\001' \
-         STORED AS TEXTFILE LOCATION 's3://b/p/'",
-    );
-    let delim = s.serde_properties.get("field.delim").expect("field.delim");
-    assert_eq!(delim.as_bytes(), b"\x01", "decoded value: {delim:?}");
-}
-
-#[test]
-fn escape_char_backslash_escape_decodes_to_one_byte() {
-    // The case that motivated moving this decoding here: sqlparser-rs's
-    // GenericDialect does not process backslash escapes inside a
-    // single-quoted string literal, so the SQL text `'\\'` (a Hive escape
-    // for one literal backslash) arrives as two raw backslash characters.
-    // Undecoded, that 2-byte value would persist in the manifest, where
-    // real Hive/Glue would hold exactly one backslash.
-    let s = spec(
-        "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT SERDE \
-         'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES \
-         ('escapeChar' = '\\\\') LOCATION 's3://b/p/'",
-    );
-    let escape = s.serde_properties.get("escapeChar").expect("escapeChar");
-    assert_eq!(escape.as_bytes(), b"\\", "decoded value: {escape:?}");
-}
-
-#[test]
-fn an_unrecognized_backslash_sequence_passes_through_unchanged() {
-    // A property this function does not recognize as an escape must not be
-    // silently rewritten: a manifest written by hand or by real Glue has to
-    // keep meaning what it already says.
-    let s = spec(
-        "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT SERDE \
-         'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES \
-         ('escapeChar' = '\\x') LOCATION 's3://b/p/'",
-    );
-    let escape = s.serde_properties.get("escapeChar").expect("escapeChar");
-    assert_eq!(
-        escape.as_bytes(),
-        b"\\x",
-        "an unrecognized escape must pass through untouched: {escape:?}"
-    );
-}
-
-#[test]
-fn a_plain_single_character_property_is_left_untouched() {
-    let s = spec(
-        "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT SERDE \
-         'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES \
-         ('separatorChar' = ';') LOCATION 's3://b/p/'",
-    );
-    assert_eq!(
-        s.serde_properties.get("separatorChar").map(String::as_str),
-        Some(";")
-    );
+fn serde_property_decoding_table() {
+    let rows: &[(&str, &str, &str, &[u8])] = &[
+        (
+            "octal_field_delimiter_decodes_to_hives_own_ctrl_a_default_byte",
+            "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT DELIMITED FIELDS TERMINATED BY '\\001' \
+             STORED AS TEXTFILE LOCATION 's3://b/p/'",
+            "field.delim",
+            b"\x01",
+        ),
+        (
+            "escape_char_backslash_escape_decodes_to_one_byte",
+            "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT SERDE \
+             'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES \
+             ('escapeChar' = '\\\\') LOCATION 's3://b/p/'",
+            "escapeChar",
+            b"\\",
+        ),
+        (
+            "an_unrecognized_backslash_sequence_passes_through_unchanged",
+            "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT SERDE \
+             'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES \
+             ('escapeChar' = '\\x') LOCATION 's3://b/p/'",
+            "escapeChar",
+            b"\\x",
+        ),
+        (
+            "a_plain_single_character_property_is_left_untouched",
+            "CREATE EXTERNAL TABLE t (id INT) ROW FORMAT SERDE \
+             'org.apache.hadoop.hive.serde2.OpenCSVSerde' WITH SERDEPROPERTIES \
+             ('separatorChar' = ';') LOCATION 's3://b/p/'",
+            "separatorChar",
+            b";",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, key, want) in rows {
+        let s = spec(sql);
+        match s.serde_properties.get(*key) {
+            Some(v) if v.as_bytes() == *want => {}
+            other => failures.push(format!("{label}: {key}: want {want:?}, got {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
@@ -171,15 +160,6 @@ fn non_external_create_table_is_not_ours() {
 }
 
 #[test]
-fn missing_location_is_rejected() {
-    let msg = err("CREATE EXTERNAL TABLE t (id INT) STORED AS PARQUET");
-    assert!(
-        msg.contains("LOCATION"),
-        "message should name LOCATION, got: {msg}"
-    );
-}
-
-#[test]
 fn unquoted_identifiers_fold_to_lowercase_quoted_ones_do_not() {
     let s = spec(
         "CREATE EXTERNAL TABLE MyTab (ID INT, \"KeepMe\" INT) STORED AS PARQUET LOCATION 's3://b/p/'",
@@ -187,18 +167,6 @@ fn unquoted_identifiers_fold_to_lowercase_quoted_ones_do_not() {
     assert_eq!(s.name, "mytab");
     assert_eq!(s.columns[0].name, "id");
     assert_eq!(s.columns[1].name, "KeepMe");
-}
-
-#[test]
-fn unknown_sqe_prefixed_property_is_rejected_by_name() {
-    let msg = err(
-        "CREATE EXTERNAL TABLE t (id INT) STORED AS PARQUET LOCATION 's3://b/p/' \
-         TBLPROPERTIES ('sqe.nope' = '1')",
-    );
-    assert!(
-        msg.contains("sqe.nope"),
-        "message should name the property, got: {msg}"
-    );
 }
 
 #[test]
@@ -213,48 +181,54 @@ fn unknown_unprefixed_property_is_kept_not_rejected() {
     );
 }
 
+/// One row per rejected DDL: (label, sql, strings the message must contain).
+///
+/// ARRAY<...> and STRUCT<...> parse under GenericDialect (struct literals
+/// are supported there) and reach column_of, so the rejection happens in
+/// hive_ddl, not at the parser.
 #[test]
-fn partition_key_repeated_in_column_list_is_rejected() {
-    let msg = err(
-        "CREATE EXTERNAL TABLE t (id INT, dt STRING) PARTITIONED BY (dt STRING) \
-         STORED AS PARQUET LOCATION 's3://b/p/'",
-    );
-    assert!(
-        msg.contains("dt"),
-        "message should name the duplicated column, got: {msg}"
-    );
-}
-
-#[test]
-fn array_nested_type_is_rejected_and_named() {
-    // ARRAY<...> parses fine under GenericDialect and reaches column_of,
-    // so the rejection happens here, not at the parser.
-    let msg = err("CREATE EXTERNAL TABLE t (id INT, tags ARRAY<STRING>) \
-         STORED AS PARQUET LOCATION 's3://b/p/'");
-    assert!(
-        msg.contains("array<string>"),
-        "message should name the nested type, got: {msg}"
-    );
-    assert!(
-        msg.contains("tags"),
-        "message should name the offending column, got: {msg}"
-    );
-}
-
-#[test]
-fn struct_nested_type_is_rejected_and_named() {
-    // STRUCT<...> also parses under GenericDialect
-    // (supports_struct_literal() is true there) and reaches column_of.
-    let msg = err("CREATE EXTERNAL TABLE t (id INT, s STRUCT<x:INT>) \
-         STORED AS PARQUET LOCATION 's3://b/p/'");
-    assert!(
-        msg.contains("struct<x int>"),
-        "message should name the nested type, got: {msg}"
-    );
-    assert!(
-        msg.contains("`s`"),
-        "message should name the offending column, got: {msg}"
-    );
+fn hive_ddl_rejects_table() {
+    let rows: &[(&str, &str, &[&str])] = &[
+        (
+            "missing_location_is_rejected",
+            "CREATE EXTERNAL TABLE t (id INT) STORED AS PARQUET",
+            &["LOCATION"],
+        ),
+        (
+            "unknown_sqe_prefixed_property_is_rejected_by_name",
+            "CREATE EXTERNAL TABLE t (id INT) STORED AS PARQUET LOCATION 's3://b/p/' \
+             TBLPROPERTIES ('sqe.nope' = '1')",
+            &["sqe.nope"],
+        ),
+        (
+            "partition_key_repeated_in_column_list_is_rejected",
+            "CREATE EXTERNAL TABLE t (id INT, dt STRING) PARTITIONED BY (dt STRING) \
+             STORED AS PARQUET LOCATION 's3://b/p/'",
+            &["dt"],
+        ),
+        (
+            "array_nested_type_is_rejected_and_named",
+            "CREATE EXTERNAL TABLE t (id INT, tags ARRAY<STRING>) \
+             STORED AS PARQUET LOCATION 's3://b/p/'",
+            &["array<string>", "tags"],
+        ),
+        (
+            "struct_nested_type_is_rejected_and_named",
+            "CREATE EXTERNAL TABLE t (id INT, s STRUCT<x:INT>) \
+             STORED AS PARQUET LOCATION 's3://b/p/'",
+            &["struct<x int>", "`s`"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sql, needles) in rows {
+        let msg = err(sql);
+        for n in *needles {
+            if !msg.contains(n) {
+                failures.push(format!("{label}: message should contain {n:?}, got: {msg}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

@@ -2515,56 +2515,153 @@ mod tests {
     }
 
     #[test]
-    fn tpce_table_names_unique() {
-        let gen = TpceGenerator;
-        let mut names: Vec<String> = gen.tables().iter().map(|t| t.name.clone()).collect();
-        let original_len = names.len();
-        names.dedup();
-        assert_eq!(names.len(), original_len, "duplicate table names found");
-    }
-
-    #[test]
-    fn fixed_tables_have_correct_row_counts() {
+    fn tpce_row_counts_sf1() {
+        use crate::generate::GenerateConfig;
+        type Gen = fn() -> (SchemaRef, Vec<RecordBatch>);
+        const FIXED: &str = "fixed_tables_have_correct_row_counts";
+        const SCALED: &str = "scaled_tables_row_counts_at_sf1";
+        // (declared-count test, table, rows at SF1, direct generator test and
+        // generator)
+        let cases: Vec<(&str, &str, usize, Option<(&str, Gen)>)> = vec![
+            (
+                FIXED,
+                "status_type",
+                5,
+                Some(("generate_status_type_produces_5_rows", generate_status_type)),
+            ),
+            (
+                FIXED,
+                "trade_type",
+                5,
+                Some(("generate_trade_type_produces_5_rows", generate_trade_type)),
+            ),
+            (
+                FIXED,
+                "exchange",
+                4,
+                Some(("generate_exchange_produces_4_rows", generate_exchange)),
+            ),
+            (
+                FIXED,
+                "sector",
+                12,
+                Some(("generate_sector_produces_12_rows", generate_sector)),
+            ),
+            (
+                FIXED,
+                "industry",
+                102,
+                Some(("generate_industry_produces_102_rows", generate_industry)),
+            ),
+            (
+                FIXED,
+                "taxrate",
+                320,
+                Some(("generate_taxrate_produces_320_rows", generate_taxrate)),
+            ),
+            (
+                FIXED,
+                "commission_rate",
+                240,
+                Some((
+                    "generate_commission_rate_produces_240_rows",
+                    generate_commission_rate,
+                )),
+            ),
+            (
+                FIXED,
+                "zip_code",
+                14_741,
+                Some(("generate_zip_code_produces_14741_rows", generate_zip_code)),
+            ),
+            (
+                FIXED,
+                "charge",
+                15,
+                Some(("generate_charge_produces_15_rows", generate_charge)),
+            ),
+            (
+                SCALED,
+                "customer",
+                1_000,
+                Some(("generate_customer_sf1_produces_1000_rows", || {
+                    generate_customer(1.0)
+                })),
+            ),
+            (
+                SCALED,
+                "broker",
+                10,
+                Some(("generate_broker_sf1_produces_10_rows", || {
+                    generate_broker(1.0)
+                })),
+            ),
+            (
+                SCALED,
+                "trade",
+                17_280,
+                Some(("generate_trade_sf1_produces_17280_rows", || {
+                    generate_trade(1.0)
+                })),
+            ),
+            (SCALED, "trade_history", 51_840, None),
+            (SCALED, "customer_account", 5_000, None),
+            (SCALED, "company", 500, None),
+            (
+                SCALED,
+                "security",
+                685,
+                Some(("generate_security_sf1_correct_count", || {
+                    generate_security(1.0)
+                })),
+            ),
+            (SCALED, "holding", 12_500, None),
+            (SCALED, "watch_item", 50_000, None),
+        ];
         let gen = TpceGenerator;
         let tables = gen.tables();
-        let fixed = |name: &str| {
-            tables
-                .iter()
-                .find(|t| t.name == name)
-                .map(|t| (t.row_count)(1.0))
-                .unwrap_or(0)
-        };
-        assert_eq!(fixed("status_type"), 5);
-        assert_eq!(fixed("trade_type"), 5);
-        assert_eq!(fixed("exchange"), 4);
-        assert_eq!(fixed("sector"), 12);
-        assert_eq!(fixed("industry"), 102);
-        assert_eq!(fixed("taxrate"), 320);
-        assert_eq!(fixed("commission_rate"), 240);
-        assert_eq!(fixed("zip_code"), 14_741);
-        assert_eq!(fixed("charge"), 15);
-    }
-
-    #[test]
-    fn scaled_tables_row_counts_at_sf1() {
-        let gen = TpceGenerator;
-        let tables = gen.tables();
-        let count = |name: &str| {
-            tables
-                .iter()
-                .find(|t| t.name == name)
-                .map(|t| (t.row_count)(1.0))
-                .unwrap_or(0)
-        };
-        assert_eq!(count("customer"), 1_000);
-        assert_eq!(count("broker"), 10);
-        assert_eq!(count("trade"), 17_280);
-        assert_eq!(count("trade_history"), 51_840);
-        assert_eq!(count("customer_account"), 5_000);
-        assert_eq!(count("company"), 500);
-        assert_eq!(count("security"), 685);
-        assert_eq!(count("holding"), 12_500);
-        assert_eq!(count("watch_item"), 50_000);
+        let cfg = GenerateConfig::default();
+        let mut failures = Vec::new();
+        for (label, table, want, generated) in cases {
+            match tables.iter().find(|t| t.name == table) {
+                Some(t) => {
+                    let got = (t.row_count)(1.0);
+                    if got != want {
+                        failures.push(format!("{label}/{table}: declared {got}, want {want}"));
+                    }
+                }
+                None => failures.push(format!("{label}/{table}: not registered")),
+            }
+            if let Some((gen_label, generate)) = generated {
+                let (_, batches) = generate();
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                if rows != want {
+                    failures.push(format!("{gen_label}: generated {rows}, want {want}"));
+                }
+            }
+            // tpce_generate_batches_matches_generate_row_count: the streaming
+            // shards add up to the declared total, which is the pinned count.
+            match gen.generate_batches(table, 1.0, &cfg) {
+                Ok(src) => {
+                    let total = src.total_rows;
+                    let rows: usize = src
+                        .shards
+                        .into_iter()
+                        .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
+                        .sum();
+                    if rows != total || total != want {
+                        failures.push(format!(
+                            "tpce_generate_batches_matches_generate_row_count/{table}: \
+                             shards {rows}, total_rows {total}, want {want}"
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!(
+                    "tpce_generate_batches_matches_generate_row_count/{table}: {e}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -2600,97 +2697,6 @@ mod tests {
     }
 
     #[test]
-    fn generate_status_type_produces_5_rows() {
-        let (_, batches) = generate_status_type();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 5);
-    }
-
-    #[test]
-    fn generate_trade_type_produces_5_rows() {
-        let (_, batches) = generate_trade_type();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 5);
-    }
-
-    #[test]
-    fn generate_exchange_produces_4_rows() {
-        let (_, batches) = generate_exchange();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 4);
-    }
-
-    #[test]
-    fn generate_sector_produces_12_rows() {
-        let (_, batches) = generate_sector();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 12);
-    }
-
-    #[test]
-    fn generate_industry_produces_102_rows() {
-        let (_, batches) = generate_industry();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 102);
-    }
-
-    #[test]
-    fn generate_taxrate_produces_320_rows() {
-        let (_, batches) = generate_taxrate();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 320);
-    }
-
-    #[test]
-    fn generate_commission_rate_produces_240_rows() {
-        let (_, batches) = generate_commission_rate();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 240);
-    }
-
-    #[test]
-    fn generate_charge_produces_15_rows() {
-        let (_, batches) = generate_charge();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 15);
-    }
-
-    #[test]
-    fn generate_customer_sf1_produces_1000_rows() {
-        let (_, batches) = generate_customer(1.0);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 1_000);
-    }
-
-    #[test]
-    fn generate_trade_sf1_produces_17280_rows() {
-        let (_, batches) = generate_trade(1.0);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 17_280);
-    }
-
-    #[test]
-    fn generate_broker_sf1_produces_10_rows() {
-        let (_, batches) = generate_broker(1.0);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 10);
-    }
-
-    #[test]
-    fn generate_zip_code_produces_14741_rows() {
-        let (_, batches) = generate_zip_code();
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 14_741);
-    }
-
-    #[test]
-    fn generate_security_sf1_correct_count() {
-        let (_, batches) = generate_security(1.0);
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 685);
-    }
-
-    #[test]
     fn schema_column_counts_match_spec() {
         assert_eq!(customer_schema().fields().len(), 16);
         assert_eq!(trade_schema().fields().len(), 15);
@@ -2717,22 +2723,5 @@ mod tests {
         let gen = crate::generate::get_generator("tpce").expect("tpce generator");
         assert_eq!(gen.name(), "tpce");
         assert_eq!(gen.tables().len(), 33);
-    }
-
-    #[test]
-    fn tpce_generate_batches_matches_generate_row_count() {
-        use crate::generate::GenerateConfig;
-        let g = TpceGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        let src = g.generate_batches(&t, 1.0, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

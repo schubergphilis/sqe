@@ -457,27 +457,23 @@ mod tests {
     }
 
     #[test]
-    fn split_read_headroom_default_quarter() {
-        let (w, r) = split_default_read_headroom(1024);
-        assert_eq!(w + r, 1024);
-        assert_eq!(r, 256);
-        assert_eq!(w, 768);
-    }
-
-    #[test]
-    fn split_read_headroom_tiny_capacity() {
-        // Prefer leaving the writer at least 1 byte; headroom may be 0.
-        let (w, r) = split_default_read_headroom(1);
-        assert_eq!(w, 1);
-        assert_eq!(r, 0);
-        let (w4, r4) = split_default_read_headroom(4);
-        assert_eq!(w4 + r4, 4);
-        assert_eq!(r4, 1);
-        assert_eq!(w4, 3);
-    }
-
-    #[test]
-    fn split_read_headroom_zero() {
-        assert_eq!(split_default_read_headroom(0), (0, 0));
+    fn split_read_headroom_table() {
+        // (label, capacity, want (writer, read headroom)); writer + headroom
+        // must always add up to the capacity.
+        let cases = [
+            ("split_read_headroom_default_quarter", 1024, (768, 256)),
+            // Prefer leaving the writer at least 1 byte; headroom may be 0.
+            ("split_read_headroom_tiny_capacity (1)", 1, (1, 0)),
+            ("split_read_headroom_tiny_capacity (4)", 4, (3, 1)),
+            ("split_read_headroom_zero", 0, (0, 0)),
+        ];
+        let mut failures = Vec::new();
+        for (label, cap, want) in cases {
+            let got = split_default_read_headroom(cap);
+            if got != want || got.0 + got.1 != cap {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

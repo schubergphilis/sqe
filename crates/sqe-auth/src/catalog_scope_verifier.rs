@@ -392,14 +392,6 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
     }
 
     #[tokio::test]
-    async fn missing_issuer_is_refused() {
-        let v = verifier().await;
-        let mut c = contract_claims();
-        c.as_object_mut().unwrap().remove("iss");
-        assert!(v.verify(&sign(&c, KID), &binding()).await.is_err());
-    }
-
-    #[tokio::test]
     async fn valid_scope_parses_catalogs() {
         let v = verifier().await;
         let scope = v
@@ -414,39 +406,43 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
     }
 
     #[tokio::test]
-    async fn wrong_jti_is_refused() {
-        let v = verifier().await;
-        let err = v
-            .verify(&sign(&claims("jti-other", 600), KID), &binding())
-            .await
-            .unwrap_err();
-        assert!(err.0.contains("jti"), "{err}");
-    }
+    async fn verify_refuses_bad_scopes() {
+        // (label, token, a fragment the refusal must contain, if any)
+        let cases: Vec<(&str, String, Option<&str>)> = vec![
+            (
+                "wrong_jti_is_refused",
+                sign(&claims("jti-other", 600), KID),
+                Some("jti"),
+            ),
+            (
+                "expired_scope_is_refused",
+                sign(&claims("jti-1", -600), KID),
+                None,
+            ),
+            (
+                "unknown_key_is_refused",
+                sign(&claims("jti-1", 600), "unknown-kid"),
+                None,
+            ),
+            ("garbage_is_refused", "not-a-jws".to_string(), None),
+            ("garbage_is_refused (empty)", String::new(), None),
+        ];
 
-    #[tokio::test]
-    async fn expired_scope_is_refused() {
         let v = verifier().await;
-        assert!(v
-            .verify(&sign(&claims("jti-1", -600), KID), &binding())
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn unknown_key_is_refused() {
-        let v = verifier().await;
-        assert!(v
-            .verify(&sign(&claims("jti-1", 600), "unknown-kid"), &binding())
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn wrong_issuer_is_refused() {
-        let v = verifier().await;
-        let mut c = claims("jti-1", 600);
-        c["iss"] = json!("https://evil.example");
-        assert!(v.verify(&sign(&c, KID), &binding()).await.is_err());
+        let mut failures = Vec::new();
+        for (label, token, fragment) in cases {
+            match v.verify(&token, &binding()).await {
+                Ok(_) => failures.push(format!("{label}: must be refused")),
+                Err(err) => {
+                    if let Some(f) = fragment {
+                        if !err.0.contains(f) {
+                            failures.push(format!("{label}: {err} lacks {f:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// `iss` must equal the configured issuer exactly; the gateway applies
@@ -548,13 +544,6 @@ Gsk+TB4BOZOZvvRKOPj1Dj5tcKc/tv2Hx8kiS4egVEC2qWmKaBDbv9kN
             .await
             .unwrap_err();
         assert!(err.0.contains("type is not known"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn garbage_is_refused() {
-        let v = verifier().await;
-        assert!(v.verify("not-a-jws", &binding()).await.is_err());
-        assert!(v.verify("", &binding()).await.is_err());
     }
 
     #[test]

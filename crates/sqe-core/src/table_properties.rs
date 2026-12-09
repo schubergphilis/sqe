@@ -88,19 +88,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_accepts_copy_on_write() {
-        assert_eq!(
-            WriteMode::parse("copy-on-write").unwrap(),
-            WriteMode::CopyOnWrite
-        );
-    }
-
-    #[test]
-    fn parse_accepts_merge_on_read() {
-        assert_eq!(
-            WriteMode::parse("merge-on-read").unwrap(),
-            WriteMode::MergeOnRead
-        );
+    fn write_mode_parse_table() {
+        for (input, want) in [
+            ("copy-on-write", WriteMode::CopyOnWrite),
+            ("merge-on-read", WriteMode::MergeOnRead),
+        ] {
+            assert_eq!(WriteMode::parse(input).unwrap(), want, "{input}");
+        }
     }
 
     #[test]

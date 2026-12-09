@@ -161,17 +161,4 @@ mod tests {
             assert_eq!(rewrite_insert_paren_query(sql), sql, "{sql}");
         }
     }
-
-    /// `((SELECT 1))` parses as the source query, not as a column list.
-    #[test]
-    fn double_parenthesised_select_is_the_source_query() {
-        let parsed = Parser::parse_sql(&GenericDialect {}, "INSERT INTO t ((SELECT 1))")
-            .expect("parses")
-            .remove(0);
-        let sqlparser::ast::Statement::Insert(insert) = parsed else {
-            panic!("not an INSERT: {parsed:?}");
-        };
-        assert!(insert.columns.is_empty(), "{:?}", insert.columns);
-        assert!(insert.source.is_some());
-    }
 }

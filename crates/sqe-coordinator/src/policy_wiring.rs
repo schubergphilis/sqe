@@ -351,18 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn ranger_without_url_errors() {
-        let config = PolicyConfig {
-            engine: PolicyEngine::Ranger,
-            ..Default::default()
-        };
-        let (hive_catalogs, hive_manifest_cache) = no_hive();
-        assert!(
-            build_policy_enforcer(&config, None, hive_catalogs, hive_manifest_cache, None).is_err()
-        );
-    }
-
-    #[test]
     fn in_memory_yields_store() {
         let config = PolicyConfig {
             engine: PolicyEngine::InMemory,

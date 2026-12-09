@@ -3,7 +3,6 @@
 //! `tests/`). Every arm of `classify_status` is pinned here.
 
 use sqe_bench::comparison::classify::{canonical_rows, classify_status, is_dml, ExpectedRows};
-use sqe_bench::report::CompareStatusReport;
 use std::collections::HashMap;
 
 fn ok() -> Option<String> {
@@ -14,88 +13,151 @@ fn err() -> Option<String> {
 }
 
 #[test]
-fn both_succeed_same_rows_is_match() {
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 5, 5, None),
-        CompareStatusReport::Match
-    ));
-    // canonical is irrelevant once rows are non-zero and equal
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 5, 5, Some(0)),
-        CompareStatusReport::Match
-    ));
-}
-
-#[test]
-fn both_empty_without_canonical_is_vacuous() {
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 0, 0, None),
-        CompareStatusReport::Vacuous
-    ));
-}
-
-#[test]
-fn both_empty_with_canonical_zero_is_expected_empty() {
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 0, 0, Some(0)),
-        CompareStatusReport::ExpectedEmpty
-    ));
-}
-
-#[test]
-fn both_empty_with_canonical_nonzero_is_vacuous_bug() {
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 0, 0, Some(12)),
-        CompareStatusReport::VacuousBug
-    ));
-}
-
-#[test]
-fn row_diff_where_sqe_matches_canonical_is_dialect_diff() {
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 6, 1, Some(6)),
-        CompareStatusReport::DialectDiff
-    ));
-}
-
-#[test]
-fn row_diff_otherwise_stays_row_diff() {
-    // no canonical
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 6, 1, None),
-        CompareStatusReport::RowDiff
-    ));
-    // canonical present but SQE is also off
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 5, 1, Some(6)),
-        CompareStatusReport::RowDiff
-    ));
-    // Trino matches canonical, SQE does not: SQE is the outlier, not a pass
-    assert!(matches!(
-        classify_status(&ok(), &ok(), 1, 6, Some(6)),
-        CompareStatusReport::RowDiff
-    ));
-}
-
-#[test]
-fn engine_failures_map_to_their_arms() {
-    assert!(matches!(
-        classify_status(&err(), &ok(), 0, 0, Some(0)),
-        CompareStatusReport::SqeFailed
-    ));
-    assert!(matches!(
-        classify_status(&ok(), &err(), 0, 0, Some(7)),
-        CompareStatusReport::TrinoFailed
-    ));
-    assert!(matches!(
-        classify_status(&err(), &err(), 0, 0, None),
-        CompareStatusReport::BothFailed
-    ));
-    // A failure with a stray row count on the other side is still a failure.
-    assert!(matches!(
-        classify_status(&err(), &ok(), 0, 9, None),
-        CompareStatusReport::SqeFailed
-    ));
+fn classify_status_arms() {
+    // (label, sqe_err, trino_err, sqe_rows, trino_rows, canonical, want)
+    let cases: Vec<(
+        &str,
+        Option<String>,
+        Option<String>,
+        usize,
+        usize,
+        Option<i64>,
+        &str,
+    )> = vec![
+        (
+            "both_succeed_same_rows_is_match",
+            ok(),
+            ok(),
+            5,
+            5,
+            None,
+            "Match",
+        ),
+        // canonical is irrelevant once rows are non-zero and equal
+        (
+            "both_succeed_same_rows_is_match/canonical_ignored",
+            ok(),
+            ok(),
+            5,
+            5,
+            Some(0),
+            "Match",
+        ),
+        (
+            "both_empty_without_canonical_is_vacuous",
+            ok(),
+            ok(),
+            0,
+            0,
+            None,
+            "Vacuous",
+        ),
+        (
+            "both_empty_with_canonical_zero_is_expected_empty",
+            ok(),
+            ok(),
+            0,
+            0,
+            Some(0),
+            "ExpectedEmpty",
+        ),
+        (
+            "both_empty_with_canonical_nonzero_is_vacuous_bug",
+            ok(),
+            ok(),
+            0,
+            0,
+            Some(12),
+            "VacuousBug",
+        ),
+        (
+            "row_diff_where_sqe_matches_canonical_is_dialect_diff",
+            ok(),
+            ok(),
+            6,
+            1,
+            Some(6),
+            "DialectDiff",
+        ),
+        // no canonical
+        (
+            "row_diff_otherwise_stays_row_diff/no_canonical",
+            ok(),
+            ok(),
+            6,
+            1,
+            None,
+            "RowDiff",
+        ),
+        // canonical present but SQE is also off
+        (
+            "row_diff_otherwise_stays_row_diff/sqe_also_off",
+            ok(),
+            ok(),
+            5,
+            1,
+            Some(6),
+            "RowDiff",
+        ),
+        // Trino matches canonical, SQE does not: SQE is the outlier, not a pass
+        (
+            "row_diff_otherwise_stays_row_diff/sqe_is_the_outlier",
+            ok(),
+            ok(),
+            1,
+            6,
+            Some(6),
+            "RowDiff",
+        ),
+        (
+            "engine_failures_map_to_their_arms/sqe",
+            err(),
+            ok(),
+            0,
+            0,
+            Some(0),
+            "SqeFailed",
+        ),
+        (
+            "engine_failures_map_to_their_arms/trino",
+            ok(),
+            err(),
+            0,
+            0,
+            Some(7),
+            "TrinoFailed",
+        ),
+        (
+            "engine_failures_map_to_their_arms/both",
+            err(),
+            err(),
+            0,
+            0,
+            None,
+            "BothFailed",
+        ),
+        // A failure with a stray row count on the other side is still a failure.
+        (
+            "engine_failures_map_to_their_arms/stray_rows",
+            err(),
+            ok(),
+            0,
+            9,
+            None,
+            "SqeFailed",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, sqe_err, trino_err, sqe_rows, trino_rows, canonical, want) in cases {
+        let got = format!(
+            "{:?}",
+            classify_status(&sqe_err, &trino_err, sqe_rows, trino_rows, canonical)
+        );
+        if got != want {
+            failures.push(format!("{label}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

@@ -362,36 +362,80 @@ mod tests {
     }
 
     #[test]
-    fn parse_quack_uri_strips_scheme_and_defaults_port() {
-        let u = parse_quack_uri("quack:localhost").unwrap();
-        assert_eq!(u.as_str(), "http://localhost:9494/quack");
-    }
-
-    #[test]
-    fn parse_quack_uri_keeps_explicit_port() {
-        let u = parse_quack_uri("quack:127.0.0.1:9495").unwrap();
-        assert_eq!(u.as_str(), "http://127.0.0.1:9495/quack");
-    }
-
-    #[test]
-    fn parse_quack_uri_accepts_https_via_quacks_scheme() {
-        // The `url` crate normalises the explicit default port (:443 for https)
-        // out of the serialised form.
-        let u = parse_quack_uri("quacks:example.com").unwrap();
-        assert_eq!(u.scheme(), "https");
-        assert_eq!(u.host_str(), Some("example.com"));
-        assert_eq!(u.port_or_known_default(), Some(443));
-        assert_eq!(u.path(), "/quack");
-    }
-
-    #[test]
-    fn parse_quack_uri_accepts_full_http_url_unchanged() {
-        let u = parse_quack_uri("http://localhost:9494/quack").unwrap();
-        assert_eq!(u.as_str(), "http://localhost:9494/quack");
-    }
-
-    #[test]
-    fn parse_quack_uri_rejects_garbage() {
-        assert!(parse_quack_uri("not-a-uri").is_err());
+    fn parse_quack_uri_table() {
+        // (label, input, serialised form (None = not asserted; Err rows use
+        // `reject`), (scheme, host, port, path) when asserted)
+        type Parts = (&'static str, &'static str, u16, &'static str);
+        let cases: [(&str, &str, Option<&str>, Option<Parts>, bool); 5] = [
+            (
+                "parse_quack_uri_strips_scheme_and_defaults_port",
+                "quack:localhost",
+                Some("http://localhost:9494/quack"),
+                None,
+                false,
+            ),
+            (
+                "parse_quack_uri_keeps_explicit_port",
+                "quack:127.0.0.1:9495",
+                Some("http://127.0.0.1:9495/quack"),
+                None,
+                false,
+            ),
+            // The `url` crate normalises the explicit default port (:443 for
+            // https) out of the serialised form.
+            (
+                "parse_quack_uri_accepts_https_via_quacks_scheme",
+                "quacks:example.com",
+                None,
+                Some(("https", "example.com", 443, "/quack")),
+                false,
+            ),
+            (
+                "parse_quack_uri_accepts_full_http_url_unchanged",
+                "http://localhost:9494/quack",
+                Some("http://localhost:9494/quack"),
+                None,
+                false,
+            ),
+            (
+                "parse_quack_uri_rejects_garbage",
+                "not-a-uri",
+                None,
+                None,
+                true,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, input, want_str, want_parts, reject) in cases {
+            let parsed = parse_quack_uri(input);
+            if reject {
+                if parsed.is_ok() {
+                    failures.push(format!("{label}: {input:?} was accepted"));
+                }
+                continue;
+            }
+            let u = match parsed {
+                Ok(u) => u,
+                Err(e) => {
+                    failures.push(format!("{label}: {input:?} rejected: {e}"));
+                    continue;
+                }
+            };
+            if let Some(want) = want_str {
+                if u.as_str() != want {
+                    failures.push(format!("{label}: got {}, want {want}", u.as_str()));
+                }
+            }
+            if let Some((scheme, host, port, path)) = want_parts {
+                if u.scheme() != scheme
+                    || u.host_str() != Some(host)
+                    || u.port_or_known_default() != Some(port)
+                    || u.path() != path
+                {
+                    failures.push(format!("{label}: unexpected parts in {u}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

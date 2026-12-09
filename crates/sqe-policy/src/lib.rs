@@ -249,45 +249,36 @@ mod tests {
     // PassthroughEnforcer tests
 
     #[tokio::test]
-    async fn test_passthrough_returns_plan_unchanged() {
+    async fn passthrough_leaves_plan_unchanged_for_any_roles() {
         let enforcer = PassthroughEnforcer;
-        let user = make_user("alice", &[]);
-        let plan = empty_plan();
-        // We compare the debug representation since LogicalPlan doesn't implement PartialEq.
-        let before = format!("{plan:?}");
-        let (result, summary) = enforcer
-            .evaluate(&user, &TableScope::default(), plan)
-            .await
-            .unwrap();
-        let after = format!("{result:?}");
-        assert_eq!(before, after);
-        assert_eq!(summary, PolicySummary::default());
-    }
-
-    #[tokio::test]
-    async fn test_passthrough_ignores_user_roles() {
-        let enforcer = PassthroughEnforcer;
-        let admin = make_user("admin", &["superuser", "admin", "data_owner"]);
-        let plan = empty_plan();
-        let before = format!("{plan:?}");
-        let (result, _summary) = enforcer
-            .evaluate(&admin, &TableScope::default(), plan)
-            .await
-            .unwrap();
-        assert_eq!(before, format!("{result:?}"));
-    }
-
-    #[tokio::test]
-    async fn test_passthrough_with_no_roles() {
-        let enforcer = PassthroughEnforcer;
-        let guest = make_user("guest", &[]);
-        let plan = empty_plan();
-        let before = format!("{plan:?}");
-        let (result, _summary) = enforcer
-            .evaluate(&guest, &TableScope::default(), plan)
-            .await
-            .unwrap();
-        assert_eq!(before, format!("{result:?}"));
+        let cases: [(&str, &str, &[&str]); 3] = [
+            ("test_passthrough_returns_plan_unchanged", "alice", &[]),
+            (
+                "test_passthrough_ignores_user_roles",
+                "admin",
+                &["superuser", "admin", "data_owner"],
+            ),
+            ("test_passthrough_with_no_roles", "guest", &[]),
+        ];
+        let mut failures = Vec::new();
+        for (label, name, roles) in cases {
+            let user = make_user(name, roles);
+            let plan = empty_plan();
+            // We compare the debug representation since LogicalPlan doesn't implement PartialEq.
+            let before = format!("{plan:?}");
+            let (result, summary) = enforcer
+                .evaluate(&user, &TableScope::default(), plan)
+                .await
+                .unwrap();
+            let after = format!("{result:?}");
+            if before != after {
+                failures.push(format!("{label}: plan changed: {before} -> {after}"));
+            }
+            if summary != PolicySummary::default() {
+                failures.push(format!("{label}: summary not default: {summary:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

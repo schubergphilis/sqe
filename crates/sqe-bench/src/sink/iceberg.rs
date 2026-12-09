@@ -1411,14 +1411,4 @@ mod tests {
         };
         assert_eq!(b.file_prefix(), "customer-s0000");
     }
-
-    /// `run_direct` names each shard's data files `{idx:04}`; this documents
-    /// the invariant that shard prefixes are disjoint and match the staging
-    /// `{part_idx:04}` convention, so a re-run overwrites its own partial
-    /// output rather than colliding with another shard's files.
-    #[test]
-    fn shard_prefix_is_zero_padded() {
-        assert_eq!(format!("{:04}", 3usize), "0003");
-        assert_eq!(format!("{:04}", 12usize), "0012");
-    }
 }

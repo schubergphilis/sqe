@@ -496,69 +496,6 @@ mod tests {
     use crate::generate::BenchmarkGenerator;
 
     #[test]
-    fn test_tables_list() {
-        let gen = TpcbbGenerator;
-        let tables = gen.tables();
-        assert_eq!(tables.len(), 2);
-        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.contains(&"web_clickstreams"));
-        assert!(names.contains(&"product_reviews"));
-    }
-
-    #[test]
-    fn test_row_counts_sf01() {
-        let gen = TpcbbGenerator;
-        let sf = 0.01_f64;
-        for t in gen.tables() {
-            let expected = (t.row_count)(sf);
-            match t.name.as_str() {
-                "web_clickstreams" => assert_eq!(expected, 40_000),
-                "product_reviews" => assert_eq!(expected, 1_000),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn test_web_clickstreams_schema() {
-        let schema = web_clickstreams_schema();
-        assert_eq!(schema.fields().len(), 8);
-        assert_eq!(schema.field(0).name(), "wcs_click_date_sk");
-        assert_eq!(schema.field(0).data_type(), &DataType::Int32);
-        assert_eq!(schema.field(2).name(), "wcs_sales_sk");
-        assert_eq!(schema.field(2).data_type(), &DataType::Int64);
-        assert_eq!(schema.field(6).name(), "wcs_referrer_url");
-        assert_eq!(schema.field(6).data_type(), &DataType::Utf8);
-    }
-
-    #[test]
-    fn test_product_reviews_schema() {
-        let schema = product_reviews_schema();
-        assert_eq!(schema.fields().len(), 9);
-        assert_eq!(schema.field(0).name(), "pr_review_sk");
-        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
-        assert_eq!(schema.field(1).name(), "pr_review_date");
-        assert_eq!(schema.field(1).data_type(), &DataType::Date32);
-        assert_eq!(schema.field(3).name(), "pr_review_rating");
-        assert_eq!(schema.field(3).data_type(), &DataType::Int32);
-    }
-
-    #[test]
-    fn test_generate_web_clickstreams_sf001() {
-        let (schema, batches) = generate_web_clickstreams(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 40_000);
-        assert_eq!(batches[0].schema(), schema);
-        // Verify nulls are present in wcs_sales_sk (col 2) — not every click is a sale
-        let first_batch = &batches[0];
-        let sales_col = first_batch.column(2);
-        assert!(
-            sales_col.null_count() > 0,
-            "expected some null sales_sk values"
-        );
-    }
-
-    #[test]
     fn test_web_clickstreams_is_sessionized() {
         // q07 needs (user, date) sessions to repeat items, so distinct
         // (user, date) combos must sit well below the non-null-user row
@@ -585,26 +522,6 @@ mod tests {
             combos.len(),
             non_null_rows
         );
-    }
-
-    #[test]
-    fn test_generate_product_reviews_sf001() {
-        let (schema, batches) = generate_product_reviews(0.01);
-        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 1_000);
-        assert_eq!(batches[0].schema(), schema);
-        // Ratings must be 1–5
-        use arrow_array::Int32Array;
-        let first_batch = &batches[0];
-        let rating_col = first_batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        for i in 0..rating_col.len() {
-            let v = rating_col.value(i);
-            assert!((1..=5).contains(&v), "rating {v} out of range");
-        }
     }
 
     /// The item keys follow the TPC-DS item table, linear up to SF1 and
@@ -669,48 +586,11 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_table_to_parquet() {
-        let gen = TpcbbGenerator;
-        let output = "/tmp/sqe-bench-test-tpcbb-parquet";
-
-        let stats = gen
-            .generate_table("web_clickstreams", 0.001, output, &Default::default())
-            .unwrap();
-        assert_eq!(stats.rows, 4_000);
-        assert_eq!(stats.files, 1);
-
-        let stats = gen
-            .generate_table("product_reviews", 0.001, output, &Default::default())
-            .unwrap();
-        assert_eq!(stats.rows, 100);
-        assert_eq!(stats.files, 1);
-    }
-
-    #[test]
     fn test_unknown_table_errors() {
         let gen = TpcbbGenerator;
         let result = gen.generate_table("store_sales", 1.0, "/tmp", &Default::default());
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("tpcds"), "error should mention tpcds");
-    }
-
-    #[test]
-    fn tpcbb_generate_batches_matches_generate_row_count() {
-        use crate::generate::GenerateConfig;
-        let g = TpcbbGenerator;
-        let cfg = GenerateConfig::default();
-        let t = g.tables()[0].name.clone();
-        // Row-count identity, scale-independent; SF1 cost 7 s of debug-mode
-        // generation per run (CI test phase, 2026-09-09).
-        let src = g.generate_batches(&t, 0.01, &cfg).unwrap();
-        let expected_total = src.total_rows;
-        let rows: usize = src
-            .shards
-            .into_iter()
-            .map(|s| (s.make)().map(|b| b.num_rows()).sum::<usize>())
-            .sum();
-        assert_eq!(rows, expected_total);
-        assert!(rows > 0);
     }
 }

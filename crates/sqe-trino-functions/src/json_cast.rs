@@ -751,28 +751,61 @@ mod tests {
         s
     }
 
-    #[test]
-    fn doubles_follow_java_notation() {
-        assert_eq!(double(1.5), "1.5");
-        assert_eq!(double(100.0), "100.0");
-        assert_eq!(double(0.0), "0.0");
-        assert_eq!(double(-0.0), "-0.0");
-        assert_eq!(double(1e300), "1.0E300");
-        assert_eq!(double(0.0001), "1.0E-4");
-        assert_eq!(double(12345678.9), "1.23456789E7");
-        assert_eq!(double(9999999.0), "9999999.0");
-        assert_eq!(double(0.001), "0.001");
-        assert_eq!(double(f64::NAN), "\"NaN\"");
-        assert_eq!(double(f64::NEG_INFINITY), "\"-Infinity\"");
+    fn real(v: f32) -> String {
+        let mut s = String::new();
+        push_java_float(&mut s, v);
+        s
     }
 
     #[test]
-    fn reals_follow_java_notation() {
-        let mut s = String::new();
-        push_java_float(&mut s, 1.5);
-        assert_eq!(s, "1.5");
-        s.clear();
-        push_java_float(&mut s, 0.1);
-        assert_eq!(s, "0.1");
+    fn doubles_follow_java_notation() {
+        // (label, got, want)
+        let cases: Vec<(&str, String, &str)> = vec![
+            ("doubles_follow_java_notation/1.5", double(1.5), "1.5"),
+            ("doubles_follow_java_notation/100", double(100.0), "100.0"),
+            ("doubles_follow_java_notation/0", double(0.0), "0.0"),
+            ("doubles_follow_java_notation/-0", double(-0.0), "-0.0"),
+            (
+                "doubles_follow_java_notation/1e300",
+                double(1e300),
+                "1.0E300",
+            ),
+            (
+                "doubles_follow_java_notation/0.0001",
+                double(0.0001),
+                "1.0E-4",
+            ),
+            (
+                "doubles_follow_java_notation/12345678.9",
+                double(12345678.9),
+                "1.23456789E7",
+            ),
+            (
+                "doubles_follow_java_notation/9999999",
+                double(9999999.0),
+                "9999999.0",
+            ),
+            ("doubles_follow_java_notation/0.001", double(0.001), "0.001"),
+            (
+                "doubles_follow_java_notation/nan",
+                double(f64::NAN),
+                "\"NaN\"",
+            ),
+            (
+                "doubles_follow_java_notation/neg_inf",
+                double(f64::NEG_INFINITY),
+                "\"-Infinity\"",
+            ),
+            // reals_follow_java_notation
+            ("reals_follow_java_notation/1.5", real(1.5), "1.5"),
+            ("reals_follow_java_notation/0.1", real(0.1), "0.1"),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in cases {
+            if got != want {
+                failures.push(format!("{label}: got {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -266,89 +266,235 @@ impl AccessControlClient {
 mod tests {
     use super::*;
 
-    // ── GrantRequest serialization ──────────────────────────────────
-
+    /// Request types serialise with `None` fields omitted. Each row lists the
+    /// keys that must carry a value, the keys that must be absent, and (for
+    /// the empty params) the exact number of keys.
     #[test]
-    fn grant_request_serializes_full() {
-        let req = GrantRequest {
-            privilege: "SELECT".to_string(),
-            catalog: Some("my_catalog".to_string()),
-            namespace: Some("my_schema".to_string()),
-            table: Some("my_table".to_string()),
-            grantee_type: "ROLE".to_string(),
-            grantee_name: "analyst".to_string(),
-            effect: Some("ALLOW".to_string()),
+    fn wire_request_serialization() {
+        let s = |v: &str| Some(v.to_string());
+        let grant = |privilege: &str,
+                     catalog: Option<String>,
+                     namespace: Option<String>,
+                     table: Option<String>,
+                     grantee_type: &str,
+                     grantee_name: &str,
+                     effect: Option<String>| GrantRequest {
+            privilege: privilege.to_string(),
+            catalog,
+            namespace,
+            table,
+            grantee_type: grantee_type.to_string(),
+            grantee_name: grantee_name.to_string(),
+            effect,
         };
-
-        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
-
-        assert_eq!(json["privilege"], "SELECT");
-        assert_eq!(json["catalog"], "my_catalog");
-        assert_eq!(json["namespace"], "my_schema");
-        assert_eq!(json["table"], "my_table");
-        assert_eq!(json["grantee_type"], "ROLE");
-        assert_eq!(json["grantee_name"], "analyst");
-        assert_eq!(json["effect"], "ALLOW");
+        let show = |catalog, namespace, table, grantee_type, grantee_name| ShowGrantsParams {
+            catalog,
+            namespace,
+            table,
+            grantee_type,
+            grantee_name,
+        };
+        let check = |privilege: &str, user: &str, catalog, namespace, table| CheckAccessRequest {
+            user: user.to_string(),
+            privilege: privilege.to_string(),
+            catalog,
+            namespace,
+            table,
+        };
+        // (label, json, keys with values, keys that must be absent, exact key count)
+        type Row<'a> = (
+            &'a str,
+            serde_json::Value,
+            Vec<(&'a str, &'a str)>,
+            Vec<&'a str>,
+            Option<usize>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "grant_request_serializes_full",
+                serde_json::to_value(grant(
+                    "SELECT",
+                    s("my_catalog"),
+                    s("my_schema"),
+                    s("my_table"),
+                    "ROLE",
+                    "analyst",
+                    s("ALLOW"),
+                ))
+                .unwrap(),
+                vec![
+                    ("privilege", "SELECT"),
+                    ("catalog", "my_catalog"),
+                    ("namespace", "my_schema"),
+                    ("table", "my_table"),
+                    ("grantee_type", "ROLE"),
+                    ("grantee_name", "analyst"),
+                    ("effect", "ALLOW"),
+                ],
+                vec![],
+                None,
+            ),
+            // grantee_type and grantee_name are always present.
+            (
+                "grant_request_omits_none_fields",
+                serde_json::to_value(grant("INSERT", None, None, None, "NONE", "alice", None))
+                    .unwrap(),
+                vec![
+                    ("privilege", "INSERT"),
+                    ("grantee_type", "NONE"),
+                    ("grantee_name", "alice"),
+                ],
+                vec!["catalog", "namespace", "table", "effect"],
+                None,
+            ),
+            (
+                "grant_request_roundtrip_json_string",
+                serde_json::from_str(
+                    &serde_json::to_string(&grant(
+                        "SELECT",
+                        s("prod"),
+                        s("sales"),
+                        s("orders"),
+                        "ROLE",
+                        "data_eng",
+                        None,
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+                vec![("privilege", "SELECT"), ("table", "orders")],
+                vec!["effect"],
+                None,
+            ),
+            (
+                "check_access_request_serializes_full",
+                serde_json::to_value(check("SELECT", "alice", s("prod"), s("public"), s("users")))
+                    .unwrap(),
+                vec![
+                    ("user", "alice"),
+                    ("privilege", "SELECT"),
+                    ("catalog", "prod"),
+                    ("namespace", "public"),
+                    ("table", "users"),
+                ],
+                vec![],
+                None,
+            ),
+            (
+                "check_access_request_omits_none_fields",
+                serde_json::to_value(check("INSERT", "bob", None, None, None)).unwrap(),
+                vec![("user", "bob"), ("privilege", "INSERT")],
+                vec!["catalog", "namespace", "table"],
+                None,
+            ),
+            (
+                "show_grants_params_serializes_resource_filter",
+                serde_json::to_value(show(s("prod"), s("analytics"), s("events"), None, None))
+                    .unwrap(),
+                vec![
+                    ("catalog", "prod"),
+                    ("namespace", "analytics"),
+                    ("table", "events"),
+                ],
+                vec!["grantee_type", "grantee_name"],
+                None,
+            ),
+            (
+                "show_grants_params_serializes_grantee_filter",
+                serde_json::to_value(show(None, None, None, s("ROLE"), s("admin"))).unwrap(),
+                vec![("grantee_type", "ROLE"), ("grantee_name", "admin")],
+                vec!["catalog", "namespace", "table"],
+                None,
+            ),
+            (
+                "show_grants_params_empty_serializes_to_empty_object",
+                serde_json::to_value(show(None, None, None, None, None)).unwrap(),
+                vec![],
+                vec![],
+                Some(0),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, json, present, absent, exact_len) in rows {
+            for (k, v) in present {
+                if json[k] != v {
+                    failures.push(format!("{label}: json[{k}] = {}, want {v}", json[k]));
+                }
+            }
+            for k in absent {
+                if json.get(k).is_some() {
+                    failures.push(format!("{label}: None {k} should be omitted"));
+                }
+            }
+            if let Some(n) = exact_len {
+                if json != serde_json::json!({}) || n != 0 {
+                    failures.push(format!("{label}: want an empty object, got {json}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Response types deserialise from the wire shapes; each renderer prints
+    /// every field so the expected string pins all of them.
     #[test]
-    fn grant_request_omits_none_fields() {
-        let req = GrantRequest {
-            privilege: "INSERT".to_string(),
-            catalog: None,
-            namespace: None,
-            table: None,
-            grantee_type: "NONE".to_string(),
-            grantee_name: "alice".to_string(),
-            effect: None,
+    fn wire_response_deserialization() {
+        let entry = |json: &str| {
+            let e: GrantEntry = serde_json::from_str(json).unwrap();
+            format!(
+                "{}|{}|{}|{}|{}|{:?}|{:?}",
+                e.privilege,
+                e.resource,
+                e.grantee_type,
+                e.grantee_name,
+                e.effect,
+                e.granted_by,
+                e.granted_at
+            )
         };
-
-        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
-
-        assert_eq!(json["privilege"], "INSERT");
-        assert!(
-            json.get("catalog").is_none(),
-            "None catalog should be omitted"
-        );
-        assert!(
-            json.get("namespace").is_none(),
-            "None namespace should be omitted"
-        );
-        assert!(json.get("table").is_none(), "None table should be omitted");
-        assert!(
-            json.get("effect").is_none(),
-            "None effect should be omitted"
-        );
-        // grantee_type and grantee_name are always present
-        assert_eq!(json["grantee_type"], "NONE");
-        assert_eq!(json["grantee_name"], "alice");
-    }
-
-    #[test]
-    fn grant_request_roundtrip_json_string() {
-        let req = GrantRequest {
-            privilege: "SELECT".to_string(),
-            catalog: Some("prod".to_string()),
-            namespace: Some("sales".to_string()),
-            table: Some("orders".to_string()),
-            grantee_type: "ROLE".to_string(),
-            grantee_name: "data_eng".to_string(),
-            effect: None,
+        let entries = |json: &str| {
+            let v: Vec<GrantEntry> = serde_json::from_str(json).unwrap();
+            v.iter()
+                .map(|e| {
+                    format!(
+                        "{}|{}|{}|{}|{}|{:?}|{:?}",
+                        e.privilege,
+                        e.resource,
+                        e.grantee_type,
+                        e.grantee_name,
+                        e.effect,
+                        e.granted_by,
+                        e.granted_at
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ;; ")
         };
-
-        let json_str = serde_json::to_string(&req).unwrap();
-        // Verify it's valid JSON that can be re-parsed
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["privilege"], "SELECT");
-        assert_eq!(parsed["table"], "orders");
-        assert!(parsed.get("effect").is_none());
-    }
-
-    // ── GrantEntry deserialization ──────────────────────────────────
-
-    #[test]
-    fn grant_entry_deserializes_full_response() {
-        let json = r#"{
+        let resp = |json: &str| {
+            let r: CheckAccessResponse = serde_json::from_str(json).unwrap();
+            format!("{}|{:?}", r.allowed, r.reason)
+        };
+        // (label, rendered, expected)
+        let rows: Vec<(&str, String, &str)> = vec![
+            (
+                "check_access_response_allowed",
+                resp(r#"{"allowed": true, "reason": null}"#),
+                "true|None",
+            ),
+            (
+                "check_access_response_allowed_without_reason_field",
+                resp(r#"{"allowed": true}"#),
+                "true|None",
+            ),
+            (
+                "check_access_response_denied_with_reason",
+                resp(r#"{"allowed": false, "reason": "No matching grant found"}"#),
+                "false|Some(\"No matching grant found\")",
+            ),
+            (
+                "grant_entry_deserializes_full_response",
+                entry(
+                    r#"{
             "privilege": "SELECT",
             "resource": "my_catalog.my_schema.my_table",
             "grantee_type": "ROLE",
@@ -356,22 +502,14 @@ mod tests {
             "effect": "ALLOW",
             "granted_by": "admin",
             "granted_at": "2026-04-14T10:00:00Z"
-        }"#;
-
-        let entry: GrantEntry = serde_json::from_str(json).unwrap();
-
-        assert_eq!(entry.privilege, "SELECT");
-        assert_eq!(entry.resource, "my_catalog.my_schema.my_table");
-        assert_eq!(entry.grantee_type, "ROLE");
-        assert_eq!(entry.grantee_name, "analyst");
-        assert_eq!(entry.effect, "ALLOW");
-        assert_eq!(entry.granted_by.as_deref(), Some("admin"));
-        assert_eq!(entry.granted_at.as_deref(), Some("2026-04-14T10:00:00Z"));
-    }
-
-    #[test]
-    fn grant_entry_deserializes_with_optional_fields_null() {
-        let json = r#"{
+        }"#,
+                ),
+                "SELECT|my_catalog.my_schema.my_table|ROLE|analyst|ALLOW|Some(\"admin\")|Some(\"2026-04-14T10:00:00Z\")",
+            ),
+            (
+                "grant_entry_deserializes_with_optional_fields_null",
+                entry(
+                    r#"{
             "privilege": "INSERT",
             "resource": "catalog.schema.table",
             "grantee_type": "USER",
@@ -379,37 +517,27 @@ mod tests {
             "effect": "DENY",
             "granted_by": null,
             "granted_at": null
-        }"#;
-
-        let entry: GrantEntry = serde_json::from_str(json).unwrap();
-
-        assert_eq!(entry.privilege, "INSERT");
-        assert_eq!(entry.effect, "DENY");
-        assert!(entry.granted_by.is_none());
-        assert!(entry.granted_at.is_none());
-    }
-
-    #[test]
-    fn grant_entry_deserializes_with_optional_fields_absent() {
-        let json = r#"{
+        }"#,
+                ),
+                "INSERT|catalog.schema.table|USER|bob|DENY|None|None",
+            ),
+            (
+                "grant_entry_deserializes_with_optional_fields_absent",
+                entry(
+                    r#"{
             "privilege": "DELETE",
             "resource": "prod.analytics.events",
             "grantee_type": "ROLE",
             "grantee_name": "etl",
             "effect": "ALLOW"
-        }"#;
-
-        let entry: GrantEntry = serde_json::from_str(json).unwrap();
-
-        assert_eq!(entry.privilege, "DELETE");
-        assert_eq!(entry.resource, "prod.analytics.events");
-        assert!(entry.granted_by.is_none());
-        assert!(entry.granted_at.is_none());
-    }
-
-    #[test]
-    fn grant_entry_list_deserializes() {
-        let json = r#"[
+        }"#,
+                ),
+                "DELETE|prod.analytics.events|ROLE|etl|ALLOW|None|None",
+            ),
+            (
+                "grant_entry_list_deserializes",
+                entries(
+                    r#"[
             {
                 "privilege": "SELECT",
                 "resource": "prod.public.users",
@@ -426,145 +554,39 @@ mod tests {
                 "granted_by": "admin",
                 "granted_at": "2026-01-01T00:00:00Z"
             }
-        ]"#;
-
-        let entries: Vec<GrantEntry> = serde_json::from_str(json).unwrap();
-
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].privilege, "SELECT");
-        assert_eq!(entries[0].grantee_name, "reader");
-        assert!(entries[0].granted_by.is_none());
-        assert_eq!(entries[1].privilege, "INSERT");
-        assert_eq!(entries[1].granted_by.as_deref(), Some("admin"));
+        ]"#,
+                ),
+                "SELECT|prod.public.users|ROLE|reader|ALLOW|None|None ;; INSERT|prod.public.events|USER|alice|ALLOW|Some(\"admin\")|Some(\"2026-01-01T00:00:00Z\")",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, got, want) in rows {
+            if got != want {
+                failures.push(format!("{label}: got {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    // ── CheckAccessResponse deserialization ─────────────────────────
-
+    /// The client strips one trailing slash from its base URL.
     #[test]
-    fn check_access_response_allowed() {
-        let json = r#"{"allowed": true, "reason": null}"#;
-        let resp: CheckAccessResponse = serde_json::from_str(json).unwrap();
-        assert!(resp.allowed);
-        assert!(resp.reason.is_none());
-    }
-
-    #[test]
-    fn check_access_response_denied_with_reason() {
-        let json = r#"{"allowed": false, "reason": "No matching grant found"}"#;
-        let resp: CheckAccessResponse = serde_json::from_str(json).unwrap();
-        assert!(!resp.allowed);
-        assert_eq!(resp.reason.as_deref(), Some("No matching grant found"));
-    }
-
-    #[test]
-    fn check_access_response_allowed_without_reason_field() {
-        let json = r#"{"allowed": true}"#;
-        let resp: CheckAccessResponse = serde_json::from_str(json).unwrap();
-        assert!(resp.allowed);
-        assert!(resp.reason.is_none());
-    }
-
-    // ── CheckAccessRequest serialization ────────────────────────────
-
-    #[test]
-    fn check_access_request_serializes_full() {
-        let req = CheckAccessRequest {
-            user: "alice".to_string(),
-            privilege: "SELECT".to_string(),
-            catalog: Some("prod".to_string()),
-            namespace: Some("public".to_string()),
-            table: Some("users".to_string()),
-        };
-
-        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(json["user"], "alice");
-        assert_eq!(json["privilege"], "SELECT");
-        assert_eq!(json["catalog"], "prod");
-        assert_eq!(json["namespace"], "public");
-        assert_eq!(json["table"], "users");
-    }
-
-    #[test]
-    fn check_access_request_omits_none_fields() {
-        let req = CheckAccessRequest {
-            user: "bob".to_string(),
-            privilege: "INSERT".to_string(),
-            catalog: None,
-            namespace: None,
-            table: None,
-        };
-
-        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
-        assert_eq!(json["user"], "bob");
-        assert_eq!(json["privilege"], "INSERT");
-        assert!(json.get("catalog").is_none());
-        assert!(json.get("namespace").is_none());
-        assert!(json.get("table").is_none());
-    }
-
-    // ── ShowGrantsParams serialization ──────────────────────────────
-
-    #[test]
-    fn show_grants_params_serializes_resource_filter() {
-        let params = ShowGrantsParams {
-            catalog: Some("prod".to_string()),
-            namespace: Some("analytics".to_string()),
-            table: Some("events".to_string()),
-            grantee_type: None,
-            grantee_name: None,
-        };
-
-        let json: serde_json::Value = serde_json::to_value(&params).unwrap();
-        assert_eq!(json["catalog"], "prod");
-        assert_eq!(json["namespace"], "analytics");
-        assert_eq!(json["table"], "events");
-        assert!(json.get("grantee_type").is_none());
-        assert!(json.get("grantee_name").is_none());
-    }
-
-    #[test]
-    fn show_grants_params_serializes_grantee_filter() {
-        let params = ShowGrantsParams {
-            catalog: None,
-            namespace: None,
-            table: None,
-            grantee_type: Some("ROLE".to_string()),
-            grantee_name: Some("admin".to_string()),
-        };
-
-        let json: serde_json::Value = serde_json::to_value(&params).unwrap();
-        assert!(json.get("catalog").is_none());
-        assert!(json.get("namespace").is_none());
-        assert!(json.get("table").is_none());
-        assert_eq!(json["grantee_type"], "ROLE");
-        assert_eq!(json["grantee_name"], "admin");
-    }
-
-    #[test]
-    fn show_grants_params_empty_serializes_to_empty_object() {
-        let params = ShowGrantsParams {
-            catalog: None,
-            namespace: None,
-            table: None,
-            grantee_type: None,
-            grantee_name: None,
-        };
-
-        let json: serde_json::Value = serde_json::to_value(&params).unwrap();
-        assert_eq!(json, serde_json::json!({}));
-    }
-
-    // ── AccessControlClient construction ────────────────────────────
-
-    #[test]
-    fn client_strips_trailing_slash() {
-        let client = AccessControlClient::new("https://api.example.com/v1/access/").unwrap();
-        assert_eq!(client.base_url, "https://api.example.com/v1/access");
-    }
-
-    #[test]
-    fn client_preserves_url_without_trailing_slash() {
-        let client = AccessControlClient::new("https://api.example.com/v1/access").unwrap();
-        assert_eq!(client.base_url, "https://api.example.com/v1/access");
+    fn client_base_url_normalisation() {
+        let mut failures = Vec::new();
+        for (label, input) in [
+            (
+                "client_strips_trailing_slash",
+                "https://api.example.com/v1/access/",
+            ),
+            (
+                "client_preserves_url_without_trailing_slash",
+                "https://api.example.com/v1/access",
+            ),
+        ] {
+            let client = AccessControlClient::new(input).unwrap();
+            if client.base_url != "https://api.example.com/v1/access" {
+                failures.push(format!("{label}: got {}", client.base_url));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

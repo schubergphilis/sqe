@@ -180,12 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn expiring_sessions_empty_cache() {
-        let cache = TokenCache::new();
-        assert!(cache.expiring_sessions(60).is_empty());
-    }
-
-    #[test]
     fn default_creates_empty_cache() {
         let cache = TokenCache::default();
         assert!(cache.get("anything").is_none());

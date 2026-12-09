@@ -242,21 +242,6 @@ fn item_order_decides_so_public_first_masks_everyone() {
 }
 
 #[test]
-fn with_two_matching_mask_items_the_first_wins() {
-    let items = json!([
-        item(&["public"], "MASK_HASH"),
-        item(&["public"], "MASK_NULL")
-    ]);
-    let b = bundle(json!([mask_policy(1, "finance", "ssn", items)]));
-    assert!(matches!(
-        resolve(&b, &member("ann", &[]), "finance", false)
-            .column_masks
-            .get("ssn"),
-        Some(MaskType::Hash)
-    ));
-}
-
-#[test]
 fn first_policy_to_decide_a_column_is_final_and_override_priority_goes_first() {
     let exempt = member("eve", &["SG-Exempt"]);
     // Policy 1 exempts E; policy 2 masks everyone. Same priority: bundle

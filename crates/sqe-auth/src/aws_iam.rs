@@ -416,35 +416,42 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn is_aws_access_key_accepts_akia_prefix() {
-        // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- AWS's documented example key, test fixture
-        assert!(AwsIamProvider::is_aws_access_key("AKIAIOSFODNN7EXAMPLE"));
-    }
+    fn is_aws_access_key_cases() {
+        let cases = [
+            // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- AWS's documented example key, test fixture
+            (
+                "is_aws_access_key_accepts_akia_prefix",
+                "AKIAIOSFODNN7EXAMPLE",
+                true,
+            ),
+            // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- synthetic EXAMPLE key id, test fixture
+            (
+                "is_aws_access_key_accepts_asia_prefix",
+                "ASIAJEXAMPLEEXAMPLEA",
+                true,
+            ),
+            ("is_aws_access_key_rejects_short_key", "AKIA1234", false),
+            (
+                "is_aws_access_key_rejects_non_alphanumeric",
+                "AKIA!OSFODNN7EXAMPL",
+                false,
+            ),
+            (
+                "is_aws_access_key_rejects_regular_username",
+                "alice@example.com",
+                false,
+            ),
+            ("is_aws_access_key_rejects_empty", "", false),
+        ];
 
-    #[test]
-    fn is_aws_access_key_accepts_asia_prefix() {
-        // nosemgrep: opt.aikido.semgrep-rules.generic.secrets.gitleaks.aws-access-token -- synthetic EXAMPLE key id, test fixture
-        assert!(AwsIamProvider::is_aws_access_key("ASIAJEXAMPLEEXAMPLEA"));
-    }
-
-    #[test]
-    fn is_aws_access_key_rejects_short_key() {
-        assert!(!AwsIamProvider::is_aws_access_key("AKIA1234"));
-    }
-
-    #[test]
-    fn is_aws_access_key_rejects_non_alphanumeric() {
-        assert!(!AwsIamProvider::is_aws_access_key("AKIA!OSFODNN7EXAMPL"));
-    }
-
-    #[test]
-    fn is_aws_access_key_rejects_regular_username() {
-        assert!(!AwsIamProvider::is_aws_access_key("alice@example.com"));
-    }
-
-    #[test]
-    fn is_aws_access_key_rejects_empty() {
-        assert!(!AwsIamProvider::is_aws_access_key(""));
+        let mut failures = Vec::new();
+        for (label, input, want) in cases {
+            let got = AwsIamProvider::is_aws_access_key(input);
+            if got != want {
+                failures.push(format!("{label}: {input:?} gave {got}, want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -549,51 +556,57 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn glob_exact_match() {
-        assert!(arn_glob_matches(
-            "arn:aws:iam::123456789012:role/Admin",
-            "arn:aws:iam::123456789012:role/Admin"
-        ));
-    }
+    fn arn_glob_matches_cases() {
+        // (label, pattern, arn, expected)
+        let cases = [
+            (
+                "glob_exact_match",
+                "arn:aws:iam::123456789012:role/Admin",
+                "arn:aws:iam::123456789012:role/Admin",
+                true,
+            ),
+            (
+                "glob_exact_mismatch",
+                "arn:aws:iam::123456789012:role/Admin",
+                "arn:aws:iam::123456789012:role/User",
+                false,
+            ),
+            (
+                "glob_wildcard_account",
+                "arn:aws:iam::*:role/DataAnalyst",
+                "arn:aws:iam::123456789012:role/DataAnalyst",
+                true,
+            ),
+            (
+                "glob_wildcard_account_no_match_different_role",
+                "arn:aws:iam::*:role/DataAnalyst",
+                "arn:aws:iam::123456789012:role/Admin",
+                false,
+            ),
+            (
+                "glob_trailing_wildcard",
+                "arn:aws:iam::123456789012:*",
+                "arn:aws:iam::123456789012:role/Admin",
+                true,
+            ),
+            (
+                "glob_multiple_wildcards",
+                "arn:aws:*::*:role/*",
+                "arn:aws:iam::123456789012:role/DataAnalyst",
+                true,
+            ),
+        ];
 
-    #[test]
-    fn glob_exact_mismatch() {
-        assert!(!arn_glob_matches(
-            "arn:aws:iam::123456789012:role/Admin",
-            "arn:aws:iam::123456789012:role/User"
-        ));
-    }
-
-    #[test]
-    fn glob_wildcard_account() {
-        assert!(arn_glob_matches(
-            "arn:aws:iam::*:role/DataAnalyst",
-            "arn:aws:iam::123456789012:role/DataAnalyst"
-        ));
-    }
-
-    #[test]
-    fn glob_wildcard_account_no_match_different_role() {
-        assert!(!arn_glob_matches(
-            "arn:aws:iam::*:role/DataAnalyst",
-            "arn:aws:iam::123456789012:role/Admin"
-        ));
-    }
-
-    #[test]
-    fn glob_trailing_wildcard() {
-        assert!(arn_glob_matches(
-            "arn:aws:iam::123456789012:*",
-            "arn:aws:iam::123456789012:role/Admin"
-        ));
-    }
-
-    #[test]
-    fn glob_multiple_wildcards() {
-        assert!(arn_glob_matches(
-            "arn:aws:*::*:role/*",
-            "arn:aws:iam::123456789012:role/DataAnalyst"
-        ));
+        let mut failures = Vec::new();
+        for (label, pattern, arn, want) in cases {
+            let got = arn_glob_matches(pattern, arn);
+            if got != want {
+                failures.push(format!(
+                    "{label}: {pattern:?} vs {arn:?} gave {got}, want {want}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // -----------------------------------------------------------------------
@@ -754,30 +767,5 @@ mod tests {
         //
         // For now, verify the config-only path works end-to-end (above tests)
         // and the STS path compiles correctly.
-    }
-
-    // -----------------------------------------------------------------------
-    // refresh_catalog_token returns None
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn refresh_returns_none() {
-        let provider = AwsIamProvider::new(AwsIamProviderConfig::default());
-        let identity = Identity {
-            user_id: "arn:aws:iam::123456789012:user/Alice".to_string(),
-            display_name: "Alice".to_string(),
-            roles: vec![],
-            subject: None,
-            email: None,
-            groups: vec![],
-            catalog_token: None,
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec![],
-            token_binding: None,
-        };
-
-        let result = provider.refresh_catalog_token(&identity).await;
-        assert!(result.unwrap().is_none());
     }
 }

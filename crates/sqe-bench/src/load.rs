@@ -282,15 +282,68 @@ mod tests {
     }
 
     #[test]
-    fn redact_strips_both_credentials_from_error_text() {
-        let s3 = s3(Some("AKIAEXAMPLE"), Some("super-secret-value"));
-        let err = anyhow::anyhow!(
-            "Query failed: syntax at secret_key => 'super-secret-value', access_key => 'AKIAEXAMPLE'"
+    fn redact_s3_secrets_cases() {
+        // (label, access key, secret key, error text, strings that must not
+        // survive, strings that must appear, exact result)
+        type Case = (
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            Option<&'static str>,
         );
-        let msg = redact_s3_secrets(err, &s3).to_string();
-        assert!(!msg.contains("super-secret-value"), "secret leaked: {msg}");
-        assert!(!msg.contains("AKIAEXAMPLE"), "access key leaked: {msg}");
-        assert!(msg.contains("***"));
+        let cases: [Case; 3] = [
+            (
+                "redact_strips_both_credentials_from_error_text",
+                Some("AKIAEXAMPLE"),
+                Some("super-secret-value"),
+                "Query failed: syntax at secret_key => 'super-secret-value', access_key => 'AKIAEXAMPLE'",
+                &["super-secret-value", "AKIAEXAMPLE"],
+                &["***"],
+                None,
+            ),
+            (
+                "redact_is_noop_when_no_credentials_present_in_message",
+                Some("AKIAEXAMPLE"),
+                Some("super-secret-value"),
+                "connection refused",
+                &[],
+                &[],
+                Some("connection refused"),
+            ),
+            // An empty secret string must not turn every char boundary into ***.
+            (
+                "redact_ignores_empty_credentials",
+                Some(""),
+                Some(""),
+                "plain error",
+                &[],
+                &[],
+                Some("plain error"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, access, secret, text, leaked, present, exact) in cases {
+            let msg = redact_s3_secrets(anyhow::anyhow!("{text}"), &s3(access, secret)).to_string();
+            for s in leaked {
+                if msg.contains(s) {
+                    failures.push(format!("{label}: {s:?} leaked: {msg}"));
+                }
+            }
+            for s in present {
+                if !msg.contains(s) {
+                    failures.push(format!("{label}: {s:?} missing: {msg}"));
+                }
+            }
+            if let Some(want) = exact {
+                if msg != want {
+                    failures.push(format!("{label}: got {msg:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
@@ -300,23 +353,5 @@ mod tests {
         let err = anyhow::anyhow!("Query failed: Resources exhausted: failed to allocate");
         let redacted = redact_s3_secrets(err, &s3);
         assert!(is_resource_exhausted(&redacted));
-    }
-
-    #[test]
-    fn redact_is_noop_when_no_credentials_present_in_message() {
-        let s3 = s3(Some("AKIAEXAMPLE"), Some("super-secret-value"));
-        let err = anyhow::anyhow!("connection refused");
-        assert_eq!(
-            redact_s3_secrets(err, &s3).to_string(),
-            "connection refused"
-        );
-    }
-
-    #[test]
-    fn redact_ignores_empty_credentials() {
-        // An empty secret string must not turn every char boundary into ***.
-        let s3 = s3(Some(""), Some(""));
-        let err = anyhow::anyhow!("plain error");
-        assert_eq!(redact_s3_secrets(err, &s3).to_string(), "plain error");
     }
 }

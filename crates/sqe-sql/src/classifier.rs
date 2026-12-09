@@ -1837,6 +1837,1117 @@ fn show_filter_text(options: &sqlparser::ast::ShowStatementOptions) -> String {
 mod tests {
     use super::*;
 
+    /// The variant `parse_and_classify` returns, by `StatementKind::name()`.
+    /// The names are distinct per variant except Grant / GrantWithPolicy and
+    /// ShowGrants targets, which the extra checks at the end pin directly.
+    #[test]
+    fn classify_statement_kind_table() {
+        let rows: &[(&str, &str, &str)] = &[
+            (
+                "classifier_accepts_normal_query",
+                "SELECT a OR b OR c FROM t WHERE x > 1",
+                "query",
+            ),
+            ("test_select_is_query", "SELECT 1", "query"),
+            (
+                "test_select_with_cte_is_query",
+                "WITH cte AS (SELECT 1) SELECT * FROM cte",
+                "query",
+            ),
+            ("test_ctas", "CREATE TABLE foo AS SELECT 1", "ctas"),
+            (
+                "test_create_or_replace_table_as_select",
+                "CREATE OR REPLACE TABLE foo AS SELECT 1",
+                "ctas",
+            ),
+            (
+                "test_create_table_without_query_is_create_table",
+                "CREATE TABLE foo (id INT)",
+                "createtable",
+            ),
+            (
+                "test_create_table_if_not_exists",
+                "CREATE TABLE IF NOT EXISTS ns.table (id BIGINT, name VARCHAR)",
+                "createtable",
+            ),
+            ("test_insert", "INSERT INTO foo SELECT 1", "insert"),
+            ("test_delete", "DELETE FROM foo WHERE id = 1", "delete"),
+            (
+                "classify_update",
+                "UPDATE ns.t SET col1 = 1 WHERE id = 5",
+                "update",
+            ),
+            (
+                "classify_update_no_where",
+                "UPDATE ns.t SET val = val + 1",
+                "update",
+            ),
+            ("test_drop_table", "DROP TABLE foo", "drop"),
+            (
+                "test_drop_table_if_exists",
+                "DROP TABLE IF EXISTS foo",
+                "drop",
+            ),
+            (
+                "test_create_view",
+                "CREATE VIEW v AS SELECT 1",
+                "createview",
+            ),
+            ("test_drop_view", "DROP VIEW v", "dropview"),
+            ("test_grant_is_grant", "GRANT SELECT ON foo TO bar", "grant"),
+            (
+                "test_revoke_is_revoke",
+                "REVOKE SELECT ON foo FROM bar",
+                "revoke",
+            ),
+            (
+                "test_show_grants_on_resource",
+                "SHOW GRANTS ON my_catalog.my_ns.my_table",
+                "showgrants",
+            ),
+            (
+                "test_show_grants_to_role",
+                "SHOW GRANTS TO ROLE \"admin\"",
+                "showgrants",
+            ),
+            (
+                "test_check_access",
+                "CHECK ACCESS SELECT ON my_catalog.my_ns.orders FOR USER \"alice\"",
+                "checkaccess",
+            ),
+            ("test_explain_is_utility", "EXPLAIN SELECT 1", "utility"),
+            ("test_set_is_utility", "SET search_path = public", "utility"),
+            (
+                "test_explain_analyze_is_utility",
+                "EXPLAIN ANALYZE SELECT 1",
+                "utility",
+            ),
+            ("test_show_catalogs", "SHOW CATALOGS", "showcatalogs"),
+            (
+                "test_show_databases_is_show_catalogs",
+                "SHOW DATABASES",
+                "showcatalogs",
+            ),
+            ("test_show_schemas", "SHOW SCHEMAS", "showschemas"),
+            ("test_show_tables", "SHOW TABLES", "showtables"),
+            (
+                "test_merge",
+                "MERGE INTO target USING source ON target.id = source.id \
+                 WHEN MATCHED THEN UPDATE SET target.val = source.val",
+                "merge",
+            ),
+            (
+                "test_alter_table_rename_is_rename",
+                "ALTER TABLE foo RENAME TO bar",
+                "rename",
+            ),
+            (
+                "test_alter_table_add_column_is_alter_schema",
+                "ALTER TABLE foo ADD COLUMN bar INT",
+                "alterschema",
+            ),
+            // RENAME COLUMN should route to AlterSchema, not Rename.
+            (
+                "test_alter_table_rename_column_is_alter_schema",
+                "ALTER TABLE foo RENAME COLUMN old_col TO new_col",
+                "alterschema",
+            ),
+            (
+                "test_alter_table_drop_column_is_alter_schema",
+                "ALTER TABLE foo DROP COLUMN bar",
+                "alterschema",
+            ),
+            (
+                "test_alter_table_alter_column_set_not_null",
+                "ALTER TABLE foo ALTER COLUMN bar SET NOT NULL",
+                "alterschema",
+            ),
+            (
+                "test_alter_table_alter_column_drop_not_null",
+                "ALTER TABLE foo ALTER COLUMN bar DROP NOT NULL",
+                "alterschema",
+            ),
+            (
+                "test_alter_table_alter_column_set_data_type",
+                "ALTER TABLE foo ALTER COLUMN bar SET DATA TYPE BIGINT",
+                "alterschema",
+            ),
+            (
+                "test_alter_schema_name",
+                "ALTER TABLE foo ADD COLUMN bar INT",
+                "alterschema",
+            ),
+            // Regression: the nested-drop pre-scan must not steal a plain
+            // (non-dotted) DROP COLUMN, which sqlparser parses natively.
+            (
+                "test_drop_top_level_column_still_alter_schema",
+                "ALTER TABLE t DROP COLUMN x",
+                "alterschema",
+            ),
+            (
+                "test_create_schema",
+                "CREATE SCHEMA my_schema",
+                "createschema",
+            ),
+            (
+                "test_create_schema_if_not_exists",
+                "CREATE SCHEMA IF NOT EXISTS my_schema",
+                "createschema",
+            ),
+            ("test_drop_schema", "DROP SCHEMA my_schema", "dropschema"),
+            (
+                "test_drop_schema_if_exists",
+                "DROP SCHEMA IF EXISTS my_schema",
+                "dropschema",
+            ),
+            ("test_begin_is_begin", "BEGIN", "begin"),
+            (
+                "test_start_transaction_is_begin",
+                "START TRANSACTION",
+                "begin",
+            ),
+            ("test_commit_is_commit", "COMMIT", "commit"),
+            ("test_rollback_is_rollback", "ROLLBACK", "rollback"),
+            (
+                "set_transaction_is_transaction_control/isolation",
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "settransaction",
+            ),
+            (
+                "set_transaction_is_transaction_control/read_only",
+                "SET TRANSACTION READ ONLY",
+                "settransaction",
+            ),
+            (
+                "test_explain_full_is_explain_full",
+                "EXPLAIN FULL SELECT 1",
+                "explain_full",
+            ),
+            (
+                "test_explain_full_lowercase",
+                "explain full SELECT 1",
+                "explain_full",
+            ),
+            ("test_use_catalog_schema", "USE my_catalog.my_schema", "use"),
+            ("test_use_schema_only", "USE my_schema", "use"),
+            (
+                "test_show_create_table",
+                "SHOW CREATE TABLE my_schema.my_table",
+                "showcreatetable",
+            ),
+            (
+                "test_truncate_table",
+                "TRUNCATE TABLE my_schema.my_table",
+                "truncate",
+            ),
+            ("test_call_is_call", "CALL my_procedure()", "call"),
+            (
+                "test_call_system_rewrite_data_files_is_procedure",
+                "CALL system.rewrite_data_files(table => 'ns.t')",
+                "procedure",
+            ),
+            (
+                "test_call_system_unknown_is_plain_call",
+                "CALL system.unknown_proc(table => 'ns.t')",
+                "call",
+            ),
+            (
+                "test_create_or_replace_view_is_create_view",
+                "CREATE OR REPLACE VIEW v AS SELECT 1",
+                "createview",
+            ),
+            (
+                "test_alter_table_set_tblproperties_is_alter_table_props",
+                "ALTER TABLE my_table SET TBLPROPERTIES ('write.format.default' = 'parquet')",
+                "altertableprops",
+            ),
+            // Trino's bare `SET PROPERTIES k = v` is rewritten to
+            // `SET TBLPROPERTIES (k = v)` and classified as AlterTableProps (#338).
+            (
+                "test_set_properties_classifies_as_alter_table_props",
+                "ALTER TABLE nation SET PROPERTIES format_version = 2",
+                "altertableprops",
+            ),
+            (
+                "test_set_properties_multiple_pairs",
+                "ALTER TABLE ns.t SET PROPERTIES format_version = 2, commit.retry.num-retries = 4",
+                "altertableprops",
+            ),
+            (
+                "test_set_properties_dotted_hyphenated_key",
+                "ALTER TABLE t SET PROPERTIES \"write.format.default\" = 'PARQUET'",
+                "altertableprops",
+            ),
+            (
+                "set_tags_classifies_as_set_tags",
+                "ALTER TABLE t SET TAGS (email = ('PII'))",
+                "settags",
+            ),
+            (
+                "modify_column_set_tag_classifies_as_set_tags",
+                "ALTER TABLE t MODIFY COLUMN email SET TAG PII = 'true'",
+                "settags",
+            ),
+            (
+                "databricks_column_tag_forms_classify_as_set_tags/set_value",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ('lt_uc' = 'v')",
+                "settags",
+            ),
+            (
+                "databricks_column_tag_forms_classify_as_set_tags/set_bare",
+                "ALTER TABLE t ALTER COLUMN email SET TAGS ('lt_uc')",
+                "settags",
+            ),
+            (
+                "databricks_column_tag_forms_classify_as_set_tags/unset",
+                "ALTER TABLE t ALTER COLUMN email UNSET TAGS ('lt_uc')",
+                "settags",
+            ),
+            // Guard: Iceberg snapshot CREATE TAG must not be stolen.
+            (
+                "create_tag_still_classifies_as_refddl",
+                "ALTER TABLE t CREATE TAG v1",
+                "refddl",
+            ),
+            (
+                "test_create_tag_classified_as_ref_ddl",
+                "ALTER TABLE t CREATE TAG v1",
+                "refddl",
+            ),
+            (
+                "test_create_branch_classified_as_ref_ddl",
+                "ALTER TABLE t CREATE BRANCH feature_x",
+                "refddl",
+            ),
+            (
+                "test_drop_branch_classified_as_ref_ddl",
+                "ALTER TABLE t DROP BRANCH stale",
+                "refddl",
+            ),
+            (
+                "test_drop_tag_if_exists_classified_as_ref_ddl",
+                "ALTER TABLE t DROP TAG v1 IF EXISTS",
+                "refddl",
+            ),
+            (
+                "test_ref_ddl_name",
+                "ALTER TABLE t CREATE BRANCH b",
+                "refddl",
+            ),
+            (
+                "test_comment_on_table",
+                "COMMENT ON TABLE my_schema.my_table IS 'A description'",
+                "comment",
+            ),
+            (
+                "test_comment_on_column",
+                "COMMENT ON COLUMN my_table.my_col IS 'Col description'",
+                "comment",
+            ),
+            // IS NULL removes an existing comment.
+            (
+                "test_comment_on_table_null",
+                "COMMENT ON TABLE my_table IS NULL",
+                "comment",
+            ),
+            ("test_show_stats_for", "SHOW STATS FOR orders", "showstats"),
+            (
+                "test_show_stats_for_qualified",
+                "SHOW STATS FOR my_schema.orders",
+                "showstats",
+            ),
+            (
+                "test_show_stats_case_insensitive",
+                "show stats for orders",
+                "showstats",
+            ),
+            (
+                "test_set_write_branch_name",
+                "SET WRITE_BRANCH = 'x'",
+                "setwritebranch",
+            ),
+            (
+                "classify_partition_evolution_name",
+                "ALTER TABLE t ADD PARTITION FIELD region",
+                "partitionevolution",
+            ),
+            (
+                "test_show_effective_grants",
+                "SHOW EFFECTIVE GRANTS FOR USER \"alice\"",
+                "showeffectivegrants",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            match parse_and_classify(sql) {
+                Ok(kind) if kind.name() == *want => {}
+                other => failures.push(format!("{label}: {sql}: want {want}, got {other:?}")),
+            }
+        }
+        // Variants whose name() is shared: pin them directly.
+        if !matches!(
+            parse_and_classify("GRANT SELECT ON foo TO bar"),
+            Ok(StatementKind::Grant(_))
+        ) {
+            failures.push("test_grant_is_grant: not a plain Grant".to_string());
+        }
+        if !matches!(
+            parse_and_classify("SHOW GRANTS ON my_catalog.my_ns.my_table"),
+            Ok(StatementKind::ShowGrants(
+                ShowGrantsTarget::OnResource { .. }
+            ))
+        ) {
+            failures.push("test_show_grants_on_resource: not OnResource".to_string());
+        }
+        if !matches!(
+            parse_and_classify("SHOW GRANTS TO ROLE \"admin\""),
+            Ok(StatementKind::ShowGrants(
+                ShowGrantsTarget::ToGrantee { .. }
+            ))
+        ) {
+            failures.push("test_show_grants_to_role: not ToGrantee".to_string());
+        }
+
+        // name() of directly constructed kinds.
+        use crate::procedures::{ProcedureCall, TableRef};
+        let stmt = |sql: &str| {
+            Parser::parse_sql(&GenericDialect {}, sql)
+                .unwrap()
+                .remove(0)
+        };
+        let named = vec![
+            (
+                "classify_update_name",
+                StatementKind::Update(Box::new(stmt("UPDATE t SET x = 1"))),
+                "update",
+            ),
+            (
+                "test_show_effective_policy_name",
+                StatementKind::ShowEffectivePolicy(ShowEffectivePolicyParams {
+                    user: None,
+                    table: "t".to_string(),
+                }),
+                "showeffectivepolicy",
+            ),
+            (
+                "test_show_tags_name",
+                StatementKind::ShowTags("t".to_string()),
+                "showtags",
+            ),
+            (
+                "test_grant_name",
+                StatementKind::Grant(Box::new(stmt("GRANT SELECT ON foo TO bar"))),
+                "grant",
+            ),
+            (
+                "test_revoke_name",
+                StatementKind::Revoke(Box::new(stmt("REVOKE SELECT ON foo FROM bar"))),
+                "revoke",
+            ),
+            (
+                "test_show_grants_name",
+                StatementKind::ShowGrants(ShowGrantsTarget::OnResource {
+                    catalog: None,
+                    namespace: None,
+                    table: None,
+                }),
+                "showgrants",
+            ),
+            (
+                "test_show_effective_grants_name",
+                StatementKind::ShowEffectiveGrants("alice".to_string()),
+                "showeffectivegrants",
+            ),
+            (
+                "test_check_access_name",
+                StatementKind::CheckAccess(CheckAccessParams {
+                    privilege: "SELECT".to_string(),
+                    catalog: None,
+                    namespace: None,
+                    table: None,
+                    user: "alice".to_string(),
+                }),
+                "checkaccess",
+            ),
+            ("test_begin_name", StatementKind::Begin, "begin"),
+            ("test_commit_name", StatementKind::Commit, "commit"),
+            ("test_rollback_name", StatementKind::Rollback, "rollback"),
+            (
+                "test_explain_full_name",
+                StatementKind::ExplainFull("SELECT 1".to_string()),
+                "explain_full",
+            ),
+            (
+                "test_use_name",
+                StatementKind::Use("catalog.schema".to_string()),
+                "use",
+            ),
+            (
+                "test_show_create_table_name",
+                StatementKind::ShowCreateTable(Box::new(stmt("SHOW CREATE TABLE foo"))),
+                "showcreatetable",
+            ),
+            (
+                "test_analyze_name_label",
+                StatementKind::Analyze("t".to_string()),
+                "analyze",
+            ),
+            (
+                "test_truncate_name",
+                StatementKind::Truncate("orders".to_string()),
+                "truncate",
+            ),
+            (
+                "test_call_name",
+                StatementKind::Call(Box::new(stmt("CALL foo()"))),
+                "call",
+            ),
+            (
+                "test_procedure_name",
+                StatementKind::Procedure(Box::new(ProcedureCall::RewriteManifests {
+                    table: TableRef::parse("ns.t").unwrap(),
+                })),
+                "procedure",
+            ),
+            (
+                "test_alter_table_props_name",
+                StatementKind::AlterTableProps(Box::new(stmt(
+                    "ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')",
+                ))),
+                "altertableprops",
+            ),
+            (
+                "test_comment_name",
+                StatementKind::Comment(Box::new(stmt("COMMENT ON TABLE t IS 'desc'"))),
+                "comment",
+            ),
+            (
+                "test_show_stats_name",
+                StatementKind::ShowStats("orders".to_string()),
+                "showstats",
+            ),
+        ];
+        for (label, kind, want) in named {
+            if kind.name() != want {
+                failures.push(format!("{label}: name() is {}, want {want}", kind.name()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The payload a statement carries: (variant label, payload text).
+    fn kind_payload(kind: StatementKind) -> Option<(&'static str, String)> {
+        match kind {
+            StatementKind::Analyze(t) => Some(("analyze", t)),
+            StatementKind::ShowCreateSchema(n) => Some(("showcreateschema", n)),
+            StatementKind::ShowStats(n) => Some(("showstats", n)),
+            StatementKind::ShowTags(n) => Some(("showtags", n)),
+            StatementKind::Truncate(n) => Some(("truncate", n)),
+            StatementKind::RefDdl(b) => match *b {
+                RefDdl::CreateBranch { name, .. } => Some(("create_branch", name)),
+                _ => None,
+            },
+            StatementKind::PartitionEvolution(b) => match *b {
+                PartitionEvolution::AddField {
+                    table,
+                    transform_sql,
+                } => Some(("add_field", format!("{table}|{transform_sql}"))),
+                PartitionEvolution::DropField { .. } => Some(("drop_field", String::new())),
+                PartitionEvolution::ReplaceField { .. } => Some(("replace_field", String::new())),
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn classify_payload_table() {
+        let rows: &[(&str, &str, &str, &str)] = &[
+            ("test_analyze_bare_table", "ANALYZE t", "analyze", "t"),
+            (
+                "test_analyze_schema_qualified",
+                "ANALYZE myschema.orders",
+                "analyze",
+                "myschema.orders",
+            ),
+            // sqlparser cannot parse the trailing WITH (...); the pre-scan must.
+            (
+                "test_analyze_catalog_qualified_with_properties",
+                "ANALYZE iceberg.default.t WITH (partitioning = ARRAY['x'])",
+                "analyze",
+                "iceberg.default.t",
+            ),
+            (
+                "test_analyze_table_keyword_stripped",
+                "ANALYZE TABLE cat.sch.tbl",
+                "analyze",
+                "cat.sch.tbl",
+            ),
+            // sqlparser rejects SHOW CREATE SCHEMA at parse time, so the prefix
+            // detection must intercept it and carry the raw schema name. (#351a)
+            (
+                "test_show_create_schema_bare",
+                "SHOW CREATE SCHEMA my_schema",
+                "showcreateschema",
+                "my_schema",
+            ),
+            (
+                "test_show_create_schema_qualified_and_trailing_semicolon",
+                "show create schema iceberg.tpch_demo;",
+                "showcreateschema",
+                "iceberg.tpch_demo",
+            ),
+            (
+                "test_show_stats_extracts_table_name",
+                "SHOW STATS FOR orders",
+                "showstats",
+                "orders",
+            ),
+            (
+                "test_show_tags_dotted_name",
+                "SHOW TAGS ON cat.ns.customers",
+                "showtags",
+                "cat.ns.customers",
+            ),
+            (
+                "test_show_tags_case_insensitive",
+                "show tags on orders",
+                "showtags",
+                "orders",
+            ),
+            (
+                "test_show_tags_quoted_name",
+                "SHOW TAGS ON \"my ns\".\"my tbl\"",
+                "showtags",
+                "\"my ns\".\"my tbl\"",
+            ),
+            (
+                "test_truncate_table_name_extracted",
+                "TRUNCATE TABLE orders",
+                "truncate",
+                "orders",
+            ),
+            (
+                "test_create_branch_classified_as_ref_ddl/name",
+                "ALTER TABLE t CREATE BRANCH feature_x",
+                "create_branch",
+                "feature_x",
+            ),
+            (
+                "classify_add_partition_field",
+                "ALTER TABLE ns.t ADD PARTITION FIELD year(ts)",
+                "add_field",
+                "ns.t|year(ts)",
+            ),
+            (
+                "classify_drop_partition_field",
+                "ALTER TABLE ns.t DROP PARTITION FIELD region",
+                "drop_field",
+                "",
+            ),
+            (
+                "classify_replace_partition_field",
+                "ALTER TABLE ns.t REPLACE PARTITION FIELD region WITH bucket(8, region)",
+                "replace_field",
+                "",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, variant, payload) in rows {
+            match parse_and_classify(sql).map(kind_payload) {
+                Ok(Some((v, p))) if v == *variant && p == *payload => {}
+                other => failures.push(format!(
+                    "{label}: {sql}: want ({variant}, {payload:?}), got {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn set_snapshot_properties_accepted() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(k, x)| (k.to_string(), x.to_string()))
+                .collect()
+        };
+        let rows: Vec<(&str, &str, Vec<(String, String)>)> = vec![
+            (
+                "test_set_snapshot_properties_pairs/two",
+                "SET SNAPSHOT_PROPERTIES = ('copy.run' = '42', 'owner' = 'it''s me')",
+                pairs(&[("copy.run", "42"), ("owner", "it's me")]),
+            ),
+            (
+                "test_set_snapshot_properties_pairs/semicolon",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1');",
+                pairs(&[("a", "1")]),
+            ),
+            (
+                "test_set_snapshot_properties_equals_is_optional/with",
+                "SET SNAPSHOT_PROPERTIES = ('a' = '1')",
+                pairs(&[("a", "1")]),
+            ),
+            (
+                "test_set_snapshot_properties_equals_is_optional/without",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1')",
+                pairs(&[("a", "1")]),
+            ),
+            (
+                "test_set_snapshot_properties_empty_list_clears/bare",
+                "SET SNAPSHOT_PROPERTIES ()",
+                pairs(&[]),
+            ),
+            (
+                "test_set_snapshot_properties_empty_list_clears/spaced",
+                "SET SNAPSHOT_PROPERTIES = ( )",
+                pairs(&[]),
+            ),
+            (
+                "test_reset_snapshot_properties_clears/upper",
+                "RESET SNAPSHOT_PROPERTIES",
+                pairs(&[]),
+            ),
+            (
+                "test_reset_snapshot_properties_clears/lower",
+                "reset snapshot_properties",
+                pairs(&[]),
+            ),
+            (
+                "test_reset_snapshot_properties_clears/semicolon",
+                "RESET SNAPSHOT_PROPERTIES;",
+                pairs(&[]),
+            ),
+            (
+                "test_set_snapshot_properties_keywords_are_case_insensitive/lower",
+                "set snapshot_properties = ('Key' = 'Value')",
+                pairs(&[("Key", "Value")]),
+            ),
+            (
+                "test_set_snapshot_properties_keywords_are_case_insensitive/mixed",
+                "Set Snapshot_Properties ('a' = '1')",
+                pairs(&[("a", "1")]),
+            ),
+            // Validation belongs to dispatch (`SnapshotProperties::try_new`).
+            (
+                "test_set_snapshot_properties_does_not_validate_keys",
+                "SET SNAPSHOT_PROPERTIES ('operation' = 'x')",
+                pairs(&[("operation", "x")]),
+            ),
+            (
+                "test_set_snapshot_properties_after_leading_comment",
+                "-- c\nSET SNAPSHOT_PROPERTIES ('a' = '1')",
+                pairs(&[("a", "1")]),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            match parse_and_classify(sql) {
+                Ok(StatementKind::SetSnapshotProperties(got)) if got == want => {}
+                other => failures.push(format!("{label}: {sql}: want {want:?}, got {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn set_snapshot_properties_rejected() {
+        let rows = [
+            // non-string literals
+            (
+                "refuses_non_string_literals/bare_dotted_key",
+                "SET SNAPSHOT_PROPERTIES (copy.run = '42')",
+            ),
+            (
+                "refuses_non_string_literals/bare_key",
+                "SET SNAPSHOT_PROPERTIES (copy = '42')",
+            ),
+            (
+                "refuses_non_string_literals/quoted_key",
+                "SET SNAPSHOT_PROPERTIES (\"copy.run\" = '42')",
+            ),
+            (
+                "refuses_non_string_literals/number",
+                "SET SNAPSHOT_PROPERTIES ('a' = 42)",
+            ),
+            (
+                "refuses_non_string_literals/ident",
+                "SET SNAPSHOT_PROPERTIES ('a' = value)",
+            ),
+            (
+                "refuses_non_string_literals/quoted_ident",
+                "SET SNAPSHOT_PROPERTIES ('a' = \"v\")",
+            ),
+            (
+                "refuses_non_string_literals/null",
+                "SET SNAPSHOT_PROPERTIES ('a' = NULL)",
+            ),
+            // malformed lists
+            ("refuses_malformed_lists/none", "SET SNAPSHOT_PROPERTIES"),
+            (
+                "refuses_malformed_lists/equals_only",
+                "SET SNAPSHOT_PROPERTIES =",
+            ),
+            (
+                "refuses_malformed_lists/bare_string",
+                "SET SNAPSHOT_PROPERTIES 'a'",
+            ),
+            (
+                "refuses_malformed_lists/key_only",
+                "SET SNAPSHOT_PROPERTIES ('a')",
+            ),
+            (
+                "refuses_malformed_lists/unclosed",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1'",
+            ),
+            (
+                "refuses_malformed_lists/trailing_comma",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1',)",
+            ),
+            (
+                "refuses_malformed_lists/missing_equals",
+                "SET SNAPSHOT_PROPERTIES ('a' '1')",
+            ),
+            (
+                "refuses_malformed_lists/lone_comma",
+                "SET SNAPSHOT_PROPERTIES (,)",
+            ),
+            // trailing garbage
+            (
+                "refuses_trailing_garbage/word",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1') extra",
+            ),
+            (
+                "refuses_trailing_garbage/empty_word",
+                "SET SNAPSHOT_PROPERTIES () extra",
+            ),
+            (
+                "refuses_trailing_garbage/second_list",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1') ('b' = '2')",
+            ),
+            (
+                "refuses_trailing_garbage/comma_list",
+                "SET SNAPSHOT_PROPERTIES ('a' = '1'), ('b' = '2')",
+            ),
+            // RESET takes no list
+            (
+                "test_reset_snapshot_properties_clears/with_list",
+                "RESET SNAPSHOT_PROPERTIES ('a' = '1')",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql) in rows {
+            if let Ok(kind) = parse_and_classify(sql) {
+                failures.push(format!("{label}: {sql}: accepted as {kind:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn set_write_branch_forms() {
+        let rows: &[(&str, &str, Option<&str>)] = &[
+            (
+                "test_set_write_branch_quoted",
+                "SET WRITE_BRANCH = 'feature_x'",
+                Some("feature_x"),
+            ),
+            (
+                "test_set_write_branch_without_equals",
+                "SET WRITE_BRANCH 'trunk'",
+                Some("trunk"),
+            ),
+            (
+                "test_set_write_branch_default_clears",
+                "SET WRITE_BRANCH = DEFAULT",
+                None,
+            ),
+            (
+                "test_set_write_branch_null_clears",
+                "SET WRITE_BRANCH = NULL",
+                None,
+            ),
+            // The write-branch refusals tell the user to run this form.
+            (
+                "test_reset_write_branch_clears/upper",
+                "RESET WRITE_BRANCH",
+                None,
+            ),
+            (
+                "test_reset_write_branch_clears/lower",
+                "reset write_branch",
+                None,
+            ),
+            (
+                "test_reset_write_branch_clears/semicolon",
+                "RESET WRITE_BRANCH;",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            match parse_and_classify(sql) {
+                Ok(StatementKind::SetWriteBranch(got)) if got.as_deref() == *want => {}
+                other => failures.push(format!("{label}: {sql}: want {want:?}, got {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// (label, sql, text the error must contain, if any)
+    #[test]
+    fn malformed_custom_statements_rejected() {
+        let rows: &[(&str, &str, Option<&str>)] = &[
+            (
+                "test_show_grants_on_four_part_name_errors",
+                "SHOW GRANTS ON a.b.c.d",
+                Some("4 parts"),
+            ),
+            (
+                "test_check_access_four_part_name_errors",
+                "CHECK ACCESS SELECT ON a.b.c.d FOR USER \"alice\"",
+                Some("4 parts"),
+            ),
+            (
+                "test_show_effective_policy_missing_on_errors",
+                "SHOW EFFECTIVE POLICY orders",
+                None,
+            ),
+            ("test_show_tags_missing_table_errors", "SHOW TAGS ON ", None),
+            (
+                "test_show_create_schema_missing_name_errors/bare",
+                "SHOW CREATE SCHEMA",
+                None,
+            ),
+            (
+                "test_show_create_schema_missing_name_errors/spaces",
+                "SHOW CREATE SCHEMA   ",
+                None,
+            ),
+            (
+                "test_reset_write_branch_clears/with_argument",
+                "RESET WRITE_BRANCH dev",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, needle) in rows {
+            match parse_and_classify(sql) {
+                Ok(kind) => failures.push(format!("{label}: {sql}: accepted as {kind:?}")),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let Some(n) = needle {
+                        if !msg.contains(n) {
+                            failures.push(format!("{label}: error lacks {n:?}: {msg}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn show_effective_policy_forms() {
+        let rows: &[(&str, &str, Option<&str>, &str)] = &[
+            (
+                "test_show_effective_policy_self_form",
+                "SHOW EFFECTIVE POLICY ON cat.ns.orders",
+                None,
+                "cat.ns.orders",
+            ),
+            (
+                "test_show_effective_policy_for_user_form",
+                "SHOW EFFECTIVE POLICY FOR USER \"alice\" ON ns.orders",
+                Some("alice"),
+                "ns.orders",
+            ),
+            (
+                "test_show_effective_policy_case_insensitive_and_bare_table",
+                "show effective policy on orders",
+                None,
+                "orders",
+            ),
+            (
+                "test_show_effective_policy_quoted_user",
+                "SHOW EFFECTIVE POLICY FOR USER 'bob' ON \"my ns\".\"my tbl\"",
+                Some("bob"),
+                "\"my ns\".\"my tbl\"",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, user, table) in rows {
+            match parse_and_classify(sql) {
+                Ok(StatementKind::ShowEffectivePolicy(p))
+                    if p.user.as_deref() == *user && p.table == *table => {}
+                other => failures.push(format!(
+                    "{label}: {sql}: want ({user:?}, {table}), got {other:?}"
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn show_effective_grants_user_forms() {
+        let rows: &[(&str, &str, &str)] = &[
+            (
+                "show_effective_grants_parses_with_lowercase_keyword",
+                "show effective grants for user \"alice\"",
+                "alice",
+            ),
+            (
+                "test_show_effective_grants_extracts_user",
+                "SHOW EFFECTIVE GRANTS FOR USER \"alice\"",
+                "alice",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, user) in rows {
+            match parse_and_classify(sql) {
+                Ok(StatementKind::ShowEffectiveGrants(u)) if u == *user => {}
+                other => failures.push(format!("{label}: {sql}: want {user}, got {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn drop_nested_column_forms() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut failures = Vec::new();
+
+        // detect_nested_drop_column on its own.
+        let detect_rows: Vec<(&str, &str, Option<(String, Vec<String>, bool)>)> = vec![
+            (
+                "detect_nested_drop_column_unit/a_b",
+                "ALTER TABLE t DROP COLUMN a.b",
+                Some(("t".to_string(), s(&["a", "b"]), false)),
+            ),
+            (
+                "detect_nested_drop_column_unit/if_exists",
+                "alter table ns.t drop column IF EXISTS a.b.c",
+                Some(("ns.t".to_string(), s(&["a", "b", "c"]), true)),
+            ),
+            (
+                "detect_nested_drop_column_unit/top_level",
+                "ALTER TABLE t DROP COLUMN x",
+                None,
+            ),
+            (
+                "detect_nested_drop_column_unit/add_column",
+                "ALTER TABLE t ADD COLUMN x INT",
+                None,
+            ),
+        ];
+        for (label, sql, want) in detect_rows {
+            let got = detect_nested_drop_column(sql);
+            if got != want {
+                failures.push(format!("{label}: {sql}: want {want:?}, got {got:?}"));
+            }
+        }
+
+        // #336: a dotted DROP COLUMN path routes to the nested-drop handler
+        // instead of sqlparser's `Expected: end of statement, found: .`.
+        let classify_rows: Vec<(&str, &str, &str, Vec<String>, bool)> = vec![
+            (
+                "test_drop_nested_column_classifies_to_dropnestedcolumn",
+                "ALTER TABLE t DROP COLUMN nested.subfield",
+                "t",
+                s(&["nested", "subfield"]),
+                false,
+            ),
+            (
+                "test_drop_nested_column_if_exists",
+                "ALTER TABLE t DROP COLUMN IF EXISTS a.b.c",
+                "t",
+                s(&["a", "b", "c"]),
+                true,
+            ),
+        ];
+        for (label, sql, table, path, if_exists) in classify_rows {
+            match parse_and_classify(sql) {
+                Ok(StatementKind::DropNestedColumn {
+                    table: t,
+                    path: p,
+                    if_exists: e,
+                }) if t == table && p == path && e == if_exists => {}
+                other => failures.push(format!("{label}: {sql}: got {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn strip_prefix_ci_cases() {
+        let rows: &[(&str, &str, &str, Option<&str>)] = &[
+            (
+                "strip_prefix_ci_matches_case_insensitively/lower",
+                "show stats for ns.t",
+                "SHOW STATS FOR ",
+                Some("ns.t"),
+            ),
+            (
+                "strip_prefix_ci_matches_case_insensitively/upper",
+                "SHOW STATS FOR ns.t",
+                "SHOW STATS FOR ",
+                Some("ns.t"),
+            ),
+            (
+                "strip_prefix_ci_matches_case_insensitively/no_match",
+                "SELECT 1",
+                "SHOW STATS FOR ",
+                None,
+            ),
+            // #438
+            // The remainder after the ASCII prefix can contain multi-byte
+            // chars; slicing must land on a char boundary. No panic.
+            (
+                "strip_prefix_ci_does_not_panic_on_non_ascii_remainder",
+                "SHOW STATS FOR ☃ns",
+                "SHOW STATS FOR ",
+                Some("☃ns"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, s, prefix, want) in rows {
+            let got = strip_prefix_ci(s, prefix);
+            if got != *want {
+                failures.push(format!("{label}: want {want:?}, got {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// SET TIME ZONE is a precondition for the coordinator's no-op handling
+    /// (#351b): it must classify as Utility carrying a
+    /// Statement::Set(Set::SetTimeZone { .. }) so the handler can match it
+    /// narrowly. `SET WRITE_BRANCH` must still not be caught here.
+    #[test]
+    fn set_time_zone_forms() {
+        let mut failures = Vec::new();
+        match parse_and_classify("SET TIME ZONE 'UTC'") {
+            Ok(StatementKind::Utility(stmt)) => {
+                if !matches!(
+                    stmt.as_ref(),
+                    sqlparser::ast::Statement::Set(sqlparser::ast::Set::SetTimeZone { .. })
+                ) {
+                    failures.push(format!(
+                        "test_set_time_zone_classifies_as_utility_settimezone: got {stmt:?}"
+                    ));
+                }
+            }
+            other => failures.push(format!(
+                "test_set_time_zone_classifies_as_utility_settimezone: got {other:?}"
+            )),
+        }
+        match parse_and_classify("SET TIME ZONE LOCAL") {
+            Ok(StatementKind::Utility(_)) => {}
+            other => failures.push(format!(
+                "test_set_time_zone_local_classifies_as_utility_settimezone: got {other:?}"
+            )),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[test]
     fn unicode_case_expansion_never_changes_prescan_offsets() {
         for sql in [
@@ -1880,47 +2991,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_select_is_query() {
-        let result = parse_and_classify("SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::Query(_))));
-    }
-
-    // ── SQL-08: prefix pre-scan slices the matched string, not a copy ───
-
-    #[test]
-    fn strip_prefix_ci_matches_case_insensitively() {
-        assert_eq!(
-            strip_prefix_ci("show stats for ns.t", "SHOW STATS FOR "),
-            Some("ns.t")
-        );
-        assert_eq!(
-            strip_prefix_ci("SHOW STATS FOR ns.t", "SHOW STATS FOR "),
-            Some("ns.t")
-        );
-        assert_eq!(strip_prefix_ci("SELECT 1", "SHOW STATS FOR "), None);
-    }
-
-    #[test]
-    fn strip_prefix_ci_does_not_panic_on_non_ascii_remainder() {
-        // The remainder after the ASCII prefix can contain multi-byte chars;
-        // slicing must land on a char boundary (the prefix is ASCII, so its
-        // byte length is always a boundary). No panic.
-        let s = "SHOW STATS FOR ☃ns";
-        assert_eq!(strip_prefix_ci(s, "SHOW STATS FOR "), Some("☃ns"));
-    }
-
-    #[test]
-    fn show_effective_grants_parses_with_lowercase_keyword() {
-        // Previously the match was on the uppercased copy but the slice came
-        // from the original; a lowercase input still classifies correctly now.
-        let result = parse_and_classify("show effective grants for user \"alice\"");
-        assert!(matches!(
-            result,
-            Ok(StatementKind::ShowEffectiveGrants(ref u)) if u == "alice"
-        ));
-    }
-
     // ── SQL-01: deep expression chains rejected with a clean error ──────
 
     #[test]
@@ -1936,107 +3006,6 @@ mod tests {
     }
 
     #[test]
-    fn classifier_accepts_normal_query() {
-        let result = parse_and_classify("SELECT a OR b OR c FROM t WHERE x > 1");
-        assert!(matches!(result, Ok(StatementKind::Query(_))));
-    }
-
-    #[test]
-    fn test_select_with_cte_is_query() {
-        let result = parse_and_classify("WITH cte AS (SELECT 1) SELECT * FROM cte");
-        assert!(matches!(result, Ok(StatementKind::Query(_))));
-    }
-
-    #[test]
-    fn test_ctas() {
-        let result = parse_and_classify("CREATE TABLE foo AS SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::Ctas(_))));
-    }
-
-    #[test]
-    fn test_create_or_replace_table_as_select() {
-        let result = parse_and_classify("CREATE OR REPLACE TABLE foo AS SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::Ctas(_))));
-    }
-
-    #[test]
-    fn test_create_table_without_query_is_create_table() {
-        let result = parse_and_classify("CREATE TABLE foo (id INT)");
-        assert!(matches!(result, Ok(StatementKind::CreateTable(_))));
-    }
-
-    #[test]
-    fn test_create_table_if_not_exists() {
-        let result =
-            parse_and_classify("CREATE TABLE IF NOT EXISTS ns.table (id BIGINT, name VARCHAR)");
-        assert!(matches!(result, Ok(StatementKind::CreateTable(_))));
-    }
-
-    #[test]
-    fn test_insert() {
-        let result = parse_and_classify("INSERT INTO foo SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::Insert(_))));
-    }
-
-    #[test]
-    fn test_delete() {
-        let result = parse_and_classify("DELETE FROM foo WHERE id = 1");
-        assert!(matches!(result, Ok(StatementKind::Delete(_))));
-    }
-
-    #[test]
-    fn classify_update() {
-        let result = parse_and_classify("UPDATE ns.t SET col1 = 1 WHERE id = 5").unwrap();
-        assert!(matches!(result, StatementKind::Update(_)));
-    }
-
-    #[test]
-    fn classify_update_no_where() {
-        let result = parse_and_classify("UPDATE ns.t SET val = val + 1").unwrap();
-        assert!(matches!(result, StatementKind::Update(_)));
-    }
-
-    #[test]
-    fn classify_update_name() {
-        let kind = StatementKind::Update(Box::new(
-            Parser::parse_sql(&GenericDialect {}, "UPDATE t SET x = 1")
-                .unwrap()
-                .remove(0),
-        ));
-        assert_eq!(kind.name(), "update");
-    }
-
-    #[test]
-    fn test_drop_table() {
-        let result = parse_and_classify("DROP TABLE foo");
-        assert!(matches!(result, Ok(StatementKind::Drop(_))));
-    }
-
-    #[test]
-    fn test_drop_table_if_exists() {
-        let result = parse_and_classify("DROP TABLE IF EXISTS foo");
-        assert!(matches!(result, Ok(StatementKind::Drop(_))));
-    }
-
-    #[test]
-    fn test_create_view() {
-        let result = parse_and_classify("CREATE VIEW v AS SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::CreateView(_))));
-    }
-
-    #[test]
-    fn test_drop_view() {
-        let result = parse_and_classify("DROP VIEW v");
-        assert!(matches!(result, Ok(StatementKind::DropView(_))));
-    }
-
-    #[test]
-    fn test_grant_is_grant() {
-        let result = parse_and_classify("GRANT SELECT ON foo TO bar");
-        assert!(matches!(result, Ok(StatementKind::Grant(_))));
-    }
-
-    #[test]
     fn test_grant_masked_with_and_rows_where() {
         let result = parse_and_classify(
             "-- lead comment\n grant select on s.t to role r masked with (a = sha256(a)) rows where b = 1",
@@ -2047,26 +3016,6 @@ mod tests {
         assert_eq!(g.masks[0].column, "a");
         assert_eq!(g.row_filter.as_deref(), Some("b = 1"));
         assert!(parse_and_classify("GRANT SELECT ON s.t TO ROLE r MASKED WITH (a = )").is_err());
-    }
-
-    #[test]
-    fn test_revoke_is_revoke() {
-        let result = parse_and_classify("REVOKE SELECT ON foo FROM bar");
-        assert!(matches!(result, Ok(StatementKind::Revoke(_))));
-    }
-
-    #[test]
-    fn test_show_grants_on_resource() {
-        let result = parse_and_classify("SHOW GRANTS ON my_catalog.my_ns.my_table");
-        assert!(
-            matches!(
-                result,
-                Ok(StatementKind::ShowGrants(
-                    ShowGrantsTarget::OnResource { .. }
-                ))
-            ),
-            "Expected ShowGrants OnResource, got: {result:?}"
-        );
     }
 
     #[test]
@@ -2086,49 +3035,6 @@ mod tests {
     }
 
     #[test]
-    fn test_show_grants_to_role() {
-        let result = parse_and_classify("SHOW GRANTS TO ROLE \"admin\"");
-        assert!(
-            matches!(
-                result,
-                Ok(StatementKind::ShowGrants(
-                    ShowGrantsTarget::ToGrantee { .. }
-                ))
-            ),
-            "Expected ShowGrants ToGrantee, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_show_effective_grants() {
-        let result = parse_and_classify("SHOW EFFECTIVE GRANTS FOR USER \"alice\"");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowEffectiveGrants(_))),
-            "Expected ShowEffectiveGrants, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_show_effective_grants_extracts_user() {
-        let result = parse_and_classify("SHOW EFFECTIVE GRANTS FOR USER \"alice\"").unwrap();
-        if let StatementKind::ShowEffectiveGrants(user) = result {
-            assert_eq!(user, "alice");
-        } else {
-            panic!("Expected ShowEffectiveGrants");
-        }
-    }
-
-    #[test]
-    fn test_check_access() {
-        let result =
-            parse_and_classify("CHECK ACCESS SELECT ON my_catalog.my_ns.orders FOR USER \"alice\"");
-        assert!(
-            matches!(result, Ok(StatementKind::CheckAccess(_))),
-            "Expected CheckAccess, got: {result:?}"
-        );
-    }
-
-    #[test]
     fn test_check_access_extracts_params() {
         let result =
             parse_and_classify("CHECK ACCESS SELECT ON cat.ns.tbl FOR USER \"bob\"").unwrap();
@@ -2141,216 +3047,6 @@ mod tests {
         } else {
             panic!("Expected CheckAccess");
         }
-    }
-
-    // ── SHOW EFFECTIVE POLICY ───────────────────────────────────────────
-
-    #[test]
-    fn test_show_effective_policy_self_form() {
-        let result = parse_and_classify("SHOW EFFECTIVE POLICY ON cat.ns.orders").unwrap();
-        match result {
-            StatementKind::ShowEffectivePolicy(p) => {
-                assert_eq!(p.user, None, "self form has no explicit user");
-                assert_eq!(p.table, "cat.ns.orders");
-            }
-            other => panic!("Expected ShowEffectivePolicy, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_effective_policy_for_user_form() {
-        let result =
-            parse_and_classify("SHOW EFFECTIVE POLICY FOR USER \"alice\" ON ns.orders").unwrap();
-        match result {
-            StatementKind::ShowEffectivePolicy(p) => {
-                assert_eq!(p.user.as_deref(), Some("alice"));
-                assert_eq!(p.table, "ns.orders");
-            }
-            other => panic!("Expected ShowEffectivePolicy, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_effective_policy_case_insensitive_and_bare_table() {
-        let result = parse_and_classify("show effective policy on orders").unwrap();
-        match result {
-            StatementKind::ShowEffectivePolicy(p) => {
-                assert_eq!(p.user, None);
-                assert_eq!(p.table, "orders");
-            }
-            other => panic!("Expected ShowEffectivePolicy, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_effective_policy_quoted_user() {
-        let result =
-            parse_and_classify("SHOW EFFECTIVE POLICY FOR USER 'bob' ON \"my ns\".\"my tbl\"")
-                .unwrap();
-        match result {
-            StatementKind::ShowEffectivePolicy(p) => {
-                assert_eq!(p.user.as_deref(), Some("bob"));
-                assert_eq!(p.table, "\"my ns\".\"my tbl\"");
-            }
-            other => panic!("Expected ShowEffectivePolicy, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_effective_policy_missing_on_errors() {
-        let result = parse_and_classify("SHOW EFFECTIVE POLICY orders");
-        assert!(result.is_err(), "missing ON should be rejected");
-    }
-
-    #[test]
-    fn test_show_effective_policy_name() {
-        let kind = StatementKind::ShowEffectivePolicy(ShowEffectivePolicyParams {
-            user: None,
-            table: "t".to_string(),
-        });
-        assert_eq!(kind.name(), "showeffectivepolicy");
-    }
-
-    // ── SHOW TAGS ────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_show_tags_dotted_name() {
-        let result = parse_and_classify("SHOW TAGS ON cat.ns.customers").unwrap();
-        match result {
-            StatementKind::ShowTags(table) => assert_eq!(table, "cat.ns.customers"),
-            other => panic!("Expected ShowTags, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_tags_case_insensitive() {
-        let result = parse_and_classify("show tags on orders").unwrap();
-        assert!(matches!(result, StatementKind::ShowTags(ref t) if t == "orders"));
-    }
-
-    #[test]
-    fn test_show_tags_quoted_name() {
-        let result = parse_and_classify("SHOW TAGS ON \"my ns\".\"my tbl\"").unwrap();
-        match result {
-            StatementKind::ShowTags(table) => assert_eq!(table, "\"my ns\".\"my tbl\""),
-            other => panic!("Expected ShowTags, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_tags_missing_table_errors() {
-        let result = parse_and_classify("SHOW TAGS ON ");
-        assert!(result.is_err(), "missing table should be rejected");
-    }
-
-    #[test]
-    fn test_show_tags_name() {
-        let kind = StatementKind::ShowTags("t".to_string());
-        assert_eq!(kind.name(), "showtags");
-    }
-
-    #[test]
-    fn test_grant_name() {
-        let stmt = Parser::parse_sql(&GenericDialect {}, "GRANT SELECT ON foo TO bar")
-            .unwrap()
-            .remove(0);
-        let kind = StatementKind::Grant(Box::new(stmt));
-        assert_eq!(kind.name(), "grant");
-    }
-
-    #[test]
-    fn test_revoke_name() {
-        let stmt = Parser::parse_sql(&GenericDialect {}, "REVOKE SELECT ON foo FROM bar")
-            .unwrap()
-            .remove(0);
-        let kind = StatementKind::Revoke(Box::new(stmt));
-        assert_eq!(kind.name(), "revoke");
-    }
-
-    #[test]
-    fn test_show_grants_name() {
-        let kind = StatementKind::ShowGrants(ShowGrantsTarget::OnResource {
-            catalog: None,
-            namespace: None,
-            table: None,
-        });
-        assert_eq!(kind.name(), "showgrants");
-    }
-
-    #[test]
-    fn test_show_effective_grants_name() {
-        let kind = StatementKind::ShowEffectiveGrants("alice".to_string());
-        assert_eq!(kind.name(), "showeffectivegrants");
-    }
-
-    #[test]
-    fn test_check_access_name() {
-        let kind = StatementKind::CheckAccess(CheckAccessParams {
-            privilege: "SELECT".to_string(),
-            catalog: None,
-            namespace: None,
-            table: None,
-            user: "alice".to_string(),
-        });
-        assert_eq!(kind.name(), "checkaccess");
-    }
-
-    #[test]
-    fn test_show_grants_on_four_part_name_errors() {
-        let result = parse_and_classify("SHOW GRANTS ON a.b.c.d");
-        assert!(result.is_err(), "4-part resource name should be rejected");
-        let err = format!("{}", result.unwrap_err());
-        assert!(
-            err.contains("4 parts"),
-            "Error should mention part count, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_check_access_four_part_name_errors() {
-        let result = parse_and_classify("CHECK ACCESS SELECT ON a.b.c.d FOR USER \"alice\"");
-        assert!(result.is_err(), "4-part resource name should be rejected");
-        let err = format!("{}", result.unwrap_err());
-        assert!(
-            err.contains("4 parts"),
-            "Error should mention part count, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_explain_is_utility() {
-        let result = parse_and_classify("EXPLAIN SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::Utility(_))));
-    }
-
-    #[test]
-    fn test_set_is_utility() {
-        let result = parse_and_classify("SET search_path = public");
-        assert!(matches!(result, Ok(StatementKind::Utility(_))));
-    }
-
-    #[test]
-    fn test_show_catalogs() {
-        let result = parse_and_classify("SHOW CATALOGS");
-        assert!(matches!(result, Ok(StatementKind::ShowCatalogs)));
-    }
-
-    #[test]
-    fn test_show_schemas() {
-        let result = parse_and_classify("SHOW SCHEMAS");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowSchemas(_))),
-            "Expected ShowSchemas, got: {result:?}",
-        );
-    }
-
-    #[test]
-    fn test_show_tables() {
-        let result = parse_and_classify("SHOW TABLES");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowTables(_))),
-            "Expected ShowTables, got: {result:?}",
-        );
     }
 
     #[test]
@@ -2372,133 +3068,7 @@ mod tests {
         assert_eq!(StatementKind::ShowViews(String::new()).name(), "showviews");
     }
 
-    #[test]
-    fn test_merge() {
-        let result = parse_and_classify(
-            "MERGE INTO target USING source ON target.id = source.id \
-             WHEN MATCHED THEN UPDATE SET target.val = source.val",
-        );
-        assert!(matches!(result, Ok(StatementKind::Merge(_))));
-    }
-
-    #[test]
-    fn test_alter_table_rename_is_rename() {
-        let result = parse_and_classify("ALTER TABLE foo RENAME TO bar");
-        assert!(matches!(result, Ok(StatementKind::Rename(_))));
-    }
-
-    #[test]
-    fn test_alter_table_add_column_is_alter_schema() {
-        let result = parse_and_classify("ALTER TABLE foo ADD COLUMN bar INT");
-        assert!(matches!(result, Ok(StatementKind::AlterSchema(_))));
-    }
-
-    #[test]
-    fn test_alter_table_rename_column_is_alter_schema() {
-        let result = parse_and_classify("ALTER TABLE foo RENAME COLUMN old_col TO new_col");
-        assert!(
-            matches!(result, Ok(StatementKind::AlterSchema(_))),
-            "RENAME COLUMN should route to AlterSchema, not Rename: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_alter_table_drop_column_is_alter_schema() {
-        let result = parse_and_classify("ALTER TABLE foo DROP COLUMN bar");
-        assert!(matches!(result, Ok(StatementKind::AlterSchema(_))));
-    }
-
-    #[test]
-    fn test_alter_table_alter_column_set_not_null() {
-        let result = parse_and_classify("ALTER TABLE foo ALTER COLUMN bar SET NOT NULL");
-        assert!(matches!(result, Ok(StatementKind::AlterSchema(_))));
-    }
-
-    #[test]
-    fn test_alter_table_alter_column_drop_not_null() {
-        let result = parse_and_classify("ALTER TABLE foo ALTER COLUMN bar DROP NOT NULL");
-        assert!(matches!(result, Ok(StatementKind::AlterSchema(_))));
-    }
-
-    #[test]
-    fn test_alter_table_alter_column_set_data_type() {
-        let result = parse_and_classify("ALTER TABLE foo ALTER COLUMN bar SET DATA TYPE BIGINT");
-        assert!(matches!(result, Ok(StatementKind::AlterSchema(_))));
-    }
-
-    #[test]
-    fn test_alter_schema_name() {
-        let kind = parse_and_classify("ALTER TABLE foo ADD COLUMN bar INT").unwrap();
-        assert_eq!(kind.name(), "alterschema");
-    }
-
-    #[test]
-    fn test_create_schema() {
-        let result = parse_and_classify("CREATE SCHEMA my_schema");
-        assert!(matches!(result, Ok(StatementKind::CreateSchema(_))));
-    }
-
-    #[test]
-    fn test_create_schema_if_not_exists() {
-        let result = parse_and_classify("CREATE SCHEMA IF NOT EXISTS my_schema");
-        assert!(matches!(result, Ok(StatementKind::CreateSchema(_))));
-    }
-
-    #[test]
-    fn test_drop_schema() {
-        let result = parse_and_classify("DROP SCHEMA my_schema");
-        assert!(matches!(result, Ok(StatementKind::DropSchema(_))));
-    }
-
-    #[test]
-    fn test_drop_schema_if_exists() {
-        let result = parse_and_classify("DROP SCHEMA IF EXISTS my_schema");
-        assert!(matches!(result, Ok(StatementKind::DropSchema(_))));
-    }
-
-    #[test]
-    fn test_show_databases_is_show_catalogs() {
-        let result = parse_and_classify("SHOW DATABASES");
-        assert!(matches!(result, Ok(StatementKind::ShowCatalogs)));
-    }
-
     // ── Transaction stub tests ─────────────────────────────────────────────
-
-    #[test]
-    fn test_begin_is_begin() {
-        let result = parse_and_classify("BEGIN");
-        assert!(
-            matches!(result, Ok(StatementKind::Begin)),
-            "Expected Begin, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_start_transaction_is_begin() {
-        let result = parse_and_classify("START TRANSACTION");
-        assert!(
-            matches!(result, Ok(StatementKind::Begin)),
-            "Expected Begin, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_commit_is_commit() {
-        let result = parse_and_classify("COMMIT");
-        assert!(
-            matches!(result, Ok(StatementKind::Commit)),
-            "Expected Commit, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_rollback_is_rollback() {
-        let result = parse_and_classify("ROLLBACK");
-        assert!(
-            matches!(result, Ok(StatementKind::Rollback)),
-            "Expected Rollback, got: {result:?}"
-        );
-    }
 
     #[test]
     fn jdbc_start_transaction_classifies_through_the_trino_front_door() {
@@ -2513,20 +3083,6 @@ mod tests {
                 .expect("normalize");
             let kind = crate::classify_normalized(normalized).expect("classify");
             assert!(matches!(kind, StatementKind::Begin), "{sql}: {kind:?}");
-        }
-    }
-
-    #[test]
-    fn set_transaction_is_transaction_control() {
-        for sql in [
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-            "SET TRANSACTION READ ONLY",
-        ] {
-            let kind = parse_and_classify(sql).expect(sql);
-            assert!(
-                matches!(kind, StatementKind::SetTransaction),
-                "{sql}: {kind:?}"
-            );
         }
     }
 
@@ -2597,89 +3153,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_begin_name() {
-        assert_eq!(StatementKind::Begin.name(), "begin");
-    }
-
-    #[test]
-    fn test_commit_name() {
-        assert_eq!(StatementKind::Commit.name(), "commit");
-    }
-
-    #[test]
-    fn test_rollback_name() {
-        assert_eq!(StatementKind::Rollback.name(), "rollback");
-    }
-
-    #[test]
-    fn test_empty_sql_is_error() {
-        let result = parse_and_classify("");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_invalid_sql_is_error() {
-        let result = parse_and_classify("NOT VALID SQL AT ALL %%$#@");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_explain_analyze_is_utility() {
-        let result = parse_and_classify("EXPLAIN ANALYZE SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::Utility(_))));
-    }
-
-    #[test]
-    fn test_explain_full_is_explain_full() {
-        let result = parse_and_classify("EXPLAIN FULL SELECT 1");
-        assert!(
-            matches!(result, Ok(StatementKind::ExplainFull(_))),
-            "Expected ExplainFull, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_explain_full_lowercase() {
-        let result = parse_and_classify("explain full SELECT 1");
-        assert!(matches!(result, Ok(StatementKind::ExplainFull(_))));
-    }
-
-    #[test]
-    fn test_explain_full_extracts_inner_sql() {
-        let result = parse_and_classify("EXPLAIN FULL SELECT 1 AS n").unwrap();
-        if let StatementKind::ExplainFull(inner) = result {
-            assert_eq!(inner, "SELECT 1 AS n");
-        } else {
-            panic!("Expected ExplainFull");
-        }
-    }
-
-    #[test]
-    fn test_explain_full_name() {
-        let kind = StatementKind::ExplainFull("SELECT 1".to_string());
-        assert_eq!(kind.name(), "explain_full");
-    }
-
     // ── USE / ShowCreateTable / Truncate / Call tests ──────────────────────
-
-    #[test]
-    fn test_use_catalog_schema() {
-        let result = parse_and_classify("USE my_catalog.my_schema");
-        assert!(
-            matches!(result, Ok(StatementKind::Use(_))),
-            "Expected Use, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_use_schema_only() {
-        let result = parse_and_classify("USE my_schema");
-        assert!(
-            matches!(result, Ok(StatementKind::Use(_))),
-            "Expected Use, got: {result:?}"
-        );
-    }
 
     /// #910: `USE CATALOG finance` names a catalog. It used to be a syntax
     /// error (the Generic dialect has no such form), so a session could not
@@ -2718,89 +3192,6 @@ mod tests {
             );
         }
         assert!(parse_and_classify("USE CATALOG finance extra").is_err());
-    }
-
-    #[test]
-    fn test_use_name() {
-        let kind = StatementKind::Use("catalog.schema".to_string());
-        assert_eq!(kind.name(), "use");
-    }
-
-    #[test]
-    fn test_show_create_table() {
-        let result = parse_and_classify("SHOW CREATE TABLE my_schema.my_table");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowCreateTable(_))),
-            "Expected ShowCreateTable, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_show_create_table_name() {
-        let stmt = Parser::parse_sql(&GenericDialect {}, "SHOW CREATE TABLE foo")
-            .unwrap()
-            .remove(0);
-        let kind = StatementKind::ShowCreateTable(Box::new(stmt));
-        assert_eq!(kind.name(), "showcreatetable");
-    }
-
-    #[test]
-    fn test_show_create_schema_bare() {
-        // sqlparser rejects SHOW CREATE SCHEMA at parse time, so the prefix
-        // detection must intercept it and carry the raw schema name. (#351a)
-        let result = parse_and_classify("SHOW CREATE SCHEMA my_schema").unwrap();
-        match result {
-            StatementKind::ShowCreateSchema(name) => assert_eq!(name, "my_schema"),
-            other => panic!("Expected ShowCreateSchema, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_create_schema_qualified_and_trailing_semicolon() {
-        let result = parse_and_classify("show create schema iceberg.tpch_demo;").unwrap();
-        match result {
-            StatementKind::ShowCreateSchema(name) => assert_eq!(name, "iceberg.tpch_demo"),
-            other => panic!("Expected ShowCreateSchema, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_show_create_schema_missing_name_errors() {
-        assert!(parse_and_classify("SHOW CREATE SCHEMA").is_err());
-        assert!(parse_and_classify("SHOW CREATE SCHEMA   ").is_err());
-    }
-
-    #[test]
-    fn test_analyze_bare_table() {
-        let result = parse_and_classify("ANALYZE t").unwrap();
-        match result {
-            StatementKind::Analyze(table) => assert_eq!(table, "t"),
-            other => panic!("Expected Analyze, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_set_properties_classifies_as_alter_table_props() {
-        // Trino's bare `SET PROPERTIES k = v` must be rewritten to
-        // `SET TBLPROPERTIES (k = v)` and classified as AlterTableProps (#338).
-        let result =
-            parse_and_classify("ALTER TABLE nation SET PROPERTIES format_version = 2").unwrap();
-        assert!(
-            matches!(result, StatementKind::AlterTableProps(_)),
-            "Expected AlterTableProps, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_set_properties_multiple_pairs() {
-        let result = parse_and_classify(
-            "ALTER TABLE ns.t SET PROPERTIES format_version = 2, commit.retry.num-retries = 4",
-        )
-        .unwrap();
-        assert!(
-            matches!(result, StatementKind::AlterTableProps(_)),
-            "Expected AlterTableProps, got: {result:?}"
-        );
     }
 
     #[test]
@@ -2886,154 +3277,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_properties_dotted_hyphenated_key() {
-        // Dotted + hyphenated Iceberg property names must be quoted so they
-        // parse; the whole statement classifies as AlterTableProps (#338).
-        let result =
-            parse_and_classify("ALTER TABLE t SET PROPERTIES \"write.format.default\" = 'PARQUET'")
-                .unwrap();
-        assert!(
-            matches!(result, StatementKind::AlterTableProps(_)),
-            "Expected AlterTableProps, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_analyze_schema_qualified() {
-        let result = parse_and_classify("ANALYZE myschema.orders").unwrap();
-        match result {
-            StatementKind::Analyze(table) => assert_eq!(table, "myschema.orders"),
-            other => panic!("Expected Analyze, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_analyze_catalog_qualified_with_properties() {
-        // sqlparser cannot parse the trailing WITH (...); the pre-scan must.
-        let result =
-            parse_and_classify("ANALYZE iceberg.default.t WITH (partitioning = ARRAY['x'])")
-                .unwrap();
-        match result {
-            StatementKind::Analyze(table) => assert_eq!(table, "iceberg.default.t"),
-            other => panic!("Expected Analyze, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_analyze_table_keyword_stripped() {
-        let result = parse_and_classify("ANALYZE TABLE cat.sch.tbl").unwrap();
-        match result {
-            StatementKind::Analyze(table) => assert_eq!(table, "cat.sch.tbl"),
-            other => panic!("Expected Analyze, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_analyze_name_label() {
-        let kind = StatementKind::Analyze("t".to_string());
-        assert_eq!(kind.name(), "analyze");
-    }
-
-    #[test]
-    fn test_truncate_table() {
-        let result = parse_and_classify("TRUNCATE TABLE my_schema.my_table");
-        assert!(
-            matches!(result, Ok(StatementKind::Truncate(_))),
-            "Expected Truncate, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_truncate_table_name_extracted() {
-        let result = parse_and_classify("TRUNCATE TABLE orders").unwrap();
-        if let StatementKind::Truncate(name) = result {
-            assert_eq!(name, "orders");
-        } else {
-            panic!("Expected Truncate");
-        }
-    }
-
-    #[test]
-    fn test_truncate_name() {
-        let kind = StatementKind::Truncate("orders".to_string());
-        assert_eq!(kind.name(), "truncate");
-    }
-
-    #[test]
-    fn test_call_is_call() {
-        let result = parse_and_classify("CALL my_procedure()");
-        assert!(
-            matches!(result, Ok(StatementKind::Call(_))),
-            "Expected Call, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_call_name() {
-        let stmt = Parser::parse_sql(&GenericDialect {}, "CALL foo()")
-            .unwrap()
-            .remove(0);
-        let kind = StatementKind::Call(Box::new(stmt));
-        assert_eq!(kind.name(), "call");
-    }
-
-    #[test]
-    fn test_call_system_rewrite_data_files_is_procedure() {
-        let result = parse_and_classify("CALL system.rewrite_data_files(table => 'ns.t')");
-        assert!(
-            matches!(result, Ok(StatementKind::Procedure(_))),
-            "Expected Procedure, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_call_system_unknown_is_plain_call() {
-        let result = parse_and_classify("CALL system.unknown_proc(table => 'ns.t')");
-        assert!(
-            matches!(result, Ok(StatementKind::Call(_))),
-            "Expected Call (unknown system.*), got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_procedure_name() {
-        use crate::procedures::{ProcedureCall, TableRef};
-        let kind = StatementKind::Procedure(Box::new(ProcedureCall::RewriteManifests {
-            table: TableRef::parse("ns.t").unwrap(),
-        }));
-        assert_eq!(kind.name(), "procedure");
-    }
-
-    #[test]
-    fn test_create_or_replace_view_is_create_view() {
-        let result = parse_and_classify("CREATE OR REPLACE VIEW v AS SELECT 1");
-        assert!(
-            matches!(result, Ok(StatementKind::CreateView(_))),
-            "Expected CreateView for CREATE OR REPLACE VIEW, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_alter_table_set_tblproperties_is_alter_table_props() {
-        let result = parse_and_classify(
-            "ALTER TABLE my_table SET TBLPROPERTIES ('write.format.default' = 'parquet')",
-        );
-        assert!(
-            matches!(result, Ok(StatementKind::AlterTableProps(_))),
-            "Expected AlterTableProps for SET TBLPROPERTIES, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn set_tags_classifies_as_set_tags() {
-        let result = parse_and_classify("ALTER TABLE t SET TAGS (email = ('PII'))");
-        assert!(
-            matches!(result, Ok(StatementKind::SetTags(_))),
-            "expected SetTags, got: {result:?}"
-        );
-    }
-
-    #[test]
     fn object_tag_forms_classify_as_set_object_tags() {
         use crate::metadata::UpdateType;
         for (sql, update) in [
@@ -3062,181 +3305,6 @@ mod tests {
             Ok(StatementKind::SetObjectTags(_))
         ));
         assert!(parse_and_classify("ALTER TABLE t SET TAGS ('k' = 'v', email = ('pii'))").is_err());
-    }
-
-    #[test]
-    fn modify_column_set_tag_classifies_as_set_tags() {
-        let result = parse_and_classify("ALTER TABLE t MODIFY COLUMN email SET TAG PII = 'true'");
-        assert!(matches!(result, Ok(StatementKind::SetTags(_))));
-    }
-
-    #[test]
-    fn databricks_column_tag_forms_classify_as_set_tags() {
-        for sql in [
-            "ALTER TABLE t ALTER COLUMN email SET TAGS ('lt_uc' = 'v')",
-            "ALTER TABLE t ALTER COLUMN email SET TAGS ('lt_uc')",
-            "ALTER TABLE t ALTER COLUMN email UNSET TAGS ('lt_uc')",
-        ] {
-            let result = parse_and_classify(sql);
-            assert!(
-                matches!(result, Ok(StatementKind::SetTags(_))),
-                "expected SetTags for {sql}, got: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn create_tag_still_classifies_as_refddl() {
-        // Guard: Iceberg snapshot CREATE TAG must not be stolen.
-        let result = parse_and_classify("ALTER TABLE t CREATE TAG v1");
-        assert!(matches!(result, Ok(StatementKind::RefDdl(_))));
-    }
-
-    #[test]
-    fn test_alter_table_props_name() {
-        let stmt = Parser::parse_sql(
-            &GenericDialect {},
-            "ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')",
-        )
-        .unwrap()
-        .remove(0);
-        let kind = StatementKind::AlterTableProps(Box::new(stmt));
-        assert_eq!(kind.name(), "altertableprops");
-    }
-
-    // ── COMMENT ON tests ──────────────────────────────────────────────────────
-
-    #[test]
-    fn test_comment_on_table() {
-        let result = parse_and_classify("COMMENT ON TABLE my_schema.my_table IS 'A description'");
-        assert!(
-            matches!(result, Ok(StatementKind::Comment(_))),
-            "Expected Comment, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_comment_on_column() {
-        let result = parse_and_classify("COMMENT ON COLUMN my_table.my_col IS 'Col description'");
-        assert!(
-            matches!(result, Ok(StatementKind::Comment(_))),
-            "Expected Comment, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_comment_on_table_null() {
-        // IS NULL removes an existing comment
-        let result = parse_and_classify("COMMENT ON TABLE my_table IS NULL");
-        assert!(
-            matches!(result, Ok(StatementKind::Comment(_))),
-            "Expected Comment, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_comment_name() {
-        let stmt = Parser::parse_sql(&GenericDialect {}, "COMMENT ON TABLE t IS 'desc'")
-            .unwrap()
-            .remove(0);
-        let kind = StatementKind::Comment(Box::new(stmt));
-        assert_eq!(kind.name(), "comment");
-    }
-
-    // ── SHOW STATS FOR tests ──────────────────────────────────────────────────
-
-    #[test]
-    fn test_show_stats_for() {
-        let result = parse_and_classify("SHOW STATS FOR orders");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowStats(_))),
-            "Expected ShowStats, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_show_stats_for_qualified() {
-        let result = parse_and_classify("SHOW STATS FOR my_schema.orders");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowStats(_))),
-            "Expected ShowStats, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_show_stats_extracts_table_name() {
-        let result = parse_and_classify("SHOW STATS FOR orders").unwrap();
-        if let StatementKind::ShowStats(name) = result {
-            assert_eq!(name, "orders");
-        } else {
-            panic!("Expected ShowStats");
-        }
-    }
-
-    #[test]
-    fn test_show_stats_name() {
-        let kind = StatementKind::ShowStats("orders".to_string());
-        assert_eq!(kind.name(), "showstats");
-    }
-
-    #[test]
-    fn test_show_stats_case_insensitive() {
-        let result = parse_and_classify("show stats for orders");
-        assert!(
-            matches!(result, Ok(StatementKind::ShowStats(_))),
-            "Expected ShowStats, got: {result:?}"
-        );
-    }
-
-    // ── Branch/Tag DDL tests ──────────────────────────────────────────────
-
-    #[test]
-    fn test_create_branch_classified_as_ref_ddl() {
-        let kind = parse_and_classify("ALTER TABLE t CREATE BRANCH feature_x").unwrap();
-        match kind {
-            StatementKind::RefDdl(b) => match *b {
-                RefDdl::CreateBranch { name, .. } => assert_eq!(name, "feature_x"),
-                other => panic!("expected CreateBranch, got {other:?}"),
-            },
-            other => panic!("expected RefDdl, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_create_tag_classified_as_ref_ddl() {
-        let kind = parse_and_classify("ALTER TABLE t CREATE TAG v1").unwrap();
-        assert!(matches!(kind, StatementKind::RefDdl(_)));
-    }
-
-    #[test]
-    fn test_drop_branch_classified_as_ref_ddl() {
-        let kind = parse_and_classify("ALTER TABLE t DROP BRANCH stale").unwrap();
-        assert!(matches!(kind, StatementKind::RefDdl(_)));
-    }
-
-    #[test]
-    fn test_drop_tag_if_exists_classified_as_ref_ddl() {
-        let kind = parse_and_classify("ALTER TABLE t DROP TAG v1 IF EXISTS").unwrap();
-        assert!(matches!(kind, StatementKind::RefDdl(_)));
-    }
-
-    #[test]
-    fn test_drop_nested_column_classifies_to_dropnestedcolumn() {
-        // #336: a dotted DROP COLUMN path routes to the nested-drop handler
-        // instead of sqlparser's `Expected: end of statement, found: .`.
-        let kind = parse_and_classify("ALTER TABLE t DROP COLUMN nested.subfield").unwrap();
-        match kind {
-            StatementKind::DropNestedColumn {
-                table,
-                path,
-                if_exists,
-            } => {
-                assert_eq!(table, "t");
-                assert_eq!(path, vec!["nested".to_string(), "subfield".to_string()]);
-                assert!(!if_exists);
-            }
-            other => panic!("expected DropNestedColumn, got: {other:?}"),
-        }
     }
 
     #[test]
@@ -3274,152 +3342,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_drop_nested_column_if_exists() {
-        let kind = parse_and_classify("ALTER TABLE t DROP COLUMN IF EXISTS a.b.c").unwrap();
-        match kind {
-            StatementKind::DropNestedColumn {
-                table,
-                path,
-                if_exists,
-            } => {
-                assert_eq!(table, "t");
-                assert_eq!(
-                    path,
-                    vec!["a".to_string(), "b".to_string(), "c".to_string()]
-                );
-                assert!(if_exists);
-            }
-            other => panic!("expected DropNestedColumn, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_drop_top_level_column_still_alter_schema() {
-        // Regression: the nested-drop pre-scan must not steal a plain
-        // (non-dotted) DROP COLUMN, which sqlparser parses natively.
-        let kind = parse_and_classify("ALTER TABLE t DROP COLUMN x").unwrap();
-        assert!(
-            matches!(kind, StatementKind::AlterSchema(_)),
-            "got: {kind:?}"
-        );
-    }
-
-    #[test]
-    fn detect_nested_drop_column_unit() {
-        assert_eq!(
-            detect_nested_drop_column("ALTER TABLE t DROP COLUMN a.b"),
-            Some((
-                "t".to_string(),
-                vec!["a".to_string(), "b".to_string()],
-                false
-            ))
-        );
-        assert_eq!(
-            detect_nested_drop_column("alter table ns.t drop column IF EXISTS a.b.c"),
-            Some((
-                "ns.t".to_string(),
-                vec!["a".to_string(), "b".to_string(), "c".to_string()],
-                true
-            ))
-        );
-        assert_eq!(
-            detect_nested_drop_column("ALTER TABLE t DROP COLUMN x"),
-            None
-        );
-        assert_eq!(
-            detect_nested_drop_column("ALTER TABLE t ADD COLUMN x INT"),
-            None
-        );
-    }
-
-    #[test]
-    fn test_ref_ddl_name() {
-        let kind = parse_and_classify("ALTER TABLE t CREATE BRANCH b").unwrap();
-        assert_eq!(kind.name(), "refddl");
-    }
-
-    #[test]
-    fn test_set_time_zone_classifies_as_utility_settimezone() {
-        // Precondition for the coordinator's SET TIME ZONE no-op handling
-        // (#351b): the statement must classify as Utility carrying a
-        // Statement::Set(Set::SetTimeZone { .. }) so the handler can match it
-        // narrowly and accept it. `SET WRITE_BRANCH` must still not be caught
-        // here (it has its own dedicated kind).
-        let kind = parse_and_classify("SET TIME ZONE 'UTC'").unwrap();
-        match kind {
-            StatementKind::Utility(stmt) => assert!(
-                matches!(
-                    stmt.as_ref(),
-                    sqlparser::ast::Statement::Set(sqlparser::ast::Set::SetTimeZone { .. })
-                ),
-                "expected Set(SetTimeZone), got: {stmt:?}"
-            ),
-            other => panic!("expected Utility(SetTimeZone), got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_set_time_zone_local_classifies_as_utility_settimezone() {
-        let kind = parse_and_classify("SET TIME ZONE LOCAL").unwrap();
-        assert!(matches!(kind, StatementKind::Utility(_)));
-    }
-
-    // ── SET WRITE_BRANCH tests ────────────────────────────────────────────
-
-    #[test]
-    fn test_set_write_branch_quoted() {
-        let kind = parse_and_classify("SET WRITE_BRANCH = 'feature_x'").unwrap();
-        match kind {
-            StatementKind::SetWriteBranch(Some(name)) => assert_eq!(name, "feature_x"),
-            other => panic!("expected SetWriteBranch, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_set_write_branch_without_equals() {
-        let kind = parse_and_classify("SET WRITE_BRANCH 'trunk'").unwrap();
-        match kind {
-            StatementKind::SetWriteBranch(Some(name)) => assert_eq!(name, "trunk"),
-            other => panic!("expected SetWriteBranch, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_set_write_branch_default_clears() {
-        let kind = parse_and_classify("SET WRITE_BRANCH = DEFAULT").unwrap();
-        assert!(matches!(kind, StatementKind::SetWriteBranch(None)));
-    }
-
-    #[test]
-    fn test_set_write_branch_null_clears() {
-        let kind = parse_and_classify("SET WRITE_BRANCH = NULL").unwrap();
-        assert!(matches!(kind, StatementKind::SetWriteBranch(None)));
-    }
-
-    #[test]
-    fn test_reset_write_branch_clears() {
-        // The write-branch refusals tell the user to run this form.
-        for sql in [
-            "RESET WRITE_BRANCH",
-            "reset write_branch",
-            "RESET WRITE_BRANCH;",
-        ] {
-            let kind = parse_and_classify(sql).unwrap();
-            assert!(
-                matches!(kind, StatementKind::SetWriteBranch(None)),
-                "{sql}: {kind:?}"
-            );
-        }
-        assert!(parse_and_classify("RESET WRITE_BRANCH dev").is_err());
-    }
-
-    #[test]
-    fn test_set_write_branch_name() {
-        let kind = parse_and_classify("SET WRITE_BRANCH = 'x'").unwrap();
-        assert_eq!(kind.name(), "setwritebranch");
-    }
-
     // ── SET SNAPSHOT_PROPERTIES tests ─────────────────────────────────────
 
     fn snapshot_pairs(sql: &str) -> Vec<(String, String)> {
@@ -3427,110 +3349,6 @@ mod tests {
             Ok(StatementKind::SetSnapshotProperties(pairs)) => pairs,
             other => panic!("{sql}: expected SetSnapshotProperties, got: {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_pairs() {
-        assert_eq!(
-            snapshot_pairs("SET SNAPSHOT_PROPERTIES = ('copy.run' = '42', 'owner' = 'it''s me')"),
-            vec![
-                ("copy.run".to_string(), "42".to_string()),
-                ("owner".to_string(), "it's me".to_string()),
-            ]
-        );
-        assert_eq!(
-            snapshot_pairs("SET SNAPSHOT_PROPERTIES ('a' = '1');"),
-            vec![("a".to_string(), "1".to_string())]
-        );
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_equals_is_optional() {
-        let with = snapshot_pairs("SET SNAPSHOT_PROPERTIES = ('a' = '1')");
-        let without = snapshot_pairs("SET SNAPSHOT_PROPERTIES ('a' = '1')");
-        assert_eq!(with, without);
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_empty_list_clears() {
-        assert!(snapshot_pairs("SET SNAPSHOT_PROPERTIES ()").is_empty());
-        assert!(snapshot_pairs("SET SNAPSHOT_PROPERTIES = ( )").is_empty());
-    }
-
-    #[test]
-    fn test_reset_snapshot_properties_clears() {
-        for sql in [
-            "RESET SNAPSHOT_PROPERTIES",
-            "reset snapshot_properties",
-            "RESET SNAPSHOT_PROPERTIES;",
-        ] {
-            assert!(snapshot_pairs(sql).is_empty(), "{sql}");
-        }
-        assert!(parse_and_classify("RESET SNAPSHOT_PROPERTIES ('a' = '1')").is_err());
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_keywords_are_case_insensitive() {
-        assert_eq!(
-            snapshot_pairs("set snapshot_properties = ('Key' = 'Value')"),
-            vec![("Key".to_string(), "Value".to_string())]
-        );
-        assert_eq!(
-            snapshot_pairs("Set Snapshot_Properties ('a' = '1')"),
-            vec![("a".to_string(), "1".to_string())]
-        );
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_refuses_non_string_literals() {
-        for sql in [
-            "SET SNAPSHOT_PROPERTIES (copy.run = '42')",
-            "SET SNAPSHOT_PROPERTIES (copy = '42')",
-            "SET SNAPSHOT_PROPERTIES (\"copy.run\" = '42')",
-            "SET SNAPSHOT_PROPERTIES ('a' = 42)",
-            "SET SNAPSHOT_PROPERTIES ('a' = value)",
-            "SET SNAPSHOT_PROPERTIES ('a' = \"v\")",
-            "SET SNAPSHOT_PROPERTIES ('a' = NULL)",
-        ] {
-            assert!(parse_and_classify(sql).is_err(), "{sql}");
-        }
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_refuses_malformed_lists() {
-        for sql in [
-            "SET SNAPSHOT_PROPERTIES",
-            "SET SNAPSHOT_PROPERTIES =",
-            "SET SNAPSHOT_PROPERTIES 'a'",
-            "SET SNAPSHOT_PROPERTIES ('a')",
-            "SET SNAPSHOT_PROPERTIES ('a' = '1'",
-            "SET SNAPSHOT_PROPERTIES ('a' = '1',)",
-            "SET SNAPSHOT_PROPERTIES ('a' '1')",
-            "SET SNAPSHOT_PROPERTIES (,)",
-        ] {
-            assert!(parse_and_classify(sql).is_err(), "{sql}");
-        }
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_refuses_trailing_garbage() {
-        for sql in [
-            "SET SNAPSHOT_PROPERTIES ('a' = '1') extra",
-            "SET SNAPSHOT_PROPERTIES () extra",
-            "SET SNAPSHOT_PROPERTIES ('a' = '1') ('b' = '2')",
-            "SET SNAPSHOT_PROPERTIES ('a' = '1'), ('b' = '2')",
-        ] {
-            assert!(parse_and_classify(sql).is_err(), "{sql}");
-        }
-    }
-
-    #[test]
-    fn test_set_snapshot_properties_does_not_validate_keys() {
-        // Validation belongs to dispatch (`SnapshotProperties::try_new`).
-        assert_eq!(
-            snapshot_pairs("SET SNAPSHOT_PROPERTIES ('operation' = 'x')"),
-            vec![("operation".to_string(), "x".to_string())]
-        );
     }
 
     #[test]
@@ -3554,47 +3372,6 @@ mod tests {
     // ── PARTITION FIELD evolution tests ───────────────────────────────────
 
     #[test]
-    fn classify_add_partition_field() {
-        let kind = parse_and_classify("ALTER TABLE ns.t ADD PARTITION FIELD year(ts)").unwrap();
-        match kind {
-            StatementKind::PartitionEvolution(b) => match *b {
-                PartitionEvolution::AddField {
-                    table,
-                    transform_sql,
-                } => {
-                    assert_eq!(table, "ns.t");
-                    assert_eq!(transform_sql, "year(ts)");
-                }
-                other => panic!("expected AddField, got {other:?}"),
-            },
-            other => panic!("expected PartitionEvolution, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_drop_partition_field() {
-        let kind = parse_and_classify("ALTER TABLE ns.t DROP PARTITION FIELD region").unwrap();
-        assert!(matches!(
-            kind,
-            StatementKind::PartitionEvolution(b)
-                if matches!(*b, PartitionEvolution::DropField { .. })
-        ));
-    }
-
-    #[test]
-    fn classify_replace_partition_field() {
-        let kind = parse_and_classify(
-            "ALTER TABLE ns.t REPLACE PARTITION FIELD region WITH bucket(8, region)",
-        )
-        .unwrap();
-        assert!(matches!(
-            kind,
-            StatementKind::PartitionEvolution(b)
-                if matches!(*b, PartitionEvolution::ReplaceField { .. })
-        ));
-    }
-
-    #[test]
     fn classify_identifier_fields() {
         let kind = parse_and_classify("ALTER TABLE ns.t SET IDENTIFIER FIELDS (id)").unwrap();
         assert_eq!(kind.name(), "identifierfields");
@@ -3610,12 +3387,6 @@ mod tests {
         let kind = parse_and_classify("ALTER TABLE ns.t DROP IDENTIFIER FIELDS id").unwrap();
         assert!(matches!(kind, StatementKind::IdentifierFields(d) if !d.set));
     }
-
-    #[test]
-    fn classify_partition_evolution_name() {
-        let kind = parse_and_classify("ALTER TABLE t ADD PARTITION FIELD region").unwrap();
-        assert_eq!(kind.name(), "partitionevolution");
-    }
 }
 
 #[cfg(test)]
@@ -3623,60 +3394,72 @@ mod show_masking_policy_tests {
     use super::*;
 
     #[test]
-    fn the_plural_with_no_name_lists_everything() {
-        for sql in [
-            "SHOW MASKING POLICIES",
-            "show masking policies",
-            "SHOW MASKING POLICIES;",
-        ] {
-            match parse_and_classify(sql).expect(sql) {
-                StatementKind::ShowMaskingPolicies(None) => {}
-                other => panic!("{sql}: expected list-all, got {other:?}"),
+    fn show_masking_policy_forms() {
+        // (label, sql, expected name filter)
+        let rows: &[(&str, &str, Option<&str>)] = &[
+            (
+                "the_plural_with_no_name_lists_everything/upper",
+                "SHOW MASKING POLICIES",
+                None,
+            ),
+            (
+                "the_plural_with_no_name_lists_everything/lower",
+                "show masking policies",
+                None,
+            ),
+            (
+                "the_plural_with_no_name_lists_everything/semicolon",
+                "SHOW MASKING POLICIES;",
+                None,
+            ),
+            // The singular with no name lists everything too. Refusing it would
+            // be a papercut: operators type both spellings and neither is
+            // ambiguous.
+            (
+                "the_singular_with_no_name_also_lists_everything",
+                "SHOW MASKING POLICY",
+                None,
+            ),
+            (
+                "a_name_filters_to_one_policy/bare",
+                "SHOW MASKING POLICY mask_ssn",
+                Some("mask_ssn"),
+            ),
+            (
+                "a_name_filters_to_one_policy/quoted",
+                "SHOW MASKING POLICY \"mask_ssn\"",
+                Some("mask_ssn"),
+            ),
+            (
+                "a_name_filters_to_one_policy/plural_semicolon",
+                "SHOW MASKING POLICIES mask_ssn;",
+                Some("mask_ssn"),
+            ),
+            // The plural form is never read as "singular plus a name".
+            //
+            // I first wrote this test believing the prefix ORDER was
+            // load-bearing, and that checking the singular first would leave a
+            // stray "IES" as the policy name. It cannot: "POLICIES" is "POLIC" +
+            // "IES" while the singular prefix ends "POLICY", so the two diverge
+            // at that character and the singular prefix does not match the
+            // plural input at all. Mutation-checked, and the mutation SURVIVED,
+            // which is what exposed the wrong reasoning. The row is kept as a
+            // plain regression guard on the list-all form. The order of the
+            // prefixes is cosmetic.
+            (
+                "the_plural_is_not_mistaken_for_a_singular_with_a_name",
+                "SHOW MASKING POLICIES",
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, sql, want) in rows {
+            match parse_and_classify(sql) {
+                Ok(StatementKind::ShowMaskingPolicies(got)) if got.as_deref() == *want => {}
+                other => failures.push(format!("{label}: {sql}: want {want:?}, got {other:?}")),
             }
         }
-    }
-
-    /// The singular with no name lists everything too. Refusing it would be a
-    /// papercut: operators type both spellings and neither is ambiguous.
-    #[test]
-    fn the_singular_with_no_name_also_lists_everything() {
-        match parse_and_classify("SHOW MASKING POLICY").expect("singular") {
-            StatementKind::ShowMaskingPolicies(None) => {}
-            other => panic!("expected list-all, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_name_filters_to_one_policy() {
-        for sql in [
-            "SHOW MASKING POLICY mask_ssn",
-            "SHOW MASKING POLICY \"mask_ssn\"",
-            "SHOW MASKING POLICIES mask_ssn;",
-        ] {
-            match parse_and_classify(sql).expect(sql) {
-                StatementKind::ShowMaskingPolicies(Some(n)) => assert_eq!(n, "mask_ssn"),
-                other => panic!("{sql}: expected a name, got {other:?}"),
-            }
-        }
-    }
-
-    /// The plural form is never read as "singular plus a name".
-    ///
-    /// I first wrote this test believing the prefix ORDER was load-bearing, and that
-    /// checking the singular first would leave a stray "IES" as the policy name.
-    /// It cannot: "POLICIES" is "POLIC" + "IES" while the singular prefix ends
-    /// "POLICY", so the two diverge at that character and the singular prefix does
-    /// not match the plural input at all. Mutation-checked, and the mutation
-    /// SURVIVED, which is what exposed the wrong reasoning.
-    ///
-    /// The assertion is kept as a plain regression guard on the list-all form. The
-    /// order of the array above is cosmetic.
-    #[test]
-    fn the_plural_is_not_mistaken_for_a_singular_with_a_name() {
-        assert!(matches!(
-            parse_and_classify("SHOW MASKING POLICIES").expect("plural"),
-            StatementKind::ShowMaskingPolicies(None)
-        ));
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
 
