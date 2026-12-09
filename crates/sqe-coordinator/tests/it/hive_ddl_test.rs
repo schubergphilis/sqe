@@ -1277,6 +1277,13 @@ async fn a_plain_insert_is_no_longer_rejected_by_the_hive_gate() {
         "and it must have reached the HIVE insert path specifically, rather than \
          the Iceberg one: {msg}"
     );
+    // The planning failure carries the code the same statement gets on the
+    // read path, not a generic EXECUTION_FAILED.
+    assert_eq!(
+        err.error_code(),
+        sqe_core::SqeErrorCode::TableNotFound,
+        "{msg}"
+    );
 }
 
 /// The same statement with `OVERWRITE` must still be refused, and must say why.

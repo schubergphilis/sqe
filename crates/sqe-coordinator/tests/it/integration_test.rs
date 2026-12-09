@@ -2761,6 +2761,18 @@ async fn test_error_classification_live() {
         //   3. The docstring above asks for "a specific SqeErrorCode, not
         //      ExecutionFailed" -- CATALOG_ERROR is the generic bucket this whole
         //      classification effort exists to move away from.
+        // EXPLAIN plans the statement itself; a missing table or unknown
+        // function is the same user mistake as in the SELECT it explains.
+        (
+            "EXPLAIN on non-existent table gives table not found",
+            "EXPLAIN SELECT * FROM test_ns.does_not_exist_xyz",
+            "TABLE_NOT_FOUND",
+        ),
+        (
+            "EXPLAIN ANALYZE with unknown function gives function not found",
+            "EXPLAIN ANALYZE SELECT bogus_function(1)",
+            "FUNCTION_NOT_FOUND",
+        ),
         (
             "DELETE on non-existent table gives table not found",
             "DELETE FROM test_ns.nonexistent_delete_target WHERE id = 1",
