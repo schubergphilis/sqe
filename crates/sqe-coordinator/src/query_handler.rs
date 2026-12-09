@@ -6522,21 +6522,51 @@ fn find_iceberg_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionP
             stack.push(Arc::clone(child));
         }
     }
-    let size_of = |node: &Arc<dyn ExecutionPlan>| -> u64 {
+    // `None` is "unknown": a statistics error, or neither rows nor bytes known.
+    // It must not rank as a known-empty scan (#644).
+    let size_of = |node: &Arc<dyn ExecutionPlan>| -> Option<u64> {
         let stats = match StatisticsContext::new().compute(node.as_ref(), &StatisticsArgs::new()) {
             Ok(s) => s,
-            Err(_) => return 0,
+            Err(e) => {
+                debug!(error = %e, "scan statistics failed; size treated as unknown");
+                return None;
+            }
         };
         match (
             stats.num_rows.get_value(),
             stats.total_byte_size.get_value(),
         ) {
-            (Some(rows), _) => *rows as u64,
-            (None, Some(bytes)) => *bytes as u64,
-            (None, None) => 0,
+            (Some(rows), _) => Some(*rows as u64),
+            (None, Some(bytes)) => Some(*bytes as u64),
+            (None, None) => None,
         }
     };
-    scans.into_iter().max_by_key(size_of)
+    largest_by_known_size(scans.into_iter().map(|n| {
+        let size = size_of(&n);
+        (n, size)
+    }))
+}
+
+/// The item with the largest known size. A known size (including 0) always
+/// beats an unknown one. Among equal sizes the LAST item wins, as
+/// `Iterator::max_by_key` did when unknown was mapped to 0: that holds for
+/// equal known sizes and for an all-unknown set, so plans that had no known
+/// size choose the same scan as before.
+fn largest_by_known_size<T>(items: impl IntoIterator<Item = (T, Option<u64>)>) -> Option<T> {
+    let mut best: Option<(T, Option<u64>)> = None;
+    for (item, size) in items {
+        let replace = match (&best, size) {
+            (None, _) => true,
+            (Some((_, None)), None) => true,
+            (Some((_, Some(_))), None) => false,
+            (Some((_, None)), Some(_)) => true,
+            (Some((_, Some(b))), Some(s)) => s >= *b,
+        };
+        if replace {
+            best = Some((item, size));
+        }
+    }
+    best.map(|(item, _)| item)
 }
 
 /// Finding 402: the outcome of deciding whether an Iceberg scan distributes.
@@ -8414,6 +8444,34 @@ mod tests {
     use sqe_catalog::show_create::{render_partitioned_by, render_sort_order};
     use sqe_core::config::QueryConfig;
     use sqe_core::session::Session;
+
+    // #644
+    // An unknown size never ranks as empty: a known size (even 0) beats None;
+    // equal sizes keep the last item, as max_by_key did, all-unknown included.
+    #[test]
+    fn largest_by_known_size_prefers_known_over_unknown() {
+        assert_eq!(
+            largest_by_known_size([("a", None), ("b", Some(0)), ("c", None)]),
+            Some("b")
+        );
+        assert_eq!(
+            largest_by_known_size([("a", Some(5)), ("b", None), ("c", Some(7))]),
+            Some("c")
+        );
+        assert_eq!(
+            largest_by_known_size([("a", Some(7)), ("b", Some(7))]),
+            Some("b")
+        );
+        assert_eq!(largest_by_known_size([("a", None), ("b", None)]), Some("b"));
+        assert_eq!(
+            largest_by_known_size([("a", Some(3)), ("b", None), ("c", None)]),
+            Some("a")
+        );
+        assert_eq!(
+            largest_by_known_size(Vec::<(&str, Option<u64>)>::new()),
+            None
+        );
+    }
 
     /// A parent node that refuses every rebuild, standing in for an operator
     /// whose `replace_children` validates its child and fails.
