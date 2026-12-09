@@ -31,7 +31,14 @@ type Parts = &'static [(
 /// partitions). `None` means the original test did not assert that field.
 #[test]
 fn add_partition_parse_table() {
-    let rows: &[(&str, &str, Option<&str>, Option<bool>, Option<Parts>)] = &[
+    type Row<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<bool>,
+        Option<Parts>,
+    );
+    let rows: &[Row] = &[
         (
             "parses_add_partition_with_location",
             "ALTER TABLE lake.sales.orders ADD PARTITION (dt = '2026-01-02') \
@@ -134,11 +141,12 @@ fn add_partition_parse_table() {
             }
         }
         if let Some(parts) = want_parts {
-            let got: Vec<(Vec<(String, String)>, Option<String>)> = partitions
+            type Partition = (Vec<(String, String)>, Option<String>);
+            let got: Vec<Partition> = partitions
                 .iter()
                 .map(|p| (p.values.clone(), p.location.clone()))
                 .collect();
-            let want: Vec<(Vec<(String, String)>, Option<String>)> = parts
+            let want: Vec<Partition> = parts
                 .iter()
                 .map(|(vals, loc)| {
                     (
@@ -162,7 +170,15 @@ fn add_partition_parse_table() {
 /// downstream is precise.
 #[test]
 fn drop_partition_parse_table() {
-    let rows: &[(&str, &str, Option<&str>, bool, bool, Option<&str>)] = &[
+    type Row<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        bool,
+        bool,
+        Option<&'a str>,
+    );
+    let rows: &[Row] = &[
         (
             "parses_drop_partition",
             "ALTER TABLE lake.sales.orders DROP PARTITION (dt = '2026-01-02')",

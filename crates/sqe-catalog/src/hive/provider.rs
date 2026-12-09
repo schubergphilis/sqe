@@ -3010,7 +3010,14 @@ mod listing_tests {
     #[tokio::test]
     async fn refresh_referenced_table() {
         // (label, sql, default catalog, session schema, databases listed)
-        let rows: [(&str, &str, Option<&str>, Option<&str>, [&str; 2]); 4] = [
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            [&'a str; 2],
+        );
+        let rows: [Row; 4] = [
             (
                 "two_part_names_and_the_session_schema_count_when_this_root_is_the_default_catalog",
                 "SELECT * FROM sales.orders",

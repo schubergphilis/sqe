@@ -5583,7 +5583,8 @@ mod tests {
     fn extract_trino_headers_table() {
         // (label, headers, expected [catalog, schema, user, source])
         type Want = [Option<&'static str>; 4];
-        let cases: [(&str, &[(&str, &str)], Want); 4] = [
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Want);
+        let cases: [Case; 4] = [
             (
                 "test_extract_trino_headers_all_present",
                 &[
@@ -6071,7 +6072,8 @@ mod tests {
     #[test]
     fn extract_base_url_table() {
         // (label, headers, trust forwarded headers, expected base url)
-        let cases: [(&str, &[(&str, &str)], bool, &str); 4] = [
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], bool, &'a str);
+        let cases: [Case; 4] = [
             (
                 "test_extract_base_url_from_host_header",
                 &[("host", "myhost:9090")],

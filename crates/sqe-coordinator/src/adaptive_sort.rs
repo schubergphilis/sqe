@@ -474,8 +474,8 @@ mod tests {
         type NameCheck = Option<(&'static str, bool)>;
         // (label, mode, pressure, plan has a sort, sort fetch, want kept per decision,
         //  want result name, want the plan returned unchanged (same Arc))
-        let cases: Vec<(
-            &str,
+        type Case<'a> = (
+            &'a str,
             SortMode,
             MemoryPressure,
             bool,
@@ -483,7 +483,8 @@ mod tests {
             Vec<bool>,
             NameCheck,
             bool,
-        )> = vec![
+        );
+        let cases: Vec<Case> = vec![
             // Strict mode skips the tree walk entirely; plan unchanged (same Arc)
             (
                 "test_strict_mode_no_op",

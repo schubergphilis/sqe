@@ -706,7 +706,8 @@ mod tests {
         // definitions by name, so duplicates would collide.
         // (label, tags, serviceResources len, tagDefinitions len if asserted,
         //  first resource's column if asserted)
-        let cases: Vec<(&str, ColumnTags, usize, Option<usize>, Option<&str>)> = vec![
+        type Case<'a> = (&'a str, ColumnTags, usize, Option<usize>, Option<&'a str>);
+        let cases: Vec<Case> = vec![
             (
                 "one_tag_on_two_columns_is_one_definition",
                 tags(&[("ssn", &["pii"]), ("email", &["pii"])]),

@@ -6385,12 +6385,13 @@ partial_progress_batch = 5
 
     // ── Insecure-transport fail-closed (issue #211) ─────────────
 
+    /// `(label, mutation, needles)`: a validation row.
+    type ValidateCase<'a> = (&'a str, fn(&mut SqeConfig), &'a [&'a str]);
+
     /// Run `(label, mutation, needles)` rows against `valid_config()`.
     /// No needles: validation must accept; otherwise the error must contain
     /// every needle.
-    fn validate_row_failures(
-        cases: Vec<(&'static str, fn(&mut SqeConfig), &'static [&'static str])>,
-    ) -> Vec<String> {
+    fn validate_row_failures(cases: Vec<ValidateCase>) -> Vec<String> {
         let mut failures = Vec::new();
         for (label, mutate, needles) in cases {
             let mut config = valid_config();
@@ -6415,7 +6416,7 @@ partial_progress_batch = 5
     // ── Insecure-transport fail-closed (issue #211) ─────────────
     #[test]
     fn validate_distributed_transport_table() {
-        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+        let cases: Vec<ValidateCase> = vec![
             (
                 // Coordinator side: a non-loopback worker URL with no TLS and no
                 // opt-in must be rejected.
@@ -6487,7 +6488,7 @@ partial_progress_batch = 5
 
     #[test]
     fn validate_worker_secret_guard_table() {
-        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+        let cases: Vec<ValidateCase> = vec![
             (
                 // #6: distributed mode with no worker_secret used to log a SECURITY
                 // error and continue booting, leaving the heartbeat handler open to
@@ -6691,7 +6692,7 @@ partial_progress_batch = 5
 
     #[test]
     fn validate_rejects_bad_values_table() {
-        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+        let cases: Vec<ValidateCase> = vec![
             ("test_validate_valid_config", |_| {}, &[]),
             (
                 "test_validate_missing_client_id",
@@ -6945,9 +6946,7 @@ partial_progress_batch = 5
     /// Run `(label, mutation, needles)` rows against `mcp_enabled_config()`.
     /// No needles: validation must accept; otherwise the error must contain
     /// every needle.
-    fn mcp_validate_failures(
-        cases: Vec<(&'static str, fn(&mut SqeConfig), &'static [&'static str])>,
-    ) -> Vec<String> {
+    fn mcp_validate_failures(cases: Vec<ValidateCase>) -> Vec<String> {
         let mut failures = Vec::new();
         for (label, mutate, needles) in cases {
             let mut config = mcp_enabled_config();
@@ -6972,7 +6971,7 @@ partial_progress_batch = 5
     #[test]
     fn mcp_validate_table() {
         const IDP_URL: &str = "https://idp.example.com/realm";
-        let cases: Vec<(&str, fn(&mut SqeConfig), &[&str])> = vec![
+        let cases: Vec<ValidateCase> = vec![
             (
                 "mcp_bind_address_that_does_not_parse_fails_validation",
                 |c| c.mcp.bind_address = "sqe.internal".to_string(),
@@ -8798,7 +8797,8 @@ otlp_endpoint = ""
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         type Check = fn(&SqeConfig) -> bool;
         // (label, env vars, check on the loaded config)
-        let cases: Vec<(&str, Vec<(&str, &str)>, Check)> = vec![
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Check);
+        let cases: Vec<Case> = vec![
             (
                 "env_overrides_apply_to_openlineage",
                 vec![
@@ -9306,7 +9306,8 @@ audience = "polaris"
             ),
         ];
         // B: (label, trusted entries, peer, x-forwarded-for, want client ip)
-        let resolves: Vec<(&str, &[&str], &str, Option<&str>, &str)> = vec![
+        type Resolve<'a> = (&'a str, &'a [&'a str], &'a str, Option<&'a str>, &'a str);
+        let resolves: Vec<Resolve> = vec![
             (
                 // Ingress pod in the range: the rightmost hop outside it is the client.
                 "client_ip_resolution_honours_cidr_proxies (in range)",
@@ -9475,7 +9476,8 @@ audience = "polaris"
         assert!(default_auth.refresh_roles.is_empty());
         let toml_auth: AuthConfig = toml::from_str(r#"refresh_roles = ["refresher"]"#).unwrap();
         // (label, auth, caller roles, want refresh, want admin (None = not asserted))
-        let cases: Vec<(&str, AuthConfig, Vec<&str>, bool, Option<bool>)> = vec![
+        type Case<'a> = (&'a str, AuthConfig, Vec<&'a str>, bool, Option<bool>);
+        let cases: Vec<Case> = vec![
             (
                 "refresh_role_grants_refresh_but_not_admin",
                 with_refresh(vec!["service_admin"], &["catalog_refresher"]),
@@ -10217,7 +10219,8 @@ mod ranger_config_tests {
         // (label, toml, want (fanout_max_open_writers, fanout_buffer_budget, write_buffer_tracking))
         // A config file predating the write-memory-safety knobs still parses,
         // and the new fields fall back to their defaults (`#[serde(default)]`).
-        let cases: Vec<(&str, Option<&str>, (usize, &str, bool))> = vec![
+        type Case<'a> = (&'a str, Option<&'a str>, (usize, &'a str, bool));
+        let cases: Vec<Case> = vec![
             ("write_memory_safety_defaults", None, (0, "0", true)),
             (
                 "write_memory_safety_knobs_are_back_compatible (old config)",

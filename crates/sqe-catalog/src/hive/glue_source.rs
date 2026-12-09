@@ -492,7 +492,14 @@ mod scope_tests {
     #[test]
     fn glue_scope_table() {
         // (label, configured scope, folded scope, names not blocked, names blocked)
-        let rows: [(&str, &[&str], &[&str], &[&str], &[&str]); 2] = [
+        type Row<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let rows: [Row; 2] = [
             (
                 "the_scope_is_lower_cased_trimmed_and_deduplicated",
                 &["Claude", " billing_raw ", "claude", ""],
@@ -645,7 +652,15 @@ mod error_classification_tests {
             )
         };
         // (label, op, region, Debug text, error chain, text the message must hold)
-        let mut rows: Vec<(String, &str, Option<&str>, String, Vec<String>, Vec<&str>)> = vec![
+        type Row<'a> = (
+            String,
+            &'a str,
+            Option<&'a str>,
+            String,
+            Vec<String>,
+            Vec<&'a str>,
+        );
+        let mut rows: Vec<Row> = vec![
             (
                 // What the SDK produces when the SSO session is over: Display is
                 // "dispatch failure", the reason is two sources down.

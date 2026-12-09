@@ -5790,7 +5790,15 @@ type = "aws"
         use sqe_core::SqeErrorCode;
         // (label, error, operation, forbidden, exact error code if pinned,
         // whether the client message must carry "403")
-        let rows: Vec<(&str, iceberg::Error, &str, bool, Option<SqeErrorCode>, bool)> = vec![
+        type Row<'a> = (
+            &'a str,
+            iceberg::Error,
+            &'a str,
+            bool,
+            Option<SqeErrorCode>,
+            bool,
+        );
+        let rows: Vec<Row> = vec![
             (
                 "classify_iceberg_catalog_error_marks_forbidden_as_access_denied",
                 iceberg::Error::new(
@@ -7551,7 +7559,14 @@ mod view_rest_tests {
     async fn replace_refuses_uncovered_dialects() {
         // (label, representations, drop_dialects, texts the error must hold,
         // whether the error code must be NotSupported)
-        let rows: Vec<(&str, Vec<(&str, &str)>, Vec<String>, Vec<&str>, bool)> = vec![
+        type Row<'a> = (
+            &'a str,
+            Vec<(&'a str, &'a str)>,
+            Vec<String>,
+            Vec<&'a str>,
+            bool,
+        );
+        let rows: Vec<Row> = vec![
             (
                 "replace_refuses_to_drop_spark_representation",
                 vec![("sqe", "SELECT 1 AS x"), ("Spark", "SELECT 1 AS x")],

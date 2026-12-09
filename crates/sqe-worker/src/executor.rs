@@ -2347,7 +2347,8 @@ mod tests {
     #[test]
     fn project_by_field_id_table() {
         // (label, projected indices, expected)
-        let cases: Vec<(&str, Option<Vec<usize>>, Option<Vec<usize>>)> = vec![
+        type Case<'a> = (&'a str, Option<Vec<usize>>, Option<Vec<usize>>);
+        let cases: Vec<Case> = vec![
             // Parquet was written when the column was called "b". The Iceberg
             // catalog has since renamed it to "c". The worker is asked to
             // project [field_id = 2] and must resolve to parquet position 1
@@ -3037,7 +3038,8 @@ mod tests {
     #[tokio::test]
     async fn open_parquet_stream_byte_range_table() {
         // (label, byte window from the file size, expected rows)
-        let cases: [(&str, fn(u64) -> (u64, u64), usize); 2] = [
+        type Case<'a> = (&'a str, fn(u64) -> (u64, u64), usize);
+        let cases: [Case; 2] = [
             (
                 "open_parquet_stream_byte_range_without_row_group_start_reads_nothing",
                 |size| (size - 1, size),

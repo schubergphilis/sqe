@@ -230,11 +230,12 @@ mod tests {
         let jdbc = "JDBC Flight SQL Driver 19.0.0 grpc-java-netty/1.73.0";
         let odbc = "grpc-c++/1.71.0 grpc-c/46.0.0 (linux; chttp2)";
         // (label, request headers, want codec override)
-        let cases: Vec<(
-            &str,
+        type Case<'a> = (
+            &'a str,
             Vec<(&'static str, &'static str)>,
             Option<FlightCompression>,
-        )> = vec![
+        );
+        let cases: Vec<Case> = vec![
             (
                 "java_clients_get_no_compression",
                 vec![("user-agent", "grpc-java-netty/1.73.0")],

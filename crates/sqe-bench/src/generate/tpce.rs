@@ -2522,7 +2522,8 @@ mod tests {
         const SCALED: &str = "scaled_tables_row_counts_at_sf1";
         // (declared-count test, table, rows at SF1, direct generator test and
         // generator)
-        let cases: Vec<(&str, &str, usize, Option<(&str, Gen)>)> = vec![
+        type Case<'a> = (&'a str, &'a str, usize, Option<(&'a str, Gen)>);
+        let cases: Vec<Case> = vec![
             (
                 FIXED,
                 "status_type",

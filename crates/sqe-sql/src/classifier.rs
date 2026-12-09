@@ -2470,7 +2470,8 @@ mod tests {
                 .map(|(k, x)| (k.to_string(), x.to_string()))
                 .collect()
         };
-        let rows: Vec<(&str, &str, Vec<(String, String)>)> = vec![
+        type Row<'a> = (&'a str, &'a str, Vec<(String, String)>);
+        let rows: Vec<Row> = vec![
             (
                 "test_set_snapshot_properties_pairs/two",
                 "SET SNAPSHOT_PROPERTIES = ('copy.run' = '42', 'owner' = 'it''s me')",
@@ -2816,7 +2817,8 @@ mod tests {
         let mut failures = Vec::new();
 
         // detect_nested_drop_column on its own.
-        let detect_rows: Vec<(&str, &str, Option<(String, Vec<String>, bool)>)> = vec![
+        type DetectRow<'a> = (&'a str, &'a str, Option<(String, Vec<String>, bool)>);
+        let detect_rows: Vec<DetectRow> = vec![
             (
                 "detect_nested_drop_column_unit/a_b",
                 "ALTER TABLE t DROP COLUMN a.b",

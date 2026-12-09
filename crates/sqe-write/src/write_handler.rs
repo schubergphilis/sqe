@@ -10097,7 +10097,8 @@ mod tests {
     fn resolve_table_ident_table() {
         use sqlparser::ast::Ident;
         // (label, session schema, name parts, expected namespace, expected table)
-        let cases: [(&str, Option<&str>, &[&str], &str, &str); 5] = [
+        type Case<'a> = (&'a str, Option<&'a str>, &'a [&'a str], &'a str, &'a str);
+        let cases: [Case; 5] = [
             // #357: an unqualified write target resolves against the session's
             // X-Trino-Schema, matching the read path, not the hard-coded
             // `default`.
@@ -10676,7 +10677,8 @@ mod tests {
     #[test]
     fn sql_type_to_arrow_struct_shapes() {
         // (label, type declaration, expected top-level (name, type) fields)
-        let cases: [(&str, &str, Vec<(&str, DataType)>); 3] = [
+        type Case<'a> = (&'a str, &'a str, Vec<(&'a str, DataType)>);
+        let cases: [Case; 3] = [
             // STRUCT<a INT, b VARCHAR> -> Arrow Struct with mapped, named fields.
             (
                 "test_sql_type_to_arrow_struct_native",
@@ -11080,7 +11082,8 @@ mod tests {
     fn extract_partition_eq_constraints_table() {
         use PartitionConstraintValue::{Int, Str};
         // (label, WHERE clause, lifted equalities (nothing else is lifted))
-        let cases: Vec<(&str, &str, Vec<(&str, PartitionConstraintValue)>)> = vec![
+        type Case<'a> = (&'a str, &'a str, Vec<(&'a str, PartitionConstraintValue)>);
+        let cases: Vec<Case> = vec![
             // IS NULL is not an equality.
             (
                 "test_extract_partition_eq_constraints_and_conjuncts",

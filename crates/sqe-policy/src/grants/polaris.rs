@@ -929,7 +929,8 @@ mod tests {
     fn format_polaris_resource_table() {
         let ns = ["ns".to_string()];
         // (label, namespace, table, want)
-        let cases: [(&str, Option<&[String]>, Option<&str>, &str); 3] = [
+        type Case<'a> = (&'a str, Option<&'a [String]>, Option<&'a str>, &'a str);
+        let cases: [Case; 3] = [
             (
                 "format_polaris_resource_full",
                 Some(&ns),

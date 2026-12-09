@@ -368,7 +368,8 @@ mod tests {
     fn write_json_report_outcomes() {
         use serde_json::{json, Value};
         // (label, benchmark, results, (json pointer, expected value) pairs)
-        let cases: Vec<(&str, &str, Vec<QueryResult>, Vec<(&str, Value)>)> = vec![
+        type Case<'a> = (&'a str, &'a str, Vec<QueryResult>, Vec<(&'a str, Value)>);
+        let cases: Vec<Case> = vec![
             (
                 "write_json_report_creates_file",
                 "tpch",

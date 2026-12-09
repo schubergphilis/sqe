@@ -785,7 +785,15 @@ mod tests {
     fn apply_tag_ops_table() {
         // (label, current tags, op column, op tags, op action, expected tags)
         type Pairs<'a> = &'a [(&'a str, &'a [&'a str])];
-        let cases: [(&str, Pairs, &str, &[&str], TagAction, Pairs); 5] = [
+        type Case<'a> = (
+            &'a str,
+            Pairs<'a>,
+            &'a str,
+            &'a [&'a str],
+            TagAction,
+            Pairs<'a>,
+        );
+        let cases: [Case; 5] = [
             (
                 "apply_tag_ops_set_merges_and_dedups",
                 &[("email", &["PII"])],
@@ -847,7 +855,8 @@ mod tests {
     fn parse_column_tags_table() {
         // (label, properties, expected tags; None = unknown (an error))
         type Pairs<'a> = &'a [(&'a str, &'a [&'a str])];
-        let cases: [(&str, &[(&str, &str)], Option<Pairs>); 9] = [
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Option<Pairs<'a>>);
+        let cases: [Case; 9] = [
             (
                 "valid_json_returns_correct_map",
                 &[(
@@ -1671,7 +1680,8 @@ mod scan_column_tags_tests {
                 vec!["PII".to_string()],
             )]))
         };
-        let cases: Vec<(&str, Option<&[(&str, &str)]>, ScanTagState)> = vec![
+        type Case<'a> = (&'a str, Option<&'a [(&'a str, &'a str)]>, ScanTagState);
+        let cases: Vec<Case> = vec![
             (
                 "an_incremental_scan_reports_its_tables_tags",
                 Some(&[(PROP_KEY, r#"{"ssn":["PII"]}"#)]),

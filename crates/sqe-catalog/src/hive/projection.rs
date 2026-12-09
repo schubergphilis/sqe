@@ -1018,13 +1018,14 @@ mod tests {
     fn evaluate_projection_table() {
         use ProjWant::*;
         let none: Vec<Expr> = vec![];
-        let rows: Vec<(
-            &str,
+        type Row<'a> = (
+            &'a str,
             BTreeMap<String, String>,
-            Vec<&str>,
+            Vec<&'a str>,
             Vec<Expr>,
             ProjWant,
-        )> = vec![
+        );
+        let rows: Vec<Row> = vec![
             (
                 "enum_materializes_standard_layout",
                 props(&[
@@ -1223,7 +1224,8 @@ mod tests {
     #[test]
     fn parse_projection_rejects() {
         // (label, properties, partition keys, text the error must name)
-        let rows: Vec<(&str, BTreeMap<String, String>, Vec<&str>, &str)> = vec![
+        type Row<'a> = (&'a str, BTreeMap<String, String>, Vec<&'a str>, &'a str);
+        let rows: Vec<Row> = vec![
             (
                 "unknown_projection_key_is_named",
                 props(&[

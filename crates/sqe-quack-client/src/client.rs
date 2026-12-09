@@ -366,7 +366,8 @@ mod tests {
         // (label, input, serialised form (None = not asserted; Err rows use
         // `reject`), (scheme, host, port, path) when asserted)
         type Parts = (&'static str, &'static str, u16, &'static str);
-        let cases: [(&str, &str, Option<&str>, Option<Parts>, bool); 5] = [
+        type Case<'a> = (&'a str, &'a str, Option<&'a str>, Option<Parts>, bool);
+        let cases: [Case; 5] = [
             (
                 "parse_quack_uri_strips_scheme_and_defaults_port",
                 "quack:localhost",

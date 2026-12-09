@@ -456,7 +456,8 @@ mod tests {
     #[test]
     fn cell_to_string_cases() {
         // (label, array, exact text, substring)
-        let cases: Vec<(&str, Arc<dyn Array>, Option<&str>, Option<&str>)> = vec![
+        type Case<'a> = (&'a str, Arc<dyn Array>, Option<&'a str>, Option<&'a str>);
+        let cases: Vec<Case> = vec![
             (
                 "test_cell_to_string_utf8view",
                 Arc::new(StringViewArray::from(vec!["hello"])),

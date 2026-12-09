@@ -1458,7 +1458,8 @@ mod tests {
     #[test]
     fn summary_json_table() {
         // (label, pairs, chars that must not appear raw, exact output if fixed)
-        let rows: Vec<(&str, Vec<(&str, &str)>, Vec<char>, Option<&str>)> = vec![
+        type Row<'a> = (&'a str, Vec<(&'a str, &'a str)>, Vec<char>, Option<&'a str>);
+        let rows: Vec<Row> = vec![
             (
                 "summary_json_empty_is_empty_object",
                 vec![],
@@ -1525,7 +1526,12 @@ mod tests {
     #[test]
     fn parse_two_string_args_table() {
         // want: Ok((schema, table)) or Err(text the error must hold, if any)
-        let rows: Vec<(&str, Vec<Expr>, Result<(&str, &str), Option<&str>>)> = vec![
+        type Row<'a> = (
+            &'a str,
+            Vec<Expr>,
+            Result<(&'a str, &'a str), Option<&'a str>>,
+        );
+        let rows: Vec<Row> = vec![
             (
                 "test_parse_two_args_ok",
                 vec![str_literal("my_schema"), str_literal("my_table")],

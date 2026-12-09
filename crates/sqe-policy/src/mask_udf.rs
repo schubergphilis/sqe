@@ -227,7 +227,8 @@ mod tests {
     #[test]
     fn mask_str_cases() {
         // (label, input, show_first, show_last, upper, lower, digit, want)
-        let cases: [(&str, &str, usize, usize, char, char, char, &str); 6] = [
+        type Case<'a> = (&'a str, &'a str, usize, usize, char, char, char, &'a str);
+        let cases: [Case; 6] = [
             // MASK_SHOW_LAST_4 template: mask upper/lower/digit all to 'x',
             // keep punctuation + last 4.
             (

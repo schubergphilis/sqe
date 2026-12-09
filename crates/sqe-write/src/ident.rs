@@ -201,7 +201,8 @@ mod tests {
     #[test]
     fn parse_table_ref_table() {
         // (label, parts, expected (namespace, table); None = error)
-        let cases: [(&str, &[&str], Option<(&str, &str)>); 5] = [
+        type Case<'a> = (&'a str, &'a [&'a str], Option<(&'a str, &'a str)>);
+        let cases: [Case; 5] = [
             (
                 "test_parse_table_ref_one_part",
                 &["my_table"],

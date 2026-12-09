@@ -263,7 +263,14 @@ mod tests {
             groups: vec!["unknown-group".to_string()],
         }];
         // (label, keys, presented password, expected user or None to skip, expected roles)
-        let cases: Vec<(&str, Vec<ApiKeyEntry>, &str, Option<&str>, Vec<&str>)> = vec![
+        type Case<'a> = (
+            &'a str,
+            Vec<ApiKeyEntry>,
+            &'a str,
+            Option<&'a str>,
+            Vec<&'a str>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "correct_key_returns_identity",
                 test_keys(),

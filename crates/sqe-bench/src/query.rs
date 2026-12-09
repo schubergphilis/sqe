@@ -505,7 +505,15 @@ mod tests {
     fn parse_query_file_cases() {
         // (label, file content, name (None = not asserted), requires, timeout,
         // text the sql must contain)
-        let cases: [(&str, &str, Option<&str>, &[&str], u64, &str); 3] = [
+        type Case<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            &'a [&'a str],
+            u64,
+            &'a str,
+        );
+        let cases: [Case; 3] = [
             (
                 "parse_query_header_extracts_metadata",
                 "-- name: Pricing Summary Report\n-- timeout: 60s\nSELECT 1;\n",

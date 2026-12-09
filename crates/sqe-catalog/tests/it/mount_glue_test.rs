@@ -48,13 +48,14 @@ fn opts(pairs: &[(&str, OptionValue)]) -> BTreeMap<String, OptionValue> {
 async fn glue_build_catalog_option_contract() {
     disable_imds();
     // (label, location, secret to create, options, Ok or the substrings the error must carry)
-    let cases: Vec<(
-        &str,
-        &str,
-        Option<(&str, Secret)>,
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Option<(&'a str, Secret)>,
         BTreeMap<String, OptionValue>,
-        Result<(), Vec<&str>>,
-    )> = vec![
+        Result<(), Vec<&'a str>>,
+    );
+    let cases: Vec<Case> = vec![
         (
             "glue_accepts_options_without_panic",
             "arn:aws:glue:us-east-1:123456789012:catalog/test",

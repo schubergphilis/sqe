@@ -96,7 +96,8 @@ fn partition_value_nullification_table() {
     // row would still pass.
     //
     // (label, partition values, expected value: None = every row NULL)
-    let cases: [(&str, &[(&str, &str)], Option<&str>); 2] = [
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Option<&'a str>);
+    let cases: [Case; 2] = [
         (
             "the_default_partition_sentinel_becomes_null_not_the_literal_string",
             &[], // no value for dt
@@ -215,7 +216,8 @@ fn a_descriptor_claiming_more_partitions_than_the_schema_is_an_error() {
 fn partition_append_memory_growth_table() {
     // (label, partition columns, partition values, must grow strictly)
     // #407
-    let cases: [(&str, &[&str], &[(&str, &str)], bool); 2] = [
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)], bool);
+    let cases: [Case; 2] = [
         (
             "materializing_partition_columns_grows_the_batch_measurably",
             &["region", "dt"],
