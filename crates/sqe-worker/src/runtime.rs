@@ -50,7 +50,14 @@ pub fn build_session_context_with_pool(
     let mut builder = RuntimeEnvBuilder::new().with_memory_pool(pool);
 
     if config.spill_to_disk {
-        builder = builder.with_temp_file_path(&config.spill_dir);
+        // Owner-only root, a locked per-process subdirectory for DataFusion,
+        // and a sweep of dead processes' subdirectories (#757).
+        let spill = sqe_core::spill_dir::prepare_spill_dir(
+            std::path::Path::new(&config.spill_dir),
+            sqe_core::spill_dir::SPILL_ORPHAN_TTL,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to prepare worker spill directory: {e}"))?;
+        builder = builder.with_temp_file_path(&spill.path);
     } else {
         let disk_builder = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
         builder = builder.with_disk_manager_builder(disk_builder);
@@ -169,6 +176,40 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // #757
+    // The worker creates its spill root and per-process subdir 0700, and spill files land under that subdir.
+    #[cfg(unix)]
+    #[test]
+    fn spill_dir_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let spill_root = root.path().join("spill");
+        let config = WorkerConfig {
+            spill_to_disk: true,
+            spill_dir: spill_root.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let (ctx, _) = build_session_context(&config).expect("should build with spill enabled");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&spill_root), 0o700, "spill root mode");
+
+        let file = ctx
+            .runtime_env()
+            .disk_manager
+            .create_tmp_file("owner-only probe")
+            .unwrap();
+        let path = file
+            .path()
+            .expect("local spill file has a path")
+            .to_path_buf();
+        // <root>/sqe-<pid>-<nonce>/datafusion-XXXX/<file>
+        let process_dir = path.parent().unwrap().parent().unwrap();
+        assert_eq!(process_dir.parent().unwrap(), spill_root);
+        assert_eq!(mode(process_dir), 0o700, "process subdir mode");
+        assert_eq!(mode(&path), 0o600, "spill file mode");
     }
 
     #[test]
