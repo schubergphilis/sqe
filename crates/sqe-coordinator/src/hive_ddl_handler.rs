@@ -124,6 +124,25 @@ fn hive_registries_not_wired() -> SqeError {
 /// `Err` is mapped to `SqeError::Execution` inside `drop_table` itself), so
 /// there is nothing more structured than the message to match on without a
 /// wider change to how `drop_table` reports failure.
+/// The error a caller with zero privilege on `schema.table` gets: the same
+/// code and message as `HiveError::NotFound`, so a denial cannot be told
+/// apart from a table that never existed.
+fn hive_table_not_found(schema: &str, table: &str) -> SqeError {
+    sqe_catalog::hive::HiveError::NotFound(format!("{schema}.{table}")).into()
+}
+
+/// A Hive DDL statement given a 1- or 2-part name: there is no current
+/// Hive root to resolve it against.
+fn hive_needs_qualified_name(statement: &str) -> SqeError {
+    SqeError::with_code(
+        SqeErrorCode::InvalidArguments,
+        format!(
+            "hive_external: {statement} needs a catalog-qualified name (e.g. \
+             `lake.sales.orders`)"
+        ),
+    )
+}
+
 pub(crate) fn hive_drop_target_missing(err: &SqeError) -> bool {
     err.to_string().contains("table not found")
 }
@@ -143,9 +162,10 @@ pub(crate) fn hive_session_caller(user: &SessionUser) -> TvfCaller {
 /// Two locations overlap when either key is a prefix of the other.
 fn location_key(location: &str) -> Result<String, SqeError> {
     let url = datafusion::datasource::listing::ListingTableUrl::parse(location).map_err(|e| {
-        SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-            "hive_external: location '{location}' does not parse: {e}"
-        ))
+        SqeError::with_code(
+            SqeErrorCode::InvalidArguments,
+            format!("hive_external: location '{location}' does not parse: {e}"),
+        )
     })?;
     let base = url.object_store();
     let base = base.as_str();
@@ -368,7 +388,8 @@ impl HiveDdlHandler {
             .ok_or_else(hive_registries_not_wired)?;
 
         let catalog_name = spec.catalog.as_deref().ok_or_else(|| {
-            SqeError::Execution(
+            SqeError::with_code(
+                SqeErrorCode::InvalidArguments,
                 "CREATE EXTERNAL TABLE needs a catalog-qualified name (e.g. \
                  `lake.sales.orders`); there is no \"current\" Hive root to fall back to"
                     .to_string(),
@@ -390,18 +411,20 @@ impl HiveDdlHandler {
         // failure the first time someone SELECTs from the table.
         if let Some(name) = sqe_sql::hive_ddl::secret_name(spec) {
             self.secrets.get(name).map_err(|e| {
-                SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                    "hive_external: TBLPROPERTIES 'sqe.secret' names '{name}', which is not a \
+                SqeError::with_code(
+                    SqeErrorCode::InvalidArguments,
+                    format!(
+                        "hive_external: TBLPROPERTIES 'sqe.secret' names '{name}', which is not a \
                      known secret: {e}"
-                ))
+                    ),
+                )
             })?;
         }
 
         let created_at = chrono::Utc::now().to_rfc3339();
         let manifest =
             HiveManifest::from_spec(spec, &database, &session.user.username, &created_at);
-        parse_projection(&manifest.parameters, &manifest.partition_keys)
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        parse_projection(&manifest.parameters, &manifest.partition_keys).map_err(SqeError::from)?;
         // Same gate as ADD PARTITION (#717): whoever writes a manifest picks
         // the table's name and LOCATION, so a denied principal must not.
         self.refuse_if_denied(
@@ -430,9 +453,7 @@ impl HiveDdlHandler {
                     .await?;
                 }
                 Err(sqe_catalog::hive::HiveError::NotFound(_)) => {}
-                Err(e) => {
-                    return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))
-                }
+                Err(e) => return Err(e.into()),
             }
         }
         self.refuse_overlapping_location(
@@ -447,7 +468,7 @@ impl HiveDdlHandler {
         store
             .put(&manifest, spec.if_not_exists)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+            .map_err(SqeError::from)?;
 
         self.invalidate_manifest(&database, &spec.name);
         self.emit_audit_event(
@@ -482,16 +503,12 @@ impl HiveDdlHandler {
             table,
         } = table_ref
         else {
-            return Err(SqeError::Execution(
-                "hive_external: DROP TABLE needs a catalog-qualified name (e.g. \
-                 `lake.sales.orders`)"
-                    .to_string(),
-            ));
+            return Err(hive_needs_qualified_name("DROP TABLE"));
         };
 
         if purge {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::NotSupported,
                 format!(
                     "hive_external: DROP TABLE ... PURGE is not supported for Hive external tables \
                  ({schema}.{table}): PURGE deletes the underlying data, which an external \
@@ -505,12 +522,16 @@ impl HiveDdlHandler {
         let store = self.store_for(catalog, &session.user)?;
         // A missing table surfaces here with `HiveError::NotFound`'s "table
         // not found" wording, which `hive_drop_target_missing` still matches.
-        let manifest = store
-            .get(schema, table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
-        self.refuse_if_denied(&session.user, catalog, schema, table, &manifest, "DROP TABLE")
-            .await?;
+        let manifest = store.get(schema, table).await.map_err(SqeError::from)?;
+        self.refuse_if_denied(
+            &session.user,
+            catalog,
+            schema,
+            table,
+            &manifest,
+            "DROP TABLE",
+        )
+        .await?;
         self.refuse_unless_authorized(
             &session.user,
             catalog,
@@ -521,10 +542,7 @@ impl HiveDdlHandler {
             "DROP TABLE",
         )
         .await?;
-        store
-            .delete(schema, table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        store.delete(schema, table).await.map_err(SqeError::from)?;
 
         self.invalidate_manifest(schema, table);
         self.emit_audit_event(session, catalog, schema, table, "DROP TABLE");
@@ -557,32 +575,24 @@ impl HiveDdlHandler {
             table,
         } = table_ref
         else {
-            return Err(SqeError::Execution(
-                "hive_external: SHOW CREATE TABLE needs a catalog-qualified name (e.g. \
-                 `lake.sales.orders`)"
-                    .to_string(),
-            ));
+            return Err(hive_needs_qualified_name("SHOW CREATE TABLE"));
         };
         let store = self.source_for(catalog)?;
-        let manifest = store
-            .get(schema, table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        let manifest = store.get(schema, table).await.map_err(SqeError::from)?;
 
-        let policy = self.resolve_policy(user, catalog, schema, table, &manifest).await;
+        let policy = self
+            .resolve_policy(user, catalog, schema, table, &manifest)
+            .await;
         if policy_denies_all(&policy) {
             // Identical wording to `HiveManifestStore::get`'s own not-found
             // error (see `HiveError::NotFound`'s `Display`): a caller with
             // zero privilege must not be able to distinguish "denied" from
             // "never existed" by the error text alone.
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "hive_external: table not found: {schema}.{table}"
-            )));
+            return Err(hive_table_not_found(schema, table));
         }
 
         let mut spec = sqe_catalog::hive::hive_spec_from_manifest(catalog, &manifest);
-        spec.columns
-            .retain(|c| !policy.is_restricted(&c.name));
+        spec.columns.retain(|c| !policy.is_restricted(&c.name));
         spec.partition_keys
             .retain(|c| !policy.is_restricted(&c.name));
         Ok(sqe_catalog::hive::render_hive_create_table_ddl(&spec))
@@ -621,9 +631,7 @@ impl HiveDdlHandler {
         database: &str,
     ) -> Result<Vec<String>, SqeError> {
         let store = self.source_for(root)?;
-        let to_sqe = |e: sqe_catalog::hive::HiveError| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string())
-        };
+        let to_sqe = SqeError::from;
 
         if self.policy_store.is_none() {
             return store.list_tables(database).await.map_err(to_sqe);
@@ -680,9 +688,7 @@ impl HiveDdlHandler {
         store: &Arc<dyn sqe_catalog::hive::source::HiveMetadataSource>,
         database: &str,
     ) -> Result<Vec<HiveManifest>, SqeError> {
-        let to_sqe = |e: sqe_catalog::hive::HiveError| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string())
-        };
+        let to_sqe = SqeError::from;
         match store.list_manifests(database).await.map_err(to_sqe)? {
             Some(listed) => {
                 if let Some(cache) = &self.manifest_cache {
@@ -725,10 +731,7 @@ impl HiveDdlHandler {
     /// tables), so this is the source's own answer.
     pub async fn list_databases(&self, root: &str) -> Result<Vec<String>, SqeError> {
         let source = self.source_for(root)?;
-        let mut names = source
-            .list_databases()
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        let mut names = source.list_databases().await.map_err(SqeError::from)?;
         names.sort();
         Ok(names)
     }
@@ -763,8 +766,8 @@ impl HiveDdlHandler {
             if policy.is_restricted(&column.name) {
                 continue;
             }
-            let data_type = sqe_catalog::hive::serde_map::arrow_type(&column.r#type)
-                .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+            let data_type =
+                sqe_catalog::hive::serde_map::arrow_type(&column.r#type).map_err(SqeError::from)?;
             columns.push(HiveDescribedColumn {
                 name: column.name.clone(),
                 data_type: sqe_trino_compat::types::arrow_to_declared_trino_type(&data_type),
@@ -854,9 +857,7 @@ impl HiveDdlHandler {
             .resolve_policy(user, root, database, table, &manifest)
             .await;
         if policy_denies_all(&policy) {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "hive_external: table not found: {database}.{table}"
-            )));
+            return Err(hive_table_not_found(database, table));
         }
         Ok((manifest, policy))
     }
@@ -881,9 +882,7 @@ impl HiveDdlHandler {
         table: &str,
     ) -> Result<HiveManifest, SqeError> {
         let source = self.source_for(root)?;
-        let to_sqe = |e: sqe_catalog::hive::HiveError| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string())
-        };
+        let to_sqe = SqeError::from;
         let Some(cache) = &self.manifest_cache else {
             return source.get(database, table).await.map_err(to_sqe);
         };
@@ -913,10 +912,7 @@ impl HiveDdlHandler {
         // A catalog scope (#908) allows writes only into its read_write catalogs.
         session.check_catalog_write(&root)?;
         let store = self.store_for(&root, &session.user)?;
-        let mut manifest = store
-            .get(&database, &table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        let mut manifest = store.get(&database, &table).await.map_err(SqeError::from)?;
         self.refuse_if_denied(
             &session.user,
             &root,
@@ -927,19 +923,13 @@ impl HiveDdlHandler {
         )
         .await?;
         if let Some(location) = spec.location.as_deref() {
-            self.refuse_overlapping_location(
-                &root,
-                &session.user,
-                &database,
-                &table,
-                &[location],
-            )
-            .await?;
+            self.refuse_overlapping_location(&root, &session.user, &database, &table, &[location])
+                .await?;
         }
 
         sqe_catalog::hive::partition::add_partition(&store, &mut manifest, &spec, if_not_exists)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+            .map_err(SqeError::from)?;
 
         self.invalidate_manifest(&database, &table);
         self.emit_audit_event(
@@ -966,7 +956,7 @@ impl HiveDdlHandler {
         let (root, database, table) = self.full_hive_name(table_ref)?;
         if purge {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::NotSupported,
                 format!(
                     "hive_external: ALTER TABLE ... DROP PARTITION ... PURGE is not supported for \
                  Hive external tables ({database}.{table}): PURGE deletes the underlying data, \
@@ -977,10 +967,7 @@ impl HiveDdlHandler {
         // A catalog scope (#908) allows writes only into its read_write catalogs.
         session.check_catalog_write(&root)?;
         let store = self.store_for(&root, &session.user)?;
-        let mut manifest = store
-            .get(&database, &table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        let mut manifest = store.get(&database, &table).await.map_err(SqeError::from)?;
         self.refuse_if_denied(
             &session.user,
             &root,
@@ -993,7 +980,7 @@ impl HiveDdlHandler {
 
         sqe_catalog::hive::partition::drop_partition(&store, &mut manifest, &spec, if_exists)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+            .map_err(SqeError::from)?;
 
         self.invalidate_manifest(&database, &table);
         self.emit_audit_event(
@@ -1071,10 +1058,17 @@ impl HiveDdlHandler {
             // failure itself, so the error names the path the statement
             // actually took rather than the gate in front of it.
             Err(sqe_catalog::hive::HiveError::NotFound(_)) => return Ok(()),
-            Err(e) => return Err(SqeError::Execution(e.to_string())),
+            Err(e) => return Err(e.into()),
         };
-        self.refuse_if_denied(&session.user, &root, &database, &table, &manifest, statement)
-            .await
+        self.refuse_if_denied(
+            &session.user,
+            &root,
+            &database,
+            &table,
+            &manifest,
+            statement,
+        )
+        .await
     }
 
     async fn repair_index(
@@ -1087,12 +1081,16 @@ impl HiveDdlHandler {
         // A catalog scope (#908) allows writes only into its read_write catalogs.
         session.check_catalog_write(&root)?;
         let store = self.store_for(&root, &session.user)?;
-        let mut manifest = store
-            .get(&database, &table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
-        self.refuse_if_denied(&session.user, &root, &database, &table, &manifest, audit_label)
-            .await?;
+        let mut manifest = store.get(&database, &table).await.map_err(SqeError::from)?;
+        self.refuse_if_denied(
+            &session.user,
+            &root,
+            &database,
+            &table,
+            &manifest,
+            audit_label,
+        )
+        .await?;
 
         let count = sqe_catalog::hive::partition::msck_repair(
             &store,
@@ -1100,7 +1098,7 @@ impl HiveDdlHandler {
             store.limits().max_partition_index_entries,
         )
         .await
-        .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        .map_err(SqeError::from)?;
 
         // Invalidate BEFORE returning. `HiveMetadataCache` has a 60s TTL, so a
         // correct index update is still invisible for up to a minute without
@@ -1121,24 +1119,19 @@ impl HiveDdlHandler {
     ) -> Result<Vec<String>, SqeError> {
         let (root, database, table) = self.full_hive_name(table_ref)?;
         let store = self.store_for(&root, user)?;
-        let manifest = store
-            .get(&database, &table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        let manifest = store.get(&database, &table).await.map_err(SqeError::from)?;
 
         let policy = self
             .resolve_policy(user, &root, &database, &table, &manifest)
             .await;
         if policy_denies_all(&policy) {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "hive_external: table not found: {database}.{table}"
-            )));
+            return Err(hive_table_not_found(&database, &table));
         }
 
         Ok(
             sqe_catalog::hive::partition::list_partitions(&store, &manifest)
                 .await
-                .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?
+                .map_err(SqeError::from)?
                 .into_iter()
                 .map(|p| p.spec)
                 .collect(),
@@ -1156,23 +1149,21 @@ impl HiveDdlHandler {
         // A catalog scope (#908) allows writes only into its read_write catalogs.
         session.check_catalog_write(&root)?;
         let store = self.store_for(&root, &session.user)?;
-        let mut manifest = store
-            .get(&database, &table)
-            .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+        let mut manifest = store.get(&database, &table).await.map_err(SqeError::from)?;
 
         let policy = self
             .resolve_policy(&session.user, &root, &database, &table, &manifest)
             .await;
         if policy_denies_all(&policy) {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "hive_external: ANALYZE TABLE denied on {database}.{table}"
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::AccessDenied,
+                format!("hive_external: ANALYZE TABLE denied on {database}.{table}"),
+            ));
         }
 
         let stats = sqe_catalog::hive::partition::analyze_table(&store, &mut manifest)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string()))?;
+            .map_err(SqeError::from)?;
         self.invalidate_manifest(&database, &table);
         self.emit_audit_event(session, &root, &database, &table, "ANALYZE TABLE");
         Ok(stats)
@@ -1191,10 +1182,10 @@ impl HiveDdlHandler {
                 database,
                 table,
             } => Ok((root, database, table)),
-            crate::hive_ddl_handler::TableKind::Iceberg => Err(SqeError::Execution(
+            crate::hive_ddl_handler::TableKind::Iceberg => Err(SqeError::with_code(
+                SqeErrorCode::InvalidArguments,
                 "hive_external: this statement needs a catalog-qualified Hive table name \
-                 (e.g. `lake.sales.orders`)"
-                    .to_string(),
+                 (e.g. `lake.sales.orders`)",
             )),
         }
     }
@@ -1290,9 +1281,10 @@ impl HiveDdlHandler {
             .resolve_policy(user, root, database, table, manifest)
             .await;
         if policy_denies_all(&policy) {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "hive_external: {statement} denied on {database}.{table}"
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::AccessDenied,
+                format!("hive_external: {statement} denied on {database}.{table}"),
+            ));
         }
         Ok(())
     }
@@ -1313,10 +1305,13 @@ impl HiveDdlHandler {
             .find(|(name, _)| name == catalog_name)
             .map(|(_, root)| root.source())
             .ok_or_else(|| {
-                SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                    "hive root '{catalog_name}' is not attached; attach it with ATTACH \
+                SqeError::with_code(
+                    SqeErrorCode::CatalogNotFound,
+                    format!(
+                        "hive root '{catalog_name}' is not attached; attach it with ATTACH \
                      ... TYPE hive_external (or configure it under [[hive.roots]])"
-                ))
+                    ),
+                )
             })
     }
 
@@ -1401,11 +1396,14 @@ impl HiveDdlHandler {
         {
             return Ok(());
         }
-        Err(SqeError::with_code(SqeErrorCode::AccessDenied, format!(
+        Err(SqeError::with_code(
+            SqeErrorCode::AccessDenied,
+            format!(
             "403 Forbidden: hive_external: {statement} on {database}.{table} requires an admin \
              role, ownership of the table, or a {} grant on it",
             privilege.access_type()
-        )))
+        ),
+        ))
     }
 
     /// Refuse a non-admin `locations` (a new table's LOCATION, or an
@@ -1438,9 +1436,7 @@ impl HiveDdlHandler {
         if self.is_admin(user) {
             return Ok(());
         }
-        let to_sqe = |e: sqe_catalog::hive::HiveError| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, e.to_string())
-        };
+        let to_sqe = SqeError::from;
         let mine = locations
             .iter()
             .map(|l| location_key(l))
@@ -1513,12 +1509,15 @@ impl HiveDdlHandler {
                         )
                         .await
                 {
-                    return Err(SqeError::with_code(SqeErrorCode::AccessDenied, format!(
-                        "403 Forbidden: hive_external: location overlaps the location of \
+                    return Err(SqeError::with_code(
+                        SqeErrorCode::AccessDenied,
+                        format!(
+                            "403 Forbidden: hive_external: location overlaps the location of \
                          another table in catalog '{catalog_name}'; only an admin, its owner, \
                          or a holder of an alter grant on it may define a table or partition \
                          over that table's files"
-                    )));
+                        ),
+                    ));
                 }
             }
         }
@@ -1538,21 +1537,27 @@ impl HiveDdlHandler {
             .find(|(name, _)| name == catalog_name)
             .map(|(_, root)| root)
             .ok_or_else(|| {
-                SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                    "hive root '{catalog_name}' is not attached; attach it with ATTACH \
+                SqeError::with_code(
+                    SqeErrorCode::CatalogNotFound,
+                    format!(
+                        "hive root '{catalog_name}' is not attached; attach it with ATTACH \
                      ... TYPE hive_external (or configure it under [[hive.roots]]) before \
                      creating tables in it"
-                ))
+                    ),
+                )
             })?;
         // A root over a metastore SQE does not own has nothing to write a
         // manifest to. Say so rather than failing further in on a
         // half-applied change.
         root.sidecar().ok_or_else(|| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+            SqeError::with_code(
+                SqeErrorCode::NotSupported,
+                format!(
                 "catalog '{catalog_name}' reads an external metastore that SQE does not own, so \
                  this statement is not available on it; make the change where the metastore owns \
                  the definition"
-            ))
+            ),
+            )
         })
     }
 
