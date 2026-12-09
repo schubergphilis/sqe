@@ -3402,6 +3402,10 @@ fn required_bind(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "flight_sql_error_tests.rs"]
+mod error_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

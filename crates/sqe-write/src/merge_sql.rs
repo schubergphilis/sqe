@@ -229,6 +229,52 @@ fn set_assignments(update: &MergeUpdateExpr) -> &[Assignment] {
     }
 }
 
+/// The column a `SET` assignment writes: the last part of its name, as
+/// written (`t.c`, `"c"` and `c` all name `c`). `None` for a tuple target.
+pub(crate) fn assignment_column(target: &sqlparser::ast::AssignmentTarget) -> Option<String> {
+    match target {
+        sqlparser::ast::AssignmentTarget::ColumnName(name) => name
+            .0
+            .last()
+            .and_then(|p| p.as_ident())
+            .map(|i| i.value.clone()),
+        sqlparser::ast::AssignmentTarget::Tuple(_) => None,
+    }
+}
+
+/// Refuse a `SET` list that names a column the target does not have, names
+/// one column twice, or assigns a tuple. Without this an unknown column is
+/// dropped without a word and the statement reports success for a write it
+/// never made.
+pub(crate) fn check_set_columns(
+    statement: &str,
+    assignments: &[Assignment],
+    target_columns: &[String],
+) -> sqe_core::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for a in assignments {
+        let Some(col) = assignment_column(&a.target) else {
+            return Err(SqeError::NotImplemented(format!(
+                "{statement}: tuple assignments (SET (a, b) = ...) are not supported; \
+                 assign each column on its own"
+            )));
+        };
+        if !target_columns.contains(&col) {
+            return Err(SqeError::with_code(
+                sqe_core::SqeErrorCode::ColumnNotFound,
+                format!("{statement}: column \"{col}\" does not exist in the target table"),
+            ));
+        }
+        if !seen.insert(col.clone()) {
+            return Err(SqeError::with_code(
+                sqe_core::SqeErrorCode::InvalidArguments,
+                format!("{statement}: column \"{col}\" is assigned more than once"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The target columns `UPDATE SET *` / `INSERT *` stand for: every user
 /// column (not the V3 row-lineage columns the handler appends), each of which
 /// must exist in the source, as in Spark.
@@ -466,10 +512,14 @@ pub(crate) fn classify_merge_clauses<'a>(
             }
             // MergeAction::Update holds a MergeUpdateExpr; Delete is a struct
             // variant carrying a token.
-            (MergeClauseKind::Matched, MergeAction::Update(update_expr)) => (
-                &mut out.matched,
-                MergeOp::Update(Cow::Borrowed(set_assignments(update_expr))),
-            ),
+            (MergeClauseKind::Matched, MergeAction::Update(update_expr)) => {
+                let assignments = set_assignments(update_expr);
+                check_set_columns("MERGE UPDATE", assignments, names.target_columns)?;
+                (
+                    &mut out.matched,
+                    MergeOp::Update(Cow::Borrowed(assignments)),
+                )
+            }
             (MergeClauseKind::Matched, MergeAction::Delete { .. }) => {
                 (&mut out.matched, MergeOp::Delete)
             }
@@ -480,10 +530,14 @@ pub(crate) fn classify_merge_clauses<'a>(
                 &mut out.not_matched,
                 MergeOp::Insert(&insert_expr.columns, &insert_expr.kind),
             ),
-            (MergeClauseKind::NotMatchedBySource, MergeAction::Update(update_expr)) => (
-                &mut out.by_source,
-                MergeOp::Update(Cow::Borrowed(set_assignments(update_expr))),
-            ),
+            (MergeClauseKind::NotMatchedBySource, MergeAction::Update(update_expr)) => {
+                let assignments = set_assignments(update_expr);
+                check_set_columns("MERGE UPDATE", assignments, names.target_columns)?;
+                (
+                    &mut out.by_source,
+                    MergeOp::Update(Cow::Borrowed(assignments)),
+                )
+            }
             (MergeClauseKind::NotMatchedBySource, MergeAction::Delete { .. }) => {
                 (&mut out.by_source, MergeOp::Delete)
             }
@@ -947,30 +1001,7 @@ pub(crate) fn resolve_update_expr(
     names: &MergeNames<'_>,
 ) -> String {
     for a in assignments {
-        let col_name = match &a.target {
-            sqlparser::ast::AssignmentTarget::ColumnName(name) => {
-                // Could be "t.col" or just "col"
-                let parts: Vec<String> = name
-                    .0
-                    .iter()
-                    .filter_map(|p| p.as_ident())
-                    .map(|i| i.value.clone())
-                    .collect();
-                parts.last().cloned().unwrap_or_default()
-            }
-            sqlparser::ast::AssignmentTarget::Tuple(names) => names
-                .first()
-                .map(|n| {
-                    let parts: Vec<String> =
-                        n.0.iter()
-                            .filter_map(|p| p.as_ident())
-                            .map(|i| i.value.clone())
-                            .collect();
-                    parts.last().cloned().unwrap_or_default()
-                })
-                .unwrap_or_default(),
-        };
-        if col_name == col {
+        if assignment_column(&a.target).as_deref() == Some(col) {
             // Rewrite alias references to MemTable names
             return rewrite_aliases(format!("{}", a.value), names);
         }

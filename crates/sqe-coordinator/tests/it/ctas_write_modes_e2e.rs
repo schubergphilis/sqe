@@ -585,8 +585,9 @@ async fn show_create_table_round_trips_its_column_types() {
         .execute(&session, missing_sql, None)
         .await
         .expect_err("SHOW CREATE TABLE of a missing table");
-    assert!(
-        missing.to_string().contains("table not found"),
+    assert_eq!(
+        missing.error_code(),
+        sqe_core::SqeErrorCode::TableNotFound,
         "err: {missing}"
     );
 

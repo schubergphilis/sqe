@@ -1242,7 +1242,7 @@ impl CatalogOps {
                             None if *if_exists => {}
                             None => {
                                 return Err(SqeError::with_code(
-                                    SqeErrorCode::ExecutionFailed,
+                                    SqeErrorCode::ColumnNotFound,
                                     format!("Column '{col}' not found in table '{table_ident}'"),
                                 ));
                             }
@@ -1262,7 +1262,7 @@ impl CatalogOps {
                         .position(|f| f.name == old_name)
                         .ok_or_else(|| {
                             SqeError::with_code(
-                                SqeErrorCode::ExecutionFailed,
+                                SqeErrorCode::ColumnNotFound,
                                 format!("Column '{old_name}' not found in table '{table_ident}'"),
                             )
                         })?;
@@ -1289,7 +1289,7 @@ impl CatalogOps {
                     let col = col_folded.as_str();
                     let pos = fields.iter().position(|f| f.name == col).ok_or_else(|| {
                         SqeError::with_code(
-                            SqeErrorCode::ExecutionFailed,
+                            SqeErrorCode::ColumnNotFound,
                             format!("Column '{col}' not found in table '{table_ident}'"),
                         )
                     })?;
@@ -1559,7 +1559,7 @@ impl CatalogOps {
                 return Ok(());
             }
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::ColumnNotFound,
                 format!("Column '{top}' not found in table '{table_ident}'"),
             ));
         };
@@ -1680,7 +1680,7 @@ impl CatalogOps {
         let (top, rest) = path.split_first().expect("nested path has >= 2 parts");
         let Some(idx) = fields.iter().position(|f| &f.name == top) else {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::ColumnNotFound,
                 format!("Column '{top}' not found in table '{table_ident}'"),
             ));
         };
@@ -2512,7 +2512,7 @@ impl CatalogOps {
                     .find(|f| f.name == source_name)
                     .map(|f| f.id)
                     .ok_or_else(|| {
-                        SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+                        SqeError::with_code(SqeErrorCode::ColumnNotFound, format!(
                             "ALTER TABLE PARTITION FIELD: column '{source_name}' not found in table schema"
                         ))
                     })?;

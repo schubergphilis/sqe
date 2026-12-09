@@ -207,17 +207,20 @@ async fn describe_table_aliases_to_show_columns() {
 // Security guard: a table name containing a single quote must be escaped into
 // the information_schema query (SHOW COLUMNS / DESCRIBE), not break it. Without
 // escaping, `WHERE table_name = 'weird'name'` is a SQL error (or injection);
-// with escaping it is a valid query that simply matches no table.
+// with escaping it is a valid query that matches no table, so the answer is
+// TableNotFound for the quoted name, never a parse or syntax error.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs:polaris"]
 async fn describe_with_quote_in_name_is_escaped_not_injected() {
     let (session, handler) = crate::common::setup_handler().await;
-    let r = handler
+    let err = handler
         .execute(&session, "DESCRIBE \"weird'name\"", None)
-        .await;
-    assert!(
-        r.is_ok(),
-        "escaped name must produce valid SQL (no injection/parse error), got: {r:?}"
+        .await
+        .expect_err("no table is named weird'name");
+    assert_eq!(
+        err.error_code(),
+        sqe_core::SqeErrorCode::TableNotFound,
+        "escaped name must produce valid SQL (no injection/parse error), got: {err:?}"
     );
 }
 

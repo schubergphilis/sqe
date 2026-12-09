@@ -934,7 +934,7 @@ pub fn apply_stamped_schema(
                 )
                 .map_err(|e| {
                     SqeError::with_code(
-                        SqeErrorCode::ExecutionFailed,
+                        SqeErrorCode::InvalidCast,
                         format!(
                             "Failed to cast column '{}' from {:?} to {:?}: {e}",
                             stamped_schema.field(i).name(),
