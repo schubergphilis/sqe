@@ -717,7 +717,7 @@ pub(crate) fn table_location_url(location: &str) -> Result<ListingTableUrl, Hive
         format!("{location}/")
     };
     ListingTableUrl::parse(&normalized)
-        .map_err(|e| HiveError::Validation(format!("invalid location `{location}`: {e}")))
+        .map_err(|e| HiveError::Invalid(format!("invalid location `{location}`: {e}")))
 }
 
 /// The Arrow schema for the columns physically stored in the data files:

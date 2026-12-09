@@ -140,7 +140,7 @@ impl HiveManifestStore {
 
     /// Write a manifest. When `if_not_exists` is `true`, an existing
     /// manifest at the same path is left untouched and this returns
-    /// `HiveError::Validation` naming the table.
+    /// `HiveError::TableExists` naming the table.
     ///
     /// `storage_descriptor.location` is validated up front, same as
     /// [`HiveManifestStore::get`]: a `CREATE EXTERNAL TABLE` naming a
@@ -179,7 +179,7 @@ impl HiveManifestStore {
             .await
         {
             Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. }) => Err(HiveError::Validation(format!(
+            Err(object_store::Error::AlreadyExists { .. }) => Err(HiveError::TableExists(format!(
                 "table `{table_ref}` already exists"
             ))),
             // The backing store does not implement a conditional put at all
@@ -200,7 +200,7 @@ impl HiveManifestStore {
                      falling back to a non-atomic head-then-put (last-writer-wins)"
                 );
                 match self.store.head(&path).await {
-                    Ok(_) => Err(HiveError::Validation(format!(
+                    Ok(_) => Err(HiveError::TableExists(format!(
                         "table `{table_ref}` already exists"
                     ))),
                     Err(object_store::Error::NotFound { .. }) => self

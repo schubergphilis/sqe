@@ -1454,6 +1454,9 @@ impl HiveDdlHandler {
                     Err(sqe_catalog::hive::HiveError::NotFound(_)) => continue,
                     Err(
                         e @ (sqe_catalog::hive::HiveError::Validation(_)
+                        | sqe_catalog::hive::HiveError::Invalid(_)
+                        | sqe_catalog::hive::HiveError::Unsupported(_)
+                        | sqe_catalog::hive::HiveError::TableExists(_)
                         | sqe_catalog::hive::HiveError::Forbidden(_)),
                     ) => {
                         tracing::warn!(

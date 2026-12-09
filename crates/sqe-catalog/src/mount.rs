@@ -495,16 +495,14 @@ fn store_for_secret(
         profile: _,
     } = secret
     else {
-        return Err(crate::hive::HiveError::Validation(format!(
+        return Err(crate::hive::HiveError::Invalid(format!(
             "secret '{secret_name}' is type {} but a Hive table's SECRET expects aws",
             secret.type_name()
         )));
     };
 
     let bucket = crate::file_tvf_common::extract_bucket(location).ok_or_else(|| {
-        crate::hive::HiveError::Validation(format!(
-            "could not parse bucket from S3 URL '{location}'"
-        ))
+        crate::hive::HiveError::Invalid(format!("could not parse bucket from S3 URL '{location}'"))
     })?;
 
     let mut builder = object_store::aws::AmazonS3Builder::new().with_bucket_name(bucket);

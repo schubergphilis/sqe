@@ -131,7 +131,7 @@ pub fn resolve_format(m: &HiveManifest) -> Result<ResolvedFormat, HiveError> {
         Some(OPENX_JSON) | Some(HCATALOG_JSON) => HiveFileFormat::Json,
         Some(PARQUET_SERDE) => HiveFileFormat::Parquet,
         Some(other) => {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Unsupported(format!(
                 "SerDe `{other}` is not supported. Supported: {OPEN_CSV}, {LAZY_SIMPLE}, \
                  {OPENX_JSON}, {HCATALOG_JSON}, {PARQUET_SERDE}"
             )))
@@ -155,7 +155,7 @@ pub fn resolve_format(m: &HiveManifest) -> Result<ResolvedFormat, HiveError> {
         None | Some("0") => false,
         Some("1") => true,
         Some(other) => {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Unsupported(format!(
                 "skip.header.line.count = {other} is not supported: DataFusion expresses the \
                  setting as a boolean, so only 0 or 1 can be honored. Strip the extra header \
                  lines from the data, or use 1."
@@ -232,12 +232,12 @@ fn kind_from_input_format(m: &HiveManifest) -> Result<HiveFileFormat, HiveError>
             let keyword = friendly_keyword_for_input_format(other)
                 .map(|k| format!(" ({k})"))
                 .unwrap_or_default();
-            Err(HiveError::Validation(format!(
+            Err(HiveError::Unsupported(format!(
                 "input format `{other}`{keyword} is not supported. Supported: \
                  {TEXT_INPUT_FORMAT}, {PARQUET_INPUT_FORMAT}"
             )))
         }
-        None => Err(HiveError::Validation(
+        None => Err(HiveError::Unsupported(
             "no ROW FORMAT SERDE and no STORED AS/INPUTFORMAT this release recognizes \
              identified a readable format"
                 .to_string(),
@@ -278,7 +278,7 @@ fn single_byte(props: &BTreeMap<String, String>, keys: &[&str]) -> Result<Option
             // `serde_properties` is a `BTreeMap<String, String>`, not
             // `Vec<u8>`. Without naming that, the error reads like a parser
             // bug rather than the real constraint it is.
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Unsupported(format!(
                 "{key} = `{value}` is {} bytes, not one: a delimiter byte above 127 is not \
                  supported here because this property is stored as UTF-8 text, not raw bytes",
                 bytes.len()
@@ -305,15 +305,15 @@ pub fn arrow_type(sql_type: &str) -> Result<DataType, HiveError> {
         let inner = rest.trim_start_matches('(').trim_end_matches(')');
         let (p, s) = inner
             .split_once(',')
-            .ok_or_else(|| HiveError::Validation(format!("type `{sql_type}` is not supported")))?;
+            .ok_or_else(|| HiveError::Unsupported(format!("type `{sql_type}` is not supported")))?;
         let precision: u8 = p
             .trim()
             .parse()
-            .map_err(|_| HiveError::Validation(format!("type `{sql_type}` is not supported")))?;
+            .map_err(|_| HiveError::Unsupported(format!("type `{sql_type}` is not supported")))?;
         let scale: i8 = s
             .trim()
             .parse()
-            .map_err(|_| HiveError::Validation(format!("type `{sql_type}` is not supported")))?;
+            .map_err(|_| HiveError::Unsupported(format!("type `{sql_type}` is not supported")))?;
         return Ok(DataType::Decimal128(precision, scale));
     }
 
@@ -334,7 +334,7 @@ pub fn arrow_type(sql_type: &str) -> Result<DataType, HiveError> {
             .split_first()
             .and_then(|(k, rest)| rest.first().map(|v| ((*k).to_string(), v.to_string())))
             .ok_or_else(|| {
-                HiveError::Validation(format!("type `{sql_type}` needs a key and a value type"))
+                HiveError::Invalid(format!("type `{sql_type}` needs a key and a value type"))
             })?;
         let key = arrow_type(&k)?;
         let value = arrow_type(&v)?;
@@ -358,14 +358,14 @@ pub fn arrow_type(sql_type: &str) -> Result<DataType, HiveError> {
         let mut fields = Vec::new();
         for part in split_top_level(inner) {
             let (name, ty) = split_field_decl(&part).ok_or_else(|| {
-                HiveError::Validation(format!(
+                HiveError::Invalid(format!(
                     "struct member `{part}` in `{sql_type}` is not `name:type`"
                 ))
             })?;
             fields.push(Field::new(name, arrow_type(&ty)?, true));
         }
         if fields.is_empty() {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "type `{sql_type}` declares no members"
             )));
         }
@@ -373,7 +373,7 @@ pub fn arrow_type(sql_type: &str) -> Result<DataType, HiveError> {
     }
 
     if t.contains('<') {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Unsupported(format!(
             "type `{sql_type}` is a nested type this release does not read; array, map and \
              struct are supported"
         )));
@@ -398,7 +398,7 @@ pub fn arrow_type(sql_type: &str) -> Result<DataType, HiveError> {
             datafusion::arrow::datatypes::TimeUnit::Microsecond,
             None,
         )),
-        _ => Err(HiveError::Validation(format!(
+        _ => Err(HiveError::Unsupported(format!(
             "type `{sql_type}` is not supported"
         ))),
     }

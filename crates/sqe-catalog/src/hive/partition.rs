@@ -69,7 +69,7 @@ pub async fn add_partition(
 ) -> Result<(), HiveError> {
     let values = typed_values(manifest, &spec.values)?;
     if projection_enabled(&manifest.parameters) {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Unsupported(format!(
             "ALTER TABLE ... ADD PARTITION is not supported on {}.{} because partition \
              projection owns the partition set; change the projection.* TBLPROPERTIES instead",
             manifest.database_name, manifest.name
@@ -98,7 +98,7 @@ pub async fn add_partition(
         if if_not_exists {
             return Ok(());
         }
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "partition {} already exists (at {}); add IF NOT EXISTS to make this a no-op",
             render_spec(&manifest.partition_keys, &values),
             existing.location
@@ -141,7 +141,7 @@ pub async fn drop_partition(
     let values = typed_values(manifest, &spec.values)?;
 
     if projection_enabled(&manifest.parameters) {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Unsupported(format!(
             "ALTER TABLE ... DROP PARTITION is not supported on {}.{} because partition \
              projection owns the partition set; change the projection.* TBLPROPERTIES instead",
             manifest.database_name, manifest.name
@@ -162,7 +162,7 @@ pub async fn drop_partition(
         } else {
             "add IF EXISTS to make this a no-op"
         };
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "partition {} does not exist in the partition index; {hint}",
             render_spec(&manifest.partition_keys, &values)
         )));
@@ -241,7 +241,7 @@ pub async fn msck_repair(
     }
 
     if groups.len() > max_entries {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "MSCK REPAIR TABLE found {} partitions, exceeding the cap of {max_entries}. Raise \
              [hive] manifest_max_partition_index_entries if the table genuinely has this many.",
             groups.len()
@@ -333,7 +333,7 @@ fn typed_values(
     let mut out = BTreeMap::new();
     for (key, value) in raw {
         let Some(sql_type) = declared.get(key.as_str()) else {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "`{key}` is not a declared partition key of {}.{} (declared: {})",
                 manifest.database_name,
                 manifest.name,
@@ -345,14 +345,14 @@ fn typed_values(
             )));
         };
         if value != HIVE_DEFAULT_PARTITION {
-            parse_typed_partition_value(value, sql_type).map_err(|e| HiveError::Validation(e.to_string()))?;
+            parse_typed_partition_value(value, sql_type)?;
         }
         out.insert(key.clone(), value.clone());
     }
 
     for key in declared.keys() {
         if !out.contains_key(*key) {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "partition spec is missing declared partition key `{key}`"
             )));
         }
@@ -407,7 +407,7 @@ fn derive_location(
     }
     for k in keys {
         let v = values.get(&k.name).ok_or_else(|| {
-            HiveError::Validation(format!(
+            HiveError::Invalid(format!(
                 "partition spec is missing declared partition key `{}`",
                 k.name
             ))
@@ -416,7 +416,7 @@ fn derive_location(
         // already round-tripped through the tokenizer. A `/` inside a value
         // would corrupt the layout, so refuse rather than mangle.
         if v.contains('/') {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "partition value `{v}` contains `/`, which cannot be written into a \
                  k=v/ directory layout; give an explicit LOCATION instead"
             )));
@@ -467,7 +467,7 @@ fn data_store_for(
     let loc_key = (loc_url.scheme(), loc_url.host_str(), loc_url.port());
     let root_key = (root_url.scheme(), root_url.host_str(), root_url.port());
     if loc_key != root_key {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "location `{location}` is on a different scheme/host than the warehouse root \
              `{}`; index maintenance currently requires both under one root",
             root_url
@@ -483,7 +483,7 @@ fn table_url_of(location: &str) -> Result<ListingTableUrl, HiveError> {
         format!("{location}/")
     };
     ListingTableUrl::parse(&normalized)
-        .map_err(|e| HiveError::Validation(format!("invalid location `{location}`: {e}")))
+        .map_err(|e| HiveError::Invalid(format!("invalid location `{location}`: {e}")))
 }
 
 /// `dt=2026-01-02/region=eu`, Hive/Athena rendering in *declaration* order
