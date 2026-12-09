@@ -100,11 +100,14 @@ fn check_insert_arity(
 ) -> sqe_core::Result<()> {
     let target_fields = target_schema.as_struct().fields();
     if source_columns.len() != target_fields.len() {
-        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-            "INSERT has {} columns but target has {}",
-            source_columns.len(),
-            target_fields.len()
-        )));
+        return Err(SqeError::with_code(
+            SqeErrorCode::SemanticError,
+            format!(
+                "INSERT has {} columns but target has {}",
+                source_columns.len(),
+                target_fields.len()
+            ),
+        ));
     }
     let swapped: Vec<String> = source_columns
         .iter()
@@ -664,10 +667,31 @@ fn lineage_target_parts(
 /// Build an Arrow schema from the Iceberg table's current schema. Used
 /// to drive the policy probe that resolves row filters and column masks
 /// for the DELETE / UPDATE WHERE evaluator.
+/// Refuse an UPDATE whose `SET` names a column the table does not have (see
+/// [`crate::merge_sql::check_set_columns`]), before any file is read.
+fn check_update_set_columns(
+    table: &IcebergTable,
+    assignments: &[sqlparser::ast::Assignment],
+) -> sqe_core::Result<()> {
+    let columns: Vec<String> = table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    crate::merge_sql::check_set_columns("UPDATE", assignments, &columns)
+}
+
 fn build_arrow_schema_for_table(table: &IcebergTable) -> sqe_core::Result<Arc<ArrowSchema>> {
     let iceberg_schema = table.metadata().current_schema();
-    let arrow_schema = iceberg::arrow::schema_to_arrow_schema(iceberg_schema)
-        .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Iceberg -> Arrow schema: {e}")))?;
+    let arrow_schema = iceberg::arrow::schema_to_arrow_schema(iceberg_schema).map_err(|e| {
+        SqeError::with_code(
+            SqeErrorCode::ExecutionFailed,
+            format!("Iceberg -> Arrow schema: {e}"),
+        )
+    })?;
     Ok(Arc::new(arrow_schema))
 }
 
@@ -4242,6 +4266,7 @@ impl WriteHandler {
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
         catalog.check_write_access(&table_ident, &table).await?;
+        check_update_set_columns(&table, assignments)?;
 
         // Snapshot-independent setup runs once. Schema, policy predicates, and
         // lifted IN-subqueries do not depend on the data snapshot, so they are
@@ -4572,6 +4597,7 @@ impl WriteHandler {
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
         catalog.check_write_access(&table_ident, &table).await?;
+        check_update_set_columns(&table, assignments)?;
 
         // MoR UPDATE requires declared identifier-field-ids (primary key)
         // so we can emit an equality delete for the old row. Without a PK
@@ -6953,10 +6979,11 @@ impl WriteHandler {
         let df = sqe_catalog::file_tvf_prepare::plan_sql(ctx, &eval_sql)
             .await
             .map_err(|e| {
-                SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
-                    format!("Failed to evaluate WHERE clause: {e}"),
-                )
+                // Planning fails on the user's predicate (an unknown column,
+                // a type error): keep DataFusion's code, a client error,
+                // rather than reporting it as an engine failure.
+                let message = format!("Failed to evaluate WHERE clause: {e}");
+                SqeError::with_code(SqeError::from(e).error_code(), message)
             })?;
         let df = self.enforce_dml_eval(ctx, session, df).await?;
         let result_batches: Vec<RecordBatch> = df.collect().await.map_err(|e| {
@@ -8103,19 +8130,13 @@ pub(crate) fn decorrelate_scalar_subqueries(
     assignments: &[sqlparser::ast::Assignment],
     target_name: &str,
 ) -> (Vec<DecorrelatedAssignment>, Vec<String>) {
-    use sqlparser::ast::AssignmentTarget;
-
     let mut out_assignments: Vec<DecorrelatedAssignment> = Vec::with_capacity(assignments.len());
     let mut joins: Vec<String> = Vec::new();
     let mut next_idx = 0usize;
 
     for a in assignments {
-        let col_name = match &a.target {
-            AssignmentTarget::ColumnName(name) => format!("{name}"),
-            AssignmentTarget::Tuple(names) => {
-                names.first().map(|n| format!("{n}")).unwrap_or_default()
-            }
-        };
+        // `check_set_columns` refused tuple targets before this runs.
+        let col_name = crate::merge_sql::assignment_column(&a.target).unwrap_or_default();
         let mut expr = a.value.clone();
         rewrite_subqueries_in_expr(&mut expr, target_name, &mut next_idx, &mut joins);
         out_assignments.push(DecorrelatedAssignment {
@@ -14213,6 +14234,7 @@ s3_path_style = true
     mod committing {
         mod format_version;
         mod schema_tag_projection;
+        mod set_columns;
         mod shape_replace;
         mod tag_audit;
         mod tag_guard;

@@ -524,6 +524,20 @@ fn datafusion_error_code(e: &DataFusionError) -> SqeErrorCode {
         DataFusionError::SQL(_, _) => SqeErrorCode::ParseError,
         DataFusionError::Internal(_) => SqeErrorCode::InternalError,
         DataFusionError::Execution(_) => SqeErrorCode::ExecutionFailed,
+        // Arrow's kernels report `1 / 0` this way; it is the statement's
+        // arithmetic, a client error, not an engine fault.
+        DataFusionError::ArrowError(inner, _)
+            if matches!(**inner, datafusion::arrow::error::ArrowError::DivideByZero) =>
+        {
+            SqeErrorCode::DivisionByZero
+        }
+        // Wrappers that only add context: the code is the wrapped error's.
+        // The SQL planner returns an unknown column as a `SchemaError`
+        // inside `Diagnostic`, which otherwise fell to ExecutionFailed.
+        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+            datafusion_error_code(inner)
+        }
+        DataFusionError::Shared(inner) => datafusion_error_code(inner),
         other => {
             // Nested External/Context wrappers: peel one layer when present.
             if let DataFusionError::External(inner) = other {
@@ -616,6 +630,12 @@ pub enum SqeErrorCode {
 }
 
 impl SqeErrorCode {
+    /// The code a DataFusion error carries, the one `SqeError::from` gives
+    /// it, for callers that build their own message around the error.
+    pub fn of_datafusion(e: &DataFusionError) -> Self {
+        datafusion_error_code(e)
+    }
+
     /// Return `true` if this code represents an error caused by the user
     /// (e.g., bad SQL, missing table, auth failure) rather than a system fault.
     ///
@@ -920,6 +940,15 @@ fn classify_catalog_error(msg: &str) -> SqeErrorCode {
     // TableNotFound depend on it: SqeSchemaProvider::table() only falls back to
     // the view path on a genuine table miss, so leaving this as CatalogError
     // makes every Iceberg view unreadable.
+    // The SQL catalog's own wording, checked first: its message quotes the
+    // identifier's debug form (`TableIdent { namespace: NamespaceIdent(..)`),
+    // so a missing *table* also contains the word "namespace".
+    if lower.contains("no such table") {
+        return SqeErrorCode::TableNotFound;
+    }
+    if lower.contains("no such namespace") {
+        return SqeErrorCode::SchemaNotFound;
+    }
     let absent = lower.contains("not found")
         || lower.contains("http 404")
         || lower.contains("does not exist");
@@ -1017,7 +1046,7 @@ fn classify_execution_error(msg: &str) -> SqeErrorCode {
         || lower.contains("not supported")
     {
         SqeErrorCode::NotSupported
-    } else if lower.contains("division by zero") {
+    } else if lower.contains("division by zero") || lower.contains("divide by zero") {
         SqeErrorCode::DivisionByZero
     } else if lower.contains("cast") && (lower.contains("cannot") || lower.contains("invalid")) {
         SqeErrorCode::InvalidCast
@@ -1074,7 +1103,91 @@ fn clean_error_message(msg: &str) -> String {
     let result = cleaned.to_string();
     // Remove "[TypeSignatureClass(...)]" style annotations
     let result = regex_strip_type_sig(&result);
+    let result = plain_identifiers(&result);
+    let result = without_internal_fields(&result);
     result.trim().to_string()
+}
+
+/// Rewrite the catalog client's debug form of an identifier as the dotted
+/// name a user types: `TableIdent { namespace: NamespaceIdent(["a", "b"]),
+/// name: "t" }` becomes `a.b.t`, `NamespaceIdent(["a"])` becomes `a`. The
+/// SQL catalog quotes identifiers with `{:?}` in its errors.
+fn plain_identifiers(msg: &str) -> String {
+    const TABLE: &str = "TableIdent { namespace: NamespaceIdent([";
+    const NAMESPACE: &str = "NamespaceIdent([";
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    loop {
+        let table_at = rest.find(TABLE);
+        let ns_at = rest.find(NAMESPACE);
+        let (at, is_table) = match (table_at, ns_at) {
+            (Some(t), Some(n)) if t <= n => (t, true),
+            (_, Some(n)) => (n, false),
+            (Some(t), None) => (t, true),
+            (None, None) => break,
+        };
+        let head = if is_table { TABLE } else { NAMESPACE };
+        let after = &rest[at + head.len()..];
+        let Some(close) = after.find("])") else { break };
+        let mut parts = quoted_parts(&after[..close]);
+        let mut tail = &after[close + 2..];
+        if is_table {
+            let Some(name_tail) = tail.strip_prefix(", name: \"") else {
+                break;
+            };
+            let Some(end) = name_tail.find("\" }") else {
+                break;
+            };
+            parts.push(name_tail[..end].to_string());
+            tail = &name_tail[end + 3..];
+        }
+        out.push_str(&rest[..at]);
+        out.push_str(&parts.join("."));
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The strings of a debug-printed `["a", "b"]` list body (`"a", "b"`).
+fn quoted_parts(list: &str) -> Vec<String> {
+    list.split(", ")
+        .map(|p| p.trim().trim_matches('"').to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Drop the engine's internal columns from a "Valid fields are ..." list.
+///
+/// DELETE, UPDATE and MERGE read the target with hidden helper columns
+/// (`__pol_*` for the row-filter verdict and row position, `__sqe_*` for raw
+/// values). DataFusion lists every field of the plan when a predicate names
+/// an unknown column, which put those internal names in front of the user.
+fn without_internal_fields(msg: &str) -> String {
+    const LIST: &str = "Valid fields are ";
+    let Some(at) = msg.find(LIST) else {
+        return msg.to_string();
+    };
+    let start = at + LIST.len();
+    // A qualified field (`t.id`) holds dots too: the list ends at a newline
+    // or at a dot followed by whitespace or the end of the text.
+    let bytes = msg.as_bytes();
+    let body_end = (start..bytes.len())
+        .find(|&i| {
+            bytes[i] == b'\n'
+                || (bytes[i] == b'.' && bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace))
+        })
+        .unwrap_or(msg.len());
+    let kept: Vec<&str> = msg[start..body_end]
+        .split(", ")
+        .filter(|f| !is_internal_field(f))
+        .collect();
+    format!("{}{}{}", &msg[..start], kept.join(", "), &msg[body_end..])
+}
+
+fn is_internal_field(field: &str) -> bool {
+    let name = field.rsplit('.').next().unwrap_or(field).trim_matches('"');
+    name.starts_with("__pol_") || name.starts_with("__sqe_")
 }
 
 /// Remove TypeSignatureClass annotations from a message (simple heuristic,
@@ -1115,6 +1228,104 @@ fn regex_strip_type_sig(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_identifiers_read_as_the_dotted_name() {
+        let cases = [
+            (
+                r#"No such table: TableIdent { namespace: NamespaceIdent(["default"]), name: "nope" }"#,
+                "No such table: default.nope",
+            ),
+            (
+                r#"No such table: TableIdent { namespace: NamespaceIdent(["a", "b"]), name: "t" } here"#,
+                "No such table: a.b.t here",
+            ),
+            (
+                r#"No such namespace: NamespaceIdent(["nosuch"])"#,
+                "No such namespace: nosuch",
+            ),
+            ("nothing to rewrite", "nothing to rewrite"),
+            // A truncated form is left as it is, never half-rewritten.
+            (r#"NamespaceIdent(["x""#, r#"NamespaceIdent(["x""#),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(plain_identifiers(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn internal_columns_are_dropped_from_valid_fields() {
+        let cases = [
+            (
+                "No field named nocol.\nValid fields are t.id, t.v, t.__pol_pos_1a2b.",
+                "No field named nocol.\nValid fields are t.id, t.v.",
+            ),
+            (
+                "Valid fields are id, __sqe_raw_v, v\nmore",
+                "Valid fields are id, v\nmore",
+            ),
+            (
+                r#"Valid fields are "t"."__pol_ok", t.v"#,
+                "Valid fields are t.v",
+            ),
+            // A user column that merely contains the prefix stays.
+            (
+                "Valid fields are t.my__pol_x.",
+                "Valid fields are t.my__pol_x.",
+            ),
+            ("no list here", "no list here"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(without_internal_fields(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn missing_catalog_objects_classify_as_not_found() {
+        assert_eq!(
+            classify_catalog_error(
+                r#"Failed to drop table: TableNotFound => No such table: TableIdent { namespace: NamespaceIdent(["default"]), name: "nope" }"#
+            ),
+            SqeErrorCode::TableNotFound
+        );
+        assert_eq!(
+            classify_catalog_error(r#"No such namespace: NamespaceIdent(["nosuch"])"#),
+            SqeErrorCode::SchemaNotFound
+        );
+    }
+
+    #[test]
+    fn division_by_zero_is_division_by_zero() {
+        assert_eq!(
+            classify_execution_error("Arrow error: Divide by zero error"),
+            SqeErrorCode::DivisionByZero
+        );
+        let df = DataFusionError::ArrowError(
+            Box::new(datafusion::arrow::error::ArrowError::DivideByZero),
+            None,
+        );
+        assert_eq!(datafusion_error_code(&df), SqeErrorCode::DivisionByZero);
+    }
+
+    #[test]
+    fn wrapped_planning_errors_keep_their_code() {
+        let plan = || DataFusionError::Plan("No field named nocol".into());
+        let wrapped = [
+            DataFusionError::Context("ctx".into(), Box::new(plan())),
+            DataFusionError::Diagnostic(
+                Box::new(datafusion::common::Diagnostic::new_error("x", None)),
+                Box::new(plan()),
+            ),
+            DataFusionError::Shared(std::sync::Arc::new(plan())),
+        ];
+        for e in &wrapped {
+            assert_eq!(
+                datafusion_error_code(e),
+                SqeErrorCode::SemanticError,
+                "{e:?}"
+            );
+        }
+    }
 
     #[test]
     fn upstream_message_takes_known_fields_and_drops_raw_bodies() {

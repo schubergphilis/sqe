@@ -69,8 +69,9 @@ use crate::writer::{new_upload_tracker, parse_parquet_compression, write_data_fi
 /// Namespace every rig table lives in unless the caller qualifies otherwise.
 pub const RIG_NAMESPACE: &str = "default";
 
-/// Bearer the rig's [`Session`] carries. Non-REST backends only fingerprint
-/// it for cache keys and logging; it never reaches the catalog.
+/// Prefix of the bearer the rig's [`Session`] carries. Non-REST backends
+/// only fingerprint it for cache keys and logging; it never reaches the
+/// catalog. Each rig appends its tempdir name (see [`SqliteRig::bearer`]).
 pub const RIG_BEARER: &str = "rig-bearer-token";
 
 /// One sqlite catalog + one filesystem warehouse, both under a tempdir that
@@ -90,6 +91,11 @@ pub struct SqliteRig {
     /// A coordinator config whose `[catalog]` points at this rig. Hand it to
     /// `WriteHandler::new` / `MaintenanceHandler::new`.
     pub config: SqeConfig,
+    /// The bearer of this rig's sessions, unique per rig. The coordinator
+    /// caches a session context process-wide by user and token, so two rigs
+    /// sharing a token in one test binary would be served each other's
+    /// catalog, and a dropped rig's deleted warehouse.
+    pub bearer: String,
 }
 
 impl SqliteRig {
@@ -112,6 +118,10 @@ impl SqliteRig {
             .expect("sqlite (jdbc) catalog builds; needs sqe-catalog/sql-sqlite-rs");
 
         let config = rig_config(&db_url, &warehouse);
+        let bearer = format!(
+            "{RIG_BEARER}-{}",
+            root.file_name().unwrap_or_default().to_string_lossy()
+        );
 
         let rig = Self {
             _dir: dir,
@@ -120,6 +130,7 @@ impl SqliteRig {
             warehouse,
             catalog,
             config,
+            bearer,
         };
         rig.ensure_namespace(RIG_NAMESPACE).await;
         rig
@@ -130,7 +141,7 @@ impl SqliteRig {
     pub fn session(&self) -> Session {
         let mut session = Session::new(
             "rig".to_string(),
-            SecretString::new(RIG_BEARER.to_string()),
+            SecretString::new(self.bearer.clone()),
             None,
             Utc::now() + chrono::Duration::hours(1),
             vec![],
@@ -143,7 +154,7 @@ impl SqliteRig {
     /// `WriteHandler::resolve_session_catalog` builds it.
     pub async fn session_catalog(&self) -> Arc<SessionCatalog> {
         Arc::new(
-            SessionCatalog::for_session(&self.config, None, RIG_BEARER)
+            SessionCatalog::for_session(&self.config, None, &self.bearer)
                 .await
                 .expect("SessionCatalog::for_session over the rig's jdbc backend"),
         )

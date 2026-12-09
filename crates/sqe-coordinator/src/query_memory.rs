@@ -239,7 +239,10 @@ pub(crate) fn execution_error(error: &DataFusionError) -> sqe_core::SqeError {
     } else if is_resources_exhausted(error) {
         sqe_core::SqeErrorCode::ResourceExhausted
     } else {
-        sqe_core::SqeErrorCode::ExecutionFailed
+        // The error's own code: division by zero, a bad cast or a typed
+        // worker error is not an engine failure (ExecutionFailed, gRPC
+        // Internal) just because it surfaced while streaming.
+        sqe_core::SqeErrorCode::of_datafusion(error)
     };
     sqe_core::SqeError::with_code(code, format!("Query execution failed: {message}"))
 }

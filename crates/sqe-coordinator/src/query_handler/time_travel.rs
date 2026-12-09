@@ -93,7 +93,7 @@ impl QueryHandler {
         let dialect = GenericDialect {};
         let mut statements = Parser::parse_sql(&dialect, &sql_for_ast).map_err(|e| {
             SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::ParseError,
                 format!("Parse error in time travel detection: {e}"),
             )
         })?;
@@ -484,7 +484,7 @@ impl QueryHandler {
 fn split_time_travel_name(table: &str, ctx: &SessionContext) -> sqe_core::Result<(String, String)> {
     let unsupported = || {
         SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::InvalidArguments,
             format!("Unsupported table name format for time travel: {table}"),
         )
     };

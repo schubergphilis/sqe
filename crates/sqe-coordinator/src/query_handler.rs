@@ -1368,12 +1368,15 @@ impl QueryHandler {
                 .expect("at least one unknown qualifier (the all() check failed)");
             let mut names: Vec<String> = known.into_iter().collect();
             names.sort();
-            return Err(SqeError::Catalog(format!(
-                "unknown catalog '{}' in 3-part identifier; configured \
-                 catalogs are {:?}. Declare it via TOML `[catalogs.<name>]`, \
-                 `ATTACH` it, or enable `[query] catalog_discovery = \"polaris-auto\"`.",
-                unknown, names
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::CatalogNotFound,
+                format!(
+                    "unknown catalog '{}' in 3-part identifier; configured \
+                     catalogs are {:?}. Declare it via TOML `[catalogs.<name>]`, \
+                     `ATTACH` it, or enable `[query] catalog_discovery = \"polaris-auto\"`.",
+                    unknown, names
+                ),
+            ));
         }
 
         // PolarisAuto + at least one unknown qualifier: now build the session
@@ -1413,12 +1416,15 @@ impl QueryHandler {
         if let Some(unknown) = qualifiers.iter().find(|q| !known.contains(*q)) {
             let mut names: Vec<String> = known.into_iter().collect();
             names.sort();
-            return Err(SqeError::Catalog(format!(
-                "unknown catalog '{}' in 3-part identifier; configured \
-                 catalogs are {:?}. Declare it via TOML `[catalogs.<name>]`, \
-                 `ATTACH` it, or enable `[query] catalog_discovery = \"polaris-auto\"`.",
-                unknown, names
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::CatalogNotFound,
+                format!(
+                    "unknown catalog '{}' in 3-part identifier; configured \
+                     catalogs are {:?}. Declare it via TOML `[catalogs.<name>]`, \
+                     `ATTACH` it, or enable `[query] catalog_discovery = \"polaris-auto\"`.",
+                    unknown, names
+                ),
+            ));
         }
         Ok(())
     }
@@ -6880,7 +6886,9 @@ fn split_qualified_identifier(name: &str) -> Vec<String> {
 /// and fails on the first one that does not load (a name the caller may list
 /// but not read), so `DESCRIBE t` failed because of some other table. The
 /// name resolves as a `SELECT` resolves it: a missing catalog and schema come
-/// from the session defaults. A table that does not exist has no rows.
+/// from the session defaults. A table that does not exist is TableNotFound,
+/// as `SHOW CREATE TABLE` and `SHOW STATS` answer: an empty result read as
+/// an empty table, so a typo looked like a table with no columns.
 async fn single_table_columns(
     ctx: &SessionContext,
     table_name: &str,
@@ -6909,7 +6917,10 @@ async fn single_table_columns(
         None => None,
     };
     let Some(table) = table else {
-        return Ok(Vec::new());
+        return Err(SqeError::with_code(
+            SqeErrorCode::TableNotFound,
+            format!("Table '{table_name}' does not exist"),
+        ));
     };
     let mut name_b = StringBuilder::new();
     let mut type_b = StringBuilder::new();
@@ -8801,7 +8812,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_table_columns_of_a_missing_table_is_empty() {
+    async fn single_table_columns_of_a_missing_table_is_table_not_found() {
         let ctx = single_table_ctx();
         for name in [
             "nope",
@@ -8809,8 +8820,13 @@ mod tests {
             "nope.nope",
             "nope.gold.fct_revenue_monthly",
         ] {
-            let rows = column_rows(&single_table_columns(&ctx, name).await.unwrap());
-            assert!(rows.is_empty(), "{name}: {rows:?}");
+            let err = single_table_columns(&ctx, name).await.unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                SqeErrorCode::TableNotFound,
+                "{name}: {err}"
+            );
+            assert!(err.client_message().contains(name), "{name}: {err}");
         }
     }
 

@@ -410,6 +410,50 @@ mod queue_tests {
         run(&h, "b").await.expect("another user runs");
     }
 
+    /// A statement that fails after admission (parse, plan) or is dropped
+    /// mid-run (client cancel) gives its global slot and its per-user permit
+    /// back: with one of each, the next statement is not refused.
+    #[tokio::test]
+    async fn failed_and_dropped_statements_release_their_slots() {
+        let h = handler("max_concurrent_queries = 1\nmax_concurrent_per_user = 1");
+        let permits = |h: &super::QueryHandler| {
+            h.per_user_semaphores
+                .get("a")
+                .map(|s| s.available_permits())
+                .expect("the user's semaphore exists after a statement")
+        };
+
+        for sql in ["SELEC 1", "SELECT * FROM nope.nope.nope", "SELECT 1/0"] {
+            let result = h.execute(&session("a"), sql, None).await;
+            assert!(result.is_err(), "{sql} must fail");
+            assert_eq!(permits(&h), 1, "{sql}: per-user permit returned");
+            run(&h, "a")
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: the slot must be free after the failure: {e}"));
+        }
+
+        let busy = Arc::clone(&h);
+        let slow = tokio::spawn(async move {
+            let sql = "SELECT count(*) FROM generate_series(1, 200000) a \
+                       CROSS JOIN generate_series(1, 200000) b";
+            busy.execute(&session("a"), sql, None).await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while permits(&h) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the slow statement never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(reason(run(&h, "a").await), Some(RefusalReason::UserLimit));
+        slow.abort();
+        assert!(slow.await.expect_err("cancelled").is_cancelled());
+
+        assert_eq!(permits(&h), 1, "the dropped statement returned its permit");
+        run(&h, "a").await.expect("the global slot is free again");
+    }
+
     /// Drain (D4): a queued statement and any later one are refused
     /// `draining`; the running one keeps its slot. Without a global cap
     /// the flag alone refuses.

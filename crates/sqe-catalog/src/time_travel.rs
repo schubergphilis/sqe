@@ -31,7 +31,7 @@ pub fn resolve_version_snapshot(
                 || crate::txn::txn_private_snapshots(metadata).contains(id)
             {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::InvalidArguments,
                     format!("FOR VERSION AS OF {id}: snapshot id not found on {table}"),
                 ));
             }
@@ -41,7 +41,7 @@ pub fn resolve_version_snapshot(
             crate::txn::reject_txn_ref(name)?;
             let Some(reference) = metadata.reference_by_name(name) else {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::InvalidArguments,
                     format!(
                         "FOR VERSION AS OF '{name}': no branch or tag with that name on {table}"
                     ),
@@ -83,7 +83,7 @@ pub fn find_snapshot_at_timestamp(metadata: &TableMetadata, target_ms: i64) -> R
 
     best.map(|(id, _)| id).ok_or_else(|| {
         SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::InvalidArguments,
             format!(
                 "No Iceberg snapshot found at or before timestamp {target_ms}ms. \
                  The table may not have existed yet at that point in time."
