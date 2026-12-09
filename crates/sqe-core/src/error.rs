@@ -262,17 +262,8 @@ impl SqeError {
     /// `TYPE_MISMATCH`, ...); a specific typed code (resources, parse, not
     /// supported) is kept. The DataFusion error stays the source.
     pub fn planning(e: DataFusionError) -> Self {
-        let typed = datafusion_error_code(&e);
+        let code = SqeErrorCode::of_planning(&e);
         let message = e.to_string();
-        let code = match typed {
-            SqeErrorCode::SemanticError | SqeErrorCode::ExecutionFailed => {
-                match classify_execution_error(&message) {
-                    SqeErrorCode::ExecutionFailed => typed,
-                    specific => specific,
-                }
-            }
-            specific => specific,
-        };
         SqeError::sourced(code, format!("SQL planning failed: {message}"), e)
     }
 
@@ -634,6 +625,23 @@ impl SqeErrorCode {
     /// it, for callers that build their own message around the error.
     pub fn of_datafusion(e: &DataFusionError) -> Self {
         datafusion_error_code(e)
+    }
+
+    /// The code [`SqeError::planning`] gives a logical-planning error, for
+    /// callers that build their own message around it. DataFusion raises a
+    /// missing table or an unknown function as plain `Plan` text, so a
+    /// generic typed code is refined from the message; a specific one is kept.
+    pub fn of_planning(e: &DataFusionError) -> Self {
+        let typed = datafusion_error_code(e);
+        match typed {
+            SqeErrorCode::SemanticError | SqeErrorCode::ExecutionFailed => {
+                match classify_execution_error(&e.to_string()) {
+                    SqeErrorCode::ExecutionFailed => typed,
+                    specific => specific,
+                }
+            }
+            specific => specific,
+        }
     }
 
     /// Return `true` if this code represents an error caused by the user
@@ -1772,9 +1780,15 @@ mod tests {
             ("something else entirely", SqeErrorCode::SemanticError),
         ];
         for (text, expected) in cases {
-            let err = SqeError::planning(DataFusionError::Plan(text.to_string()));
+            let plan = DataFusionError::Plan(text.to_string());
+            // EXPLAIN and Hive INSERT build their own message with this code.
+            assert_eq!(SqeErrorCode::of_planning(&plan), expected, "{text}");
+            let err = SqeError::planning(plan);
             assert_eq!(err.error_code(), expected, "{text}");
-            assert!(err.to_string().starts_with("SQL planning failed: "), "{err}");
+            assert!(
+                err.to_string().starts_with("SQL planning failed: "),
+                "{err}"
+            );
             assert!(std::error::Error::source(&err).is_some(), "source kept");
         }
         // A specific typed code is not overridden by the text.

@@ -82,27 +82,48 @@ impl ExplainHandler {
     ) -> sqe_core::Result<Vec<RecordBatch>> {
         let df = sqe_catalog::file_tvf_prepare::plan_sql(ctx, inner_sql)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("EXPLAIN planning failed: {e}")))?;
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_planning(&e),
+                    format!("EXPLAIN planning failed: {e}"),
+                )
+            })?;
 
         let logical = df.logical_plan().clone();
         let (enforced, _policy_summary) = self
             .policy_enforcer
-            .evaluate(&session.user, &sqe_policy::TableScope::of(ctx), logical.clone())
+            .evaluate(
+                &session.user,
+                &sqe_policy::TableScope::of(ctx),
+                logical.clone(),
+            )
             .await?;
 
         let redacted = if is_admin {
             None
         } else {
-            redact_policy_exprs(&logical, &enforced)
-                .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("EXPLAIN redaction failed: {e}")))?
+            redact_policy_exprs(&logical, &enforced).map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::ExecutionFailed,
+                    format!("EXPLAIN redaction failed: {e}"),
+                )
+            })?
         };
-        let logical_str = format!("{}", redacted.as_ref().unwrap_or(&enforced).display_indent());
+        let logical_str = format!(
+            "{}",
+            redacted.as_ref().unwrap_or(&enforced).display_indent()
+        );
 
         let physical = ctx
             .state()
             .create_physical_plan(&enforced)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Physical planning failed: {e}")))?;
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_datafusion(&e),
+                    format!("Physical planning failed: {e}"),
+                )
+            })?;
         let physical = self.apply_plan_shape_rules(ctx, physical)?;
 
         // The optimizer merges policy predicates into user ones and pushes them
@@ -125,8 +146,12 @@ impl ExplainHandler {
             logical_str.as_str(),
             physical_str.as_str(),
         ]));
-        let batch = RecordBatch::try_new(schema, vec![types, plans])
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Failed to build explain batch: {e}")))?;
+        let batch = RecordBatch::try_new(schema, vec![types, plans]).map_err(|e| {
+            SqeError::with_code(
+                SqeErrorCode::ExecutionFailed,
+                format!("Failed to build explain batch: {e}"),
+            )
+        })?;
 
         Ok(vec![batch])
     }
@@ -154,7 +179,12 @@ impl ExplainHandler {
         let parse_start = std::time::Instant::now();
         let df = sqe_catalog::file_tvf_prepare::plan_sql(ctx, inner_sql)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("EXPLAIN ANALYZE planning failed: {e}")))?;
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_planning(&e),
+                    format!("EXPLAIN ANALYZE planning failed: {e}"),
+                )
+            })?;
         let logical = df.logical_plan().clone();
         let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -171,7 +201,12 @@ impl ExplainHandler {
             .state()
             .create_physical_plan(&enforced)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Physical planning failed: {e}")))?;
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_datafusion(&e),
+                    format!("Physical planning failed: {e}"),
+                )
+            })?;
         let physical = self.apply_plan_shape_rules(ctx, physical)?;
         let physical_plan_ms = physical_plan_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -278,7 +313,12 @@ impl ExplainHandler {
                 spilled_rows_arr,
             ],
         )
-        .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Failed to build analyze batch: {e}")))?;
+        .map_err(|e| {
+            SqeError::with_code(
+                SqeErrorCode::ExecutionFailed,
+                format!("Failed to build analyze batch: {e}"),
+            )
+        })?;
 
         Ok(vec![batch])
     }
@@ -302,7 +342,12 @@ impl ExplainHandler {
         let parse_start = std::time::Instant::now();
         let df = sqe_catalog::file_tvf_prepare::plan_sql(ctx, inner_sql)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("EXPLAIN FULL planning failed: {e}")))?;
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_planning(&e),
+                    format!("EXPLAIN FULL planning failed: {e}"),
+                )
+            })?;
         let logical = df.logical_plan().clone();
         let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -319,7 +364,12 @@ impl ExplainHandler {
             .state()
             .create_physical_plan(&enforced)
             .await
-            .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Physical planning failed: {e}")))?;
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_datafusion(&e),
+                    format!("Physical planning failed: {e}"),
+                )
+            })?;
         let physical = self.apply_plan_shape_rules(ctx, physical)?;
         let physical_plan_ms = physical_plan_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -422,7 +472,12 @@ impl ExplainHandler {
                 spill_rows,
             ],
         )
-        .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Failed to build full explain batch: {e}")))?;
+        .map_err(|e| {
+            SqeError::with_code(
+                SqeErrorCode::ExecutionFailed,
+                format!("Failed to build full explain batch: {e}"),
+            )
+        })?;
 
         Ok(vec![batch])
     }
@@ -727,7 +782,8 @@ fn walk_full(node: &Arc<dyn ExecutionPlan>, rows: &mut Vec<FullRow>) {
         });
     } else {
         use datafusion::common::stats::Precision;
-        let estimated_rows = StatisticsContext::new().compute(node.as_ref(), &StatisticsArgs::new())
+        let estimated_rows = StatisticsContext::new()
+            .compute(node.as_ref(), &StatisticsArgs::new())
             .ok()
             .and_then(|s| match s.num_rows {
                 Precision::Exact(v) | Precision::Inexact(v) => Some(v as i64),
@@ -908,18 +964,26 @@ mod tests {
             Field::new("name", DataType::Utf8, true),
         ]));
         let ctx = SessionContext::new();
-        ctx.register_table("orders", Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()))
-            .unwrap();
+        ctx.register_table(
+            "orders",
+            Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()),
+        )
+        .unwrap();
 
         let mut policy = ResolvedPolicy::default();
-        policy.row_filters.push(col("region").eq(lit("SECRETREGION")));
         policy
-            .column_masks
-            .insert("name".to_string(), MaskType::Redact("MASKSECRET".to_string()));
+            .row_filters
+            .push(col("region").eq(lit("SECRETREGION")));
+        policy.column_masks.insert(
+            "name".to_string(),
+            MaskType::Redact("MASKSECRET".to_string()),
+        );
         let store = InMemoryPolicyStore::new();
         store.add_table_policy("public", "orders", policy).await;
         let handler = super::ExplainHandler::new(
-            Arc::new(sqe_policy::plan_rewriter::PolicyPlanRewriter::new(Arc::new(store))),
+            Arc::new(sqe_policy::plan_rewriter::PolicyPlanRewriter::new(
+                Arc::new(store),
+            )),
             &sqe_core::config::QueryConfig::default(),
             None,
         );
@@ -938,18 +1002,33 @@ mod tests {
                 .downcast_ref::<arrow_array::StringArray>()
                 .unwrap()
                 .clone();
-            (0..plans.len()).map(|i| plans.value(i).to_string()).collect::<Vec<_>>().join("\n")
+            (0..plans.len())
+                .map(|i| plans.value(i).to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         let sql = "SELECT id, name FROM datafusion.public.orders WHERE id > 7";
 
         let admin = render(handler.plan(&session, sql, &ctx, true).await.unwrap());
-        assert!(admin.contains("SECRETREGION") && admin.contains("MASKSECRET"), "{admin}");
+        assert!(
+            admin.contains("SECRETREGION") && admin.contains("MASKSECRET"),
+            "{admin}"
+        );
 
         let user = render(handler.plan(&session, sql, &ctx, false).await.unwrap());
-        assert!(!user.contains("SECRETREGION"), "row filter body leaked:\n{user}");
+        assert!(
+            !user.contains("SECRETREGION"),
+            "row filter body leaked:\n{user}"
+        );
         assert!(!user.contains("MASKSECRET"), "mask body leaked:\n{user}");
-        assert!(user.contains("<row filter>") && user.contains("<mask>"), "{user}");
-        assert!(user.contains("Int64(7)"), "the user's own predicate stays visible:\n{user}");
+        assert!(
+            user.contains("<row filter>") && user.contains("<mask>"),
+            "{user}"
+        );
+        assert!(
+            user.contains("Int64(7)"),
+            "the user's own predicate stays visible:\n{user}"
+        );
 
         // A fallible predicate adds the row-filter guard, whose CASE carries
         // the row filter body too.

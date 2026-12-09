@@ -43,7 +43,8 @@ use crate::write_handler::check_batch_within_policy;
 
 /// A memory refusal stays `ResourceExhausted`, as on the Iceberg write path,
 /// so a client can tell "over `query.max_query_memory`" from a failed
-/// statement (#788).
+/// statement (#788). Anything else carries the code DataFusion's error
+/// has, as on the read path.
 fn exec_err(what: &str, e: datafusion::error::DataFusionError) -> SqeError {
     let code = match e.find_root() {
         datafusion::error::DataFusionError::ResourcesExhausted(message)
@@ -54,9 +55,18 @@ fn exec_err(what: &str, e: datafusion::error::DataFusionError) -> SqeError {
         datafusion::error::DataFusionError::ResourcesExhausted(_) => {
             SqeErrorCode::ResourceExhausted
         }
-        _ => SqeErrorCode::ExecutionFailed,
+        _ => SqeErrorCode::of_datafusion(&e),
     };
     SqeError::with_code(code, format!("hive insert: {what}: {e}"))
+}
+
+/// A logical-planning failure: a missing column or unknown function is the
+/// statement's mistake, coded as `SqeError::planning` codes it.
+fn plan_err(e: datafusion::error::DataFusionError) -> SqeError {
+    SqeError::with_code(
+        SqeErrorCode::of_planning(&e),
+        format!("hive insert: planning failed: {e}"),
+    )
 }
 
 /// One-row `count` result, matching what the Iceberg insert path returns so a
@@ -142,7 +152,7 @@ pub async fn handle_insert(
     let state = ctx.state();
     let plan = sqe_catalog::file_tvf_prepare::create_logical_plan(&state, sql)
         .await
-        .map_err(|e| exec_err("planning failed", e))?;
+        .map_err(plan_err)?;
     let LogicalPlan::Dml(dml) = plan else {
         return Err(SqeError::Execution(
             "hive insert: statement did not plan to an INSERT".to_string(),
