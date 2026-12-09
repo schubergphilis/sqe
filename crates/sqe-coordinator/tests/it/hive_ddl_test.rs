@@ -31,9 +31,8 @@ use tempfile::TempDir;
 // ---------------------------------------------------------------------------
 
 fn minimal_config(catalog_url: &str) -> SqeConfig {
-    let toml_text = format!(
-        "[coordinator]\n\n[auth]\n\n[catalog]\ncatalog_url = \"{catalog_url}\"\n"
-    );
+    let toml_text =
+        format!("[coordinator]\n\n[auth]\n\n[catalog]\ncatalog_url = \"{catalog_url}\"\n");
     let mut config: SqeConfig = toml::from_str(&toml_text).expect("minimal config parses");
     config.storage.tvf.allow_local_paths = true;
     // Lets the audit-event test's `LOCATION 's3://raw/orders/'` (unreachable,
@@ -75,7 +74,8 @@ async fn mock_polaris() -> wiremock::MockServer {
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/v1/config"))
         .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_string(r#"{"overrides":{},"defaults":{}}"#),
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string(r#"{"overrides":{},"defaults":{}}"#),
         )
         .mount(&server)
         .await;
@@ -164,8 +164,7 @@ fn write_csv_fixture(dir: &std::path::Path) {
     ] {
         let partition = dir.join(format!("dt={dt}"));
         std::fs::create_dir_all(&partition).expect("mkdir partition");
-        std::fs::write(partition.join("a.csv"), format!("id,amount\n{rows}"))
-            .expect("write csv");
+        std::fs::write(partition.join("a.csv"), format!("id,amount\n{rows}")).expect("write csv");
     }
 }
 
@@ -418,7 +417,10 @@ async fn information_schema_tables_without_anchor_inner() {
         SecretStore::new(),
     )
     .expect("QueryHandler::new")
-    .with_hive_registries(Arc::new(HiveCatalogs::new()), Arc::new(HiveMetadataCache::new()));
+    .with_hive_registries(
+        Arc::new(HiveCatalogs::new()),
+        Arc::new(HiveMetadataCache::new()),
+    );
     let session = dummy_session();
 
     handler
@@ -507,7 +509,10 @@ async fn unsupported_statements_are_rejected_by_name_with_their_cycle() {
     for (sql, cycle, label_fragment) in cases {
         let err = h.execute_for_test(sql).await.expect_err(sql);
         let msg = format!("{err}");
-        assert!(msg.contains("hive_external"), "{sql}: should name the feature: {msg}");
+        assert!(
+            msg.contains("hive_external"),
+            "{sql}: should name the feature: {msg}"
+        );
         assert!(
             msg.contains(label_fragment),
             "{sql}: should name the statement ({label_fragment}): {msg}"
@@ -543,58 +548,58 @@ fn supported_statements_reach_the_hive_path_not_the_iceberg_path() {
         .unwrap()
         .block_on(async {
             tokio::spawn(async {
-    let h = handler_with_root("lake").await;
-    let data_dir = h._dirs[0].path().join("data");
-    write_csv_fixture(&data_dir);
-    h.execute_for_test(&create_orders_ddl(&data_dir, "lake"))
-        .await
-        .expect("create fixture table");
+                let h = handler_with_root("lake").await;
+                let data_dir = h._dirs[0].path().join("data");
+                write_csv_fixture(&data_dir);
+                h.execute_for_test(&create_orders_ddl(&data_dir, "lake"))
+                    .await
+                    .expect("create fixture table");
 
-    let show_tables = h
-        .execute_for_test("SHOW TABLES FROM lake.sales")
-        .await
-        .expect("SHOW TABLES should work");
-    let table_names: Vec<String> = show_tables
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_string::<i32>()
-                .iter()
-                .filter_map(|s| s.map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(table_names, vec!["orders".to_string()], "{table_names:?}");
+                let show_tables = h
+                    .execute_for_test("SHOW TABLES FROM lake.sales")
+                    .await
+                    .expect("SHOW TABLES should work");
+                let table_names: Vec<String> = show_tables
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(0)
+                            .as_string::<i32>()
+                            .iter()
+                            .filter_map(|s| s.map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(table_names, vec!["orders".to_string()], "{table_names:?}");
 
-    let describe = h
-        .execute_for_test("DESCRIBE lake.sales.orders")
-        .await
-        .expect("DESCRIBE should work");
-    let column_names: Vec<String> = describe
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_string::<i32>()
-                .iter()
-                .filter_map(|s| s.map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for expected in ["id", "amount", "dt"] {
-        assert!(
-            column_names.contains(&expected.to_string()),
-            "DESCRIBE missing column {expected}: {column_names:?}"
-        );
-    }
+                let describe = h
+                    .execute_for_test("DESCRIBE lake.sales.orders")
+                    .await
+                    .expect("DESCRIBE should work");
+                let column_names: Vec<String> = describe
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(0)
+                            .as_string::<i32>()
+                            .iter()
+                            .filter_map(|s| s.map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                for expected in ["id", "amount", "dt"] {
+                    assert!(
+                        column_names.contains(&expected.to_string()),
+                        "DESCRIBE missing column {expected}: {column_names:?}"
+                    );
+                }
 
-    let show_create = h
-        .execute_for_test("SHOW CREATE TABLE lake.sales.orders")
-        .await
-        .expect("SHOW CREATE TABLE should work");
-    let ddl = show_create[0].column(0).as_string::<i32>().value(0);
-    for needle in ["CREATE EXTERNAL TABLE", "LOCATION", "PARTITIONED BY"] {
-        assert!(ddl.contains(needle), "missing {needle} in: {ddl}");
-    }
+                let show_create = h
+                    .execute_for_test("SHOW CREATE TABLE lake.sales.orders")
+                    .await
+                    .expect("SHOW CREATE TABLE should work");
+                let ddl = show_create[0].column(0).as_string::<i32>().value(0);
+                for needle in ["CREATE EXTERNAL TABLE", "LOCATION", "PARTITIONED BY"] {
+                    assert!(ddl.contains(needle), "missing {needle} in: {ddl}");
+                }
             })
             .await
             .expect("join");
@@ -708,7 +713,10 @@ async fn create_external_table_refused_when_hive_registries_are_not_wired() {
     .await
     .expect("build_hive_root");
     registry
-        .attach_hive_root("lake", sqe_catalog::hive::source::HiveRoot::from_store(store))
+        .attach_hive_root(
+            "lake",
+            sqe_catalog::hive::source::HiveRoot::from_store(store),
+        )
         .expect("attach_hive_root");
 
     let mut config = minimal_config("http://localhost:59996");
@@ -772,6 +780,11 @@ async fn drop_table_purge_is_rejected_by_name() {
         .expect_err("PURGE must be refused for a Hive external table");
     let msg = err.to_string();
     assert!(msg.contains("PURGE"), "should name PURGE: {msg}");
+    assert_eq!(
+        err.error_code(),
+        sqe_core::SqeErrorCode::NotSupported,
+        "{msg}"
+    );
 }
 
 /// `DROP TABLE IF EXISTS` on a Hive table that was never created must be a
@@ -793,9 +806,15 @@ async fn drop_table_if_exists_on_a_missing_table_is_a_no_op() {
 #[tokio::test]
 async fn drop_table_without_if_exists_on_a_missing_table_errors() {
     let h = handler_with_root("lake").await;
-    h.execute_for_test("DROP TABLE lake.sales.orders")
+    let err = h
+        .execute_for_test("DROP TABLE lake.sales.orders")
         .await
         .expect_err("dropping a table that was never created must error");
+    assert_eq!(
+        err.error_code(),
+        sqe_core::SqeErrorCode::TableNotFound,
+        "{err}"
+    );
 }
 
 /// The whole point of an external table: `DROP TABLE` deletes the manifest,
@@ -865,6 +884,11 @@ async fn create_external_table_rejects_an_unknown_secret_reference() {
     assert!(
         msg.contains("does-not-exist"),
         "should name the missing secret: {msg}"
+    );
+    assert_eq!(
+        err.error_code(),
+        sqe_core::SqeErrorCode::InvalidArguments,
+        "{msg}"
     );
 }
 
@@ -942,6 +966,58 @@ async fn a_fully_denied_hive_table_is_invisible_to_show_tables_and_show_create_t
         "a denied table's SHOW CREATE TABLE error must read like a missing \
          table's, not confirm the table exists: {msg}"
     );
+}
+
+/// A fully-denied table and a table that does not exist must give the same
+/// error code AND the same message on every metadata statement that names a
+/// single table; otherwise the code alone tells a denied caller the table
+/// exists. The missing table is `ghost`, so its message is compared with the
+/// name swapped.
+#[tokio::test]
+async fn a_denied_hive_table_errors_exactly_like_a_missing_one() {
+    let store = Arc::new(InMemoryPolicyStore::new());
+    let h = handler_with_root_and_policy("lake", store.clone()).await;
+    store
+        .add_table_policy(
+            "lake.sales",
+            "orders",
+            ResolvedPolicy {
+                row_filters: vec![datafusion::logical_expr::lit(false)],
+                ..Default::default()
+            },
+        )
+        .await;
+
+    for statement in [
+        "SHOW CREATE TABLE lake.sales.{t}",
+        "SHOW PARTITIONS lake.sales.{t}",
+        "SHOW COLUMNS FROM lake.sales.{t}",
+        "SHOW STATS FOR lake.sales.{t}",
+    ] {
+        let denied = h
+            .execute_for_test(&statement.replace("{t}", "orders"))
+            .await
+            .expect_err("a fully-denied table must refuse");
+        let missing = h
+            .execute_for_test(&statement.replace("{t}", "ghost"))
+            .await
+            .expect_err("a missing table must refuse");
+        assert_eq!(
+            denied.error_code(),
+            sqe_core::SqeErrorCode::TableNotFound,
+            "{statement}: {denied}"
+        );
+        assert_eq!(
+            denied.error_code(),
+            missing.error_code(),
+            "{statement}: denied and missing must share a code"
+        );
+        assert_eq!(
+            denied.to_string(),
+            missing.to_string().replace("ghost", "orders"),
+            "{statement}: denied and missing must share a message"
+        );
+    }
 }
 
 /// A table with a partial column restriction (not a deny-all) must still
@@ -1143,7 +1219,10 @@ async fn attach_refuses_a_name_matching_the_session_default_catalog() {
         SecretStore::new(),
     )
     .expect("QueryHandler::new")
-    .with_hive_registries(Arc::new(HiveCatalogs::new()), Arc::new(HiveMetadataCache::new()));
+    .with_hive_registries(
+        Arc::new(HiveCatalogs::new()),
+        Arc::new(HiveMetadataCache::new()),
+    );
 
     let session = dummy_session();
     let sql = format!(
@@ -1156,6 +1235,11 @@ async fn attach_refuses_a_name_matching_the_session_default_catalog() {
         .expect_err("attaching a Hive root named like the default catalog must be refused");
     let msg = err.to_string();
     assert!(msg.contains("iceberg"), "{msg}");
+    assert_eq!(
+        err.error_code(),
+        sqe_core::SqeErrorCode::InvalidArguments,
+        "a name collision is the caller's to fix: {msg}"
+    );
     assert_eq!(
         handler.resolve_table_kind(&TableReference::full("iceberg", "sales", "orders")),
         TableKind::Iceberg,
@@ -1355,7 +1439,11 @@ async fn ddl_location_checks_run_as_the_session_user() {
     let analyst = session_with_roles(vec!["analyst".to_string()]);
     let err = h
         .handler
-        .execute(&analyst, &named_table_ddl("orders_raw", "s3://raw/orders/"), None)
+        .execute(
+            &analyst,
+            &named_table_ddl("orders_raw", "s3://raw/orders/"),
+            None,
+        )
         .await
         .expect_err("the analyst may not read s3://raw/");
     assert!(err.to_string().contains("forbidden"), "{err}");

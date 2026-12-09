@@ -283,7 +283,7 @@ impl QueryHandler {
             let default_catalog = self.config.resolve_default_catalog();
             if stmt.name == default_catalog {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::InvalidArguments,
                     format!(
                         "hive_external: '{}' collides with the session default catalog '{default_catalog}': \
                      a two-part table reference under this default resolves to a Hive table \

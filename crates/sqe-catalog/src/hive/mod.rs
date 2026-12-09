@@ -54,3 +54,26 @@ pub enum HiveError {
     #[error("hive_external: AWS credentials missing or expired for the Glue catalog ({0})")]
     Credentials(String),
 }
+
+impl HiveError {
+    /// The client-facing error code for this failure. `Validation` stays
+    /// `ExecutionFailed`: it covers both bad input and a corrupt manifest,
+    /// and the message says which.
+    pub fn code(&self) -> sqe_core::SqeErrorCode {
+        use sqe_core::SqeErrorCode;
+        match self {
+            HiveError::Validation(_) => SqeErrorCode::ExecutionFailed,
+            HiveError::NotFound(_) => SqeErrorCode::TableNotFound,
+            HiveError::Store(_) => SqeErrorCode::StorageError,
+            HiveError::Forbidden(_) => SqeErrorCode::AccessDenied,
+            HiveError::Timeout(_) => SqeErrorCode::CatalogUnavailable,
+            HiveError::Credentials(_) => SqeErrorCode::StorageCredentialsUnavailable,
+        }
+    }
+}
+
+impl From<HiveError> for sqe_core::SqeError {
+    fn from(e: HiveError) -> Self {
+        sqe_core::SqeError::with_code(e.code(), e.to_string())
+    }
+}
