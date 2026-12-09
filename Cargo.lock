@@ -3212,7 +3212,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_pcg",
  "robust",
- "rstar 0.14.0",
+ "rstar",
  "sif-itree",
  "thiserror 2.0.21",
 ]
@@ -3234,8 +3234,7 @@ checksum = "c180387602f8ab649c98dd5e9540e42cdb40a62455fc4790f4d80e15d31daac5"
 dependencies = [
  "approx",
  "num-traits",
- "rstar 0.12.2",
- "rstar 0.14.0",
+ "rstar",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -3431,16 +3430,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
 dependencies = [
  "hashbrown 0.16.1",
-]
-
-[[package]]
-name = "heapless"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
-dependencies = [
- "hash32",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -6353,22 +6342,11 @@ dependencies = [
 
 [[package]]
 name = "rstar"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "421400d13ccfd26dfa5858199c30a5d76f9c54e0dba7575273025b43c5175dbb"
-dependencies = [
- "heapless 0.8.0",
- "num-traits",
- "smallvec",
-]
-
-[[package]]
-name = "rstar"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d95c33d01e9acee7be3363f99e9ef88b1a587186e81e03843fbe39d77d9a0c1f"
 dependencies = [
- "heapless 0.9.4",
+ "heapless",
  "num-traits",
  "ordered-float 5.5.1",
  "smallvec",
