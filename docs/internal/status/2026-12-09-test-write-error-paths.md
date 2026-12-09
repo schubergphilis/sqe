@@ -1,0 +1,7 @@
+**STATUS 2026-12-09: write and commit failure-path tests, txn publish unknown-state fix (`test/write-error-paths`).**
+
+Seven test modules under `crates/sqe-write/src/write_handler/tests/` (six under `committing/`, `test-sqlite`) and a `FaultCatalog` wrapper that fails chosen catalog calls, optionally after applying them (a 5xx whose commit landed). The tests found one defect: a COMMIT sent again after such a 5xx reported `TransactionConflict` "rolled back" for data already on `main`. Fixed in `crates/sqe-catalog/src/txn.rs`: `TxnScope` records the head each publish attempt sends; `publish_branch` / `publish_branches` treat a missing branch whose sent head is in `main`'s ancestry as published. Gates, all exit 0: `RUST_MIN_STACK=33554432 cargo test -p sqe-write --features test-sqlite` (411 passed, 0 ignored), `cargo test -p sqe-catalog --lib txn` (13 passed). `cargo clippy` shows only the rustc 1.100 `type_complexity` warnings already on main (fixed on `fix/clippy-1100-type-complexity`). Not run: the integration suites (no integration test changed).
+
+Not covered, needs a seam first: the `txn_target_branch` error arms in the rewrite helper and `commit_written_files` (the handler builds its own catalog), and a `DROP SCHEMA ... CASCADE` that fails half-way (no fault injection into `CatalogOps`).
+
+**NEXT:** tier 3: failure-path tests for the query entry points (`sqe-coordinator` `query_handler`, `flight_sql`).
