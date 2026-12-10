@@ -71,7 +71,13 @@ Startup refuses `engine_write` unless `policy.engine = "ranger"` and `policy.ran
 
 SQE never uses a staged create: CTAS creates the table, loads it, probes, writes, commits, and rolls back the create on failure. So there is no staged-create key problem to solve.
 
-The gate runs on the new table's name before `createTable`, with the schema's and catalog's inherited tags (a new table has no column tags of its own yet). Refused: no create, no key fetch, `AccessDenied`. Allowed: the person's `createTable` without the delegation header (Polaris needs `TABLE_CREATE`), then the bridge load of the new table runs D2 as for any table. A plain CREATE TABLE writes no data, but runs the same pre-create gate, so a person without `update` cannot create tables in an engine-write catalog either.
+The gate asks `create` (`TablePrivilege::Create`, Ranger `create`, carried by `all`) on the new table's name before `createTable`, with the schema's and catalog's inherited tags (a new table has no column tags of its own yet). A schema policy (database `<catalog>.<ns>`, table `*`, column `*`) grants it, the Hive shape. Refused: no create, no key fetch, `AccessDenied`. Allowed: the person's `createTable` without the delegation header (Polaris needs `TABLE_CREATE`), then the bridge load of the new table runs D2.
+
+Create with data. CTAS (`check_create_with_data_allowed`, `CreateKind::WithData`) and `register_table` ask `create` and `update` on the new name, both before `createTable`. A plain CREATE TABLE (and LIKE, and the maintenance log table) asks `create` only (`CreateKind::New`). There is no first-write exemption and no `{OWNER}` support: Ranger's `{OWNER}` macro needs an owner SQE cannot prove from Polaris metadata.
+
+Rejected: the creating statement writes its first data with `create` alone (shipped in 46dc3eb94, removed). The consumer's live run showed Polaris's Ranger authorizer maps the first snapshot commit (`ADD_TABLE_SNAPSHOT`) to `update`, so the commit fails as the person regardless of SQE's gate. The CTAS rollback then needs DROP, which a create-only person lacks, so the empty table stays registered and a retry fails on the existing name. Asking `update` before the create refuses that person with nothing registered.
+
+Rejected: `update` for create. A person who may write every table in a schema is not the same as one who may add tables to it, and the consumer's Ranger mapping keeps them apart.
 
 Rejected: create first and drop on refusal. It leaves a table behind when the drop fails, and it would let a refused person's create reach Polaris.
 
@@ -94,7 +100,7 @@ Engine writes apply only where engine reads apply: configured catalogs with `cre
 - Data writes, person statements: INSERT, CTAS (new and OR REPLACE), DELETE (CoW, MoR, equality), UPDATE, MERGE, TRUNCATE, DoPut ingest. D2 plus the probe.
 - Metadata DDL: no keys needed; denied tables are fine, Polaris decides the commit.
 - Procedures a person CALLs through the write view (`rewrite_data_files`, `rewrite_manifests`, `expire_snapshots`, `remove_orphan_files`): gated like any load. Only `rewrite_data_files` probes; the others fail at storage on a denied table.
-- The maintenance scheduler uses `for_session()` under its own principal, but the bridge still loads through `load_table_for_write`, so on an engine-write catalog the maintenance principal is gated like a person: it needs Ranger `update` on the tables it maintains (and the engine principal table-data-write there). Documented in 5.1. The maintenance log table commits through `commit_with_retry` and needs the same grant.
+- The maintenance scheduler uses `for_session()` under its own principal, but the bridge still loads through `load_table_for_write`, so on an engine-write catalog the maintenance principal is gated like a person: it needs Ranger `update` on the tables it maintains (and the engine principal table-data-write there). Documented in 5.1. The maintenance log table commits through `commit_with_retry` and needs the same grant, plus `create` on its schema if SQE is to create it.
 - Distributed compaction ships the coordinator's static S3 keys to workers, not vended keys; it runs only after `rewrite_data_files`' probe, so a denied table never reaches it. Unchanged.
 - The DML target scan runs on the coordinator; write keys never travel to workers.
 

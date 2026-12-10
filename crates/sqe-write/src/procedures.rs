@@ -99,10 +99,16 @@ pub async fn load_table(
     catalog: &Arc<dyn Catalog>,
     ident: &TableIdent,
 ) -> sqe_core::Result<IcebergTable> {
-    catalog
+    let table = catalog
         .load_table(ident)
         .await
-        .map_err(|e| SqeError::Catalog(format!("Failed to load table '{ident}': {e}")))
+        .map_err(|e| SqeError::Catalog(format!("Failed to load table '{ident}': {e}")))?;
+    // `engine_write`: a table the write gate refused holds no keys, so no
+    // procedure can read or change its files. `table_health` loads through
+    // here too and is refused the same way: on an `engine_write` catalog it
+    // needs `update`, because the bridge offers no read-keyed load.
+    sqe_catalog::engine_identity::refuse_write_denied(&table, "run a maintenance procedure on")?;
+    Ok(table)
 }
 
 /// The table a commit returned, reloaded before anything reads or deletes

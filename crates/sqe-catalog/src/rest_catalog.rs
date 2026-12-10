@@ -1934,6 +1934,12 @@ impl SessionCatalog {
                         engine_credentials::ENGINE_READ_MODE_PROP.to_string(),
                         "true".to_string(),
                     );
+                    if catalog.engine_write {
+                        extra_props.insert(
+                            engine_credentials::ENGINE_WRITE_ENABLED_PROP.to_string(),
+                            "true".to_string(),
+                        );
+                    }
                 } else {
                     extra_props.extend(access_delegation_props(catalog));
                 }
@@ -2256,8 +2262,8 @@ impl SessionCatalog {
                 return Err(sqe_core::catalog_scope::catalog_not_found(warehouse));
             }
         }
-        if self.uses_engine_identity() {
-            // The select gate is bound to this catalog's policy keys; it
+        if self.engine_mode().is_some() {
+            // The select and update gates are bound to this catalog's policy keys; it
             // cannot judge a table in another warehouse.
             return Err(SqeError::Execution(format!(
                 "cannot reach warehouse {warehouse} from a catalog that reads with the engine \
@@ -2363,7 +2369,7 @@ impl SessionCatalog {
         props.extend(
             extra_props
                 .iter()
-                .filter(|(k, _)| k.as_str() != engine_credentials::ENGINE_READ_MODE_PROP)
+                .filter(|(k, _)| !engine_credentials::is_internal_engine_prop(k))
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
         if engine_mode && !require_vended_credentials {
@@ -2431,7 +2437,10 @@ impl SessionCatalog {
         // Engine mode (#934): a second, delegated client serves writes. Its
         // key differs from the read client's in `deleg`, so the two never
         // share a cached `RestCatalog`.
-        let write_inner = if engine_mode {
+        // With `engine_write` the person's own client (no delegation header)
+        // serves writes too, so there is no second client.
+        let engine_write = extra_props.contains_key(engine_credentials::ENGINE_WRITE_ENABLED_PROP);
+        let write_inner = if engine_mode && !engine_write {
             let write_key = format!("{catalog_url}-{warehouse}-vended1-deleg1-{token_fingerprint}");
             let write_props = engine_credentials::delegated_write_props(&props);
             Some(CatalogHandle::Rest(
@@ -2886,7 +2895,7 @@ impl SessionCatalog {
             // Engine mode (#934): the reload fetches fresh engine keys, after
             // the gate; a revoked person gets a keyless table.
             let result = match result {
-                Ok(table) => self.engine_read_table(table_ident, table).await,
+                Ok(table) => self.engine_load_table(table_ident, table).await,
                 err => err,
             };
             match &result {
@@ -3052,12 +3061,13 @@ impl SessionCatalog {
             .map_err(|e| classify_iceberg_catalog_error("Failed to load table", e));
         // Engine mode (#934): gate, then engine keys. Outside it, a no-op.
         let result = match result {
-            Ok(table) => self.engine_read_table(table_ident, table).await,
+            Ok(table) => self.engine_load_table(table_ident, table).await,
             err => err,
         };
         // A denied table is never cached: it holds no keys and the next
         // statement must ask the gate again.
-        let denied = matches!(&result, Ok(t) if crate::engine_identity::is_read_denied(t));
+        let denied = matches!(&result, Ok(t) if crate::engine_identity::is_read_denied(t)
+            || crate::engine_identity::is_write_denied(t));
         match &result {
             Ok(_) if denied => self.circuit_breaker.record_success(),
             Ok(table) => {
@@ -4314,6 +4324,10 @@ impl SessionCatalog {
         // A table filled with the engine's read keys must never be written
         // (#934): the probe would test the engine's access, not the person's.
         crate::engine_identity::refuse_engine_keyed(table, "write")?;
+        // A table the write gate refused holds no keys. Checked before the
+        // pass cache, so a pass cached while the gate said yes never
+        // outlives a table that now loads write-denied.
+        crate::engine_identity::refuse_write_denied(table, "write")?;
         if !matches!(self.inner, CatalogHandle::Rest(_)) {
             return Ok(());
         }
@@ -4622,8 +4636,16 @@ impl Catalog for SessionCatalogBridge {
     ) -> iceberg::Result<Table> {
         self.ensure_writable()?;
         let table_name = creation.name.clone();
-        // The delegated client in engine mode (#934): the created table's
-        // FileIO holds the person's write keys, never the engine's.
+        // `engine_write`: the pre-create gate. Every create path (CTAS, plain
+        // CREATE, LIKE, ingest) reaches the catalog through here, so the
+        // refusal comes before any `createTable` request. Noop elsewhere.
+        self.session
+            .check_create_allowed(&TableIdent::new(namespace.clone(), table_name.clone()))
+            .await
+            .map_err(bridge_error)?;
+        // The person's client in engine mode (#934), with the delegation
+        // header unless `engine_write` is on: the created table's FileIO
+        // never holds the engine's keys.
         let result = dispatch_catalog!(
             self.session.write_handle(),
             create_table(namespace, creation)
@@ -4688,6 +4710,11 @@ impl Catalog for SessionCatalogBridge {
         metadata_location: String,
     ) -> iceberg::Result<Table> {
         self.ensure_writable()?;
+        // Its files already hold data: `create` and `update`.
+        self.session
+            .check_create_with_data_allowed(table)
+            .await
+            .map_err(bridge_error)?;
         let result = dispatch_catalog!(
             self.session.write_handle(),
             register_table(table, metadata_location)

@@ -423,6 +423,9 @@ impl SqeError {
     /// inner string. The legacy `Catalog(String)` / `Execution(String)`
     /// fallbacks remain for un-migrated call sites.
     pub fn error_code(&self) -> SqeErrorCode {
+        if self.is_policy_write_refusal() {
+            return SqeErrorCode::AccessDenied;
+        }
         match self {
             SqeError::Auth(_) => SqeErrorCode::AuthenticationFailed,
             SqeError::Config(_) => SqeErrorCode::InternalError,
@@ -467,6 +470,30 @@ impl SqeError {
 
 /// The code for an object store's refusal, read from its error text.
 ///
+/// The text every `engine_write` refusal carries. A commit retry refused by the
+/// write gate surfaces as an `iceberg::Error`, and each commit site wraps that
+/// in its own code (`ExecutionFailed`, `CatalogError`, a plain `Execution`), so
+/// [`SqeError::error_code`] looks for this text first: a refusal is
+/// `ACCESS_DENIED` however it was wrapped.
+pub const POLICY_WRITE_REFUSAL: &str = "the policy engine does not allow you to write to it";
+
+impl SqeError {
+    /// True when this error, or its source, is an `engine_write` refusal
+    /// (see [`POLICY_WRITE_REFUSAL`]).
+    fn is_policy_write_refusal(&self) -> bool {
+        match self {
+            SqeError::Catalog(msg) | SqeError::Execution(msg) => msg.contains(POLICY_WRITE_REFUSAL),
+            SqeError::Sourced {
+                message, source, ..
+            } => {
+                message.contains(POLICY_WRITE_REFUSAL)
+                    || source.to_string().contains(POLICY_WRITE_REFUSAL)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The engine's own storage credentials come first: an S3 reply to an
 /// expired key also says `AccessDenied`, and telling the client the *user*
 /// lacks a grant would be wrong. Then the store's refusal of the caller's
@@ -1684,6 +1711,31 @@ mod tests {
              headers: {\"www-authenticate\": \"Bearer\"} }".to_string(),
         );
         assert_eq!(err.error_code(), SqeErrorCode::AuthenticationFailed);
+    }
+
+    /// A commit retry the `engine_write` gate refused is `ACCESS_DENIED`
+    /// whichever way the commit site wrapped it.
+    #[test]
+    fn policy_write_refusal_is_access_denied_however_wrapped() {
+        let refusal = format!("Access denied: cannot insert ns.t: {POLICY_WRITE_REFUSAL}");
+        let wrapped = format!("Failed to commit CTAS transaction: {refusal}");
+        let cases = [
+            SqeError::with_code(SqeErrorCode::ExecutionFailed, &wrapped),
+            SqeError::with_code(SqeErrorCode::CatalogError, &wrapped),
+            SqeError::Execution(wrapped.clone()),
+            SqeError::Catalog(wrapped.clone()),
+            SqeError::sourced(
+                SqeErrorCode::ExecutionFailed,
+                "commit failed",
+                std::io::Error::other(refusal.clone()),
+            ),
+        ];
+        for err in cases {
+            assert_eq!(err.error_code(), SqeErrorCode::AccessDenied, "{err:?}");
+        }
+        // Other execution failures keep their code.
+        let other = SqeError::with_code(SqeErrorCode::ExecutionFailed, "commit failed: 500");
+        assert_eq!(other.error_code(), SqeErrorCode::ExecutionFailed);
     }
 
     #[test]

@@ -86,6 +86,16 @@ where
                 Ok(table) => table,
                 Err(e) => return Err(unknown.map_or(e, |u| u.error)),
             };
+        // `engine_write`: a reload the write gate now refuses (the grant was
+        // revoked, or a tag deny landed, since the statement started) comes
+        // back keyless. Never build a commit on it. The message carries
+        // `POLICY_WRITE_REFUSAL`, so the caller's wrap still classifies as
+        // `ACCESS_DENIED`.
+        if sqe_catalog::engine_identity::is_write_denied(&table) {
+            let refusal = sqe_core::error::POLICY_WRITE_REFUSAL;
+            let msg = format!("Access denied: cannot {op} {table_ident}: {refusal}");
+            return Err(iceberg::Error::new(iceberg::ErrorKind::Unexpected, msg));
+        }
         if let Some(u) = unknown.take() {
             if !u.table_unchanged(&table) {
                 warn!(

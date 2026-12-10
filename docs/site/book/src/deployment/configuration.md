@@ -173,7 +173,12 @@ require_vended_credentials = false # When true, FileIO never gets [storage] keys
                                 # require_vended_credentials = true, client_credentials
                                 # auth, policy.engine = "ranger" and `catalog_scoped`.
                                 # Grant `select` explicitly first: no policy means no read.
-                                # Writes keep using the person's delegated credentials.
+                                # Writes keep using the person's delegated credentials
+                                # unless engine_write = true (opt-in): then a write needs the
+                                # policy `update` grant (no tag access policy denying it),
+                                # and only then uses this client's keys. Needs
+                                # catalog_scoped as well. See Operations > Catalogs.
+engine_write = false
 tvf_prefixes = []               # Extra object-store prefixes file TVFs may read in sessions
                                 # scoped to THIS catalog only; added to [storage.tvf]
                                 # allowed_object_store_prefixes. Also on [catalogs.<name>].
