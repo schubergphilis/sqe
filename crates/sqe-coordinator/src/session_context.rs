@@ -377,7 +377,18 @@ pub async fn create_session_context(
                                 Some((c.to_string(), provider, session_catalog));
                             c.to_string()
                         }
-                        None => catalog_name.clone(),
+                        None => {
+                            // The reason (discovery off, no per-user
+                            // template, Polaris refusal) is logged by
+                            // `discover_catalog_provider` when it has one.
+                            tracing::info!(
+                                catalog = c,
+                                fallback = %catalog_name,
+                                "catalog discovery: session catalog not registered; \
+                                 unqualified names resolve in the configured default"
+                            );
+                            catalog_name.clone()
+                        }
                     }
                 }
                 None => catalog_name.clone(),
