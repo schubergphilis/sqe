@@ -4,6 +4,156 @@ All notable changes to SQE are documented in this file.
 
 ## [Unreleased]
 
+## [0.61.0] — 2026-12-11
+
+### Added
+
+- `engine_write = true` on a catalog with engine credentials: writes use table-scoped write keys that SQE fetches as the engine after the policy engine allows the person to write
+
+    The person still loads and commits the table with their own token, so the catalog authorizes every commit as the person. Before SQE fetches a write key, Ranger must grant the person `update` on the table, and no tag access policy may deny `update` on the table's tags; DELETE, UPDATE and MERGE also need `select`. A refused table loads without keys, is never cached, and is refused again on every commit retry and in the maintenance procedures that touch files. `CREATE TABLE` and CTAS need Ranger `create` on the new name (a schema policy with `table = *`), checked before the table is created. CTAS and registering a table also need `update`, checked before the create too, since the catalog authorizes the first snapshot commit as `update`; a person with `create` alone gets an empty `CREATE TABLE` and nothing left behind by a refused CTAS. Requires `credentials`, `[policy] engine = "ranger"` and `catalog-scoped = true`; the engine principal needs table-data-write in the catalog and the maintenance principal needs Ranger `update`. Off by default. On the discovery template it carries to a discovered warehouse only after the `discovery_engine_read = "template"` proof passes.
+
+- `[auth.catalog_token_exchange]`: exchange a person's token for a catalog-audience token (RFC 8693) before it reaches the catalog
+
+    A token minted for SQE (`aud=sqe`) is not accepted by a catalog that checks its own audience. With the block set, SQE exchanges the token of every identity from `bearer_token`, `bearer_passthrough` and `oidc_password` at the IdP, with the engine's client and the configured `audience`. User, groups and roles come from the validated original token; the IdP keeps the `act` chain in the exchanged one. Any refusal, transport error or exchanged token for another `sub` refuses the login, and the original token never reaches the catalog. Each exchanged token is cached per original token until either expires (minus 30 seconds), and the session ends with the exchanged token. The client secret can come from `client_secret`, `client_secret_file` (read per exchange) or `SQE_AUTH__CATALOG_TOKEN_EXCHANGE__CLIENT_SECRET`.
+
+- `make coverage`: line coverage of `make test` via cargo-llvm-cov, written to `target/coverage/lcov.info`
+
+    Failure-path tests for the Ranger and Polaris grant backends, the Ranger
+    policy store, the tag projector, the access control client and the OIDC
+    providers (IdP errors, malformed answers, timeouts, refused connections).
+
+- Failure-path tests for the write commit paths: transaction publish (unknown commit state, 409 once and on every attempt, failed load, catalog without multi-table commit, failed branch creation), the commit retry helpers, CTAS rollback, MERGE cardinality refusal, `DROP SCHEMA` without and with `CASCADE`, and partition-transform parse errors. A fault-injecting catalog wrapper drives them under `test-sqlite`.
+
+### Changed
+
+- `rust-toolchain.toml` installs the minimal rustup profile plus clippy and rustfmt
+
+    A toolchain that rustup installs for this repository no longer brings rust-docs (about 45,000 files), which made installs and removals slow and took disk on every developer machine and CI image. clippy and rustfmt are listed as components, so the pre-commit and pre-push hooks still find them. Toolchains already installed are unchanged; the profile applies on the next install.
+
+- `operations/catalogs.md`: a configured warehouse name always reads with the person's token, never the engine identity
+
+- A query that ends in "table not found" now logs the catalog's own answer at info (catalog, warehouse, namespace, table, error), and a `USE`d catalog that discovery does not register logs which configured default the session falls back to
+
+- Size budgets no longer cap lines per source file
+
+    `cargo xtask budgets --check` drops the 3,000-line default and the 21 recorded per-file ceilings from `.config/budgets.json`. The `cargo xtask budgets` report lists the twenty largest source files instead. The exact first-party dependency edges and the `Cargo.lock` ceilings stay enforced in CI, before every push and through `make check-budgets`.
+
+- The file table functions `read_parquet`, `read_csv` and `read_json` move from `sqe-catalog` into a new `sqe-tvf` crate
+
+    A pure move: same SQL surface, path policy and caller checks. `sqe-catalog` keeps the shared planning entry point and the file-function helpers. The catalog crate's own compile time drops by about a third (rustc 55 s to 38 s; the new crate takes 1 s), and an edit to a file reader no longer rebuilds `sqe-write` or `sqe-worker`.
+
+- Trim superseded tests and run the tests no gate ran (openspec `test-suite-minimal-set`)
+
+    About 108 test functions and 4 harness files are removed. Each was a read copy of a surviving test, asserted nothing about SQE code, or was run by no gate. New `make test-sqlite` target and CI job run the `test-sqlite` tests of sqe-coordinator and sqe-write (148 tests that were compiled out everywhere; the run also repeats the crates' ordinary tests). The `catalog-live-tests` job now also runs the sqe-catalog `hms`/`s3tables` mount tests. New `make test-dbt` target and CI job run the dbt-sqe adapter pytest suite.
+
+- Fold same-shape tests into table tests and drop subsumed tests, round 2 (openspec `test-suite-minimal-set`)
+
+    Test functions under `crates/` go from 7,862 to 5,987. 184 tests are dropped because a surviving test asserts the same or more, or because they test only DataFusion, arrow or iceberg-rust; each row with its survivor is in `round2-drops.tsv`. Families that differed only in input are now table tests: every input row survives, labelled with the original test name and keeping its issue number. Docker-backed integration tests are unchanged.
+
+### Fixed
+
+- DDL and write statements that fail because of the user's SQL now return a user-error code instead of `EXECUTION_FAILED`
+
+    Clients (Spark, JDBC, dbt) saw these mistakes as internal engine errors. Examples: a PARTITIONED BY clause on an unknown column, a bad transform argument, an unsupported type change in ALTER, a DEFAULT that does not fit the column, a duplicate or unknown column in an INSERT list, a MERGE that matches one target row twice, and a branch or tag that does not exist. Each now returns `ColumnNotFound`, `DuplicateColumn`, `InvalidArguments`, `TypeMismatch`, `ParseError` or `NotSupported`, depending on the mistake. The same applies to the ALTER TABLE paths in `catalog_ops` and to writes the Iceberg writer refuses as unsupported. The message text is unchanged.
+
+- Tests: the engine-credential catalog tests no longer fail now and then with "error sending request" to their mock catalog (#945)
+
+    Each test dropped its mock server at the end, which freed the port. A later test's server could get the same port, and the process-wide catalog HTTP client then reused a pooled connection to the dead server. The mock servers now stay bound until the test process exits.
+
+- The workspace-hack crate is back in sync after the rust minor/patch update
+
+    The update moved `geo-types` to its `rstar_0_14` feature without regenerating the workspace-hack crate, so `cargo hakari generate --diff` failed on main. Regenerating it also drops the duplicate `rstar 0.12` and `heapless` from the lockfile.
+
+- Hive external-table statements return a specific error code instead of `EXECUTION_FAILED`
+
+    A missing Hive table now reports `TABLE_NOT_FOUND`. A table the caller may not see at all reports the same code and the same message on `SHOW CREATE TABLE`, `SHOW PARTITIONS`, `SHOW COLUMNS` and `SHOW STATS`, so the code does not reveal that a denied table exists. Other cases get their own codes:
+    - a denied DDL statement: `ACCESS_DENIED`;
+    - a root that is not attached: `CATALOG_NOT_FOUND`;
+    - `PURGE`, and DDL on a metastore SQE does not own: `NOT_SUPPORTED`;
+    - a missing catalog qualifier, an unparsable location, an unknown `sqe.secret`, or an `ATTACH` named like the default catalog: `INVALID_ARGUMENTS`;
+    - metastore timeouts: `CATALOG_UNAVAILABLE`;
+    - expired AWS credentials: `STORAGE_CREDENTIALS_UNAVAILABLE`;
+    - object-store failures: `STORAGE_ERROR`.
+
+    Messages are unchanged.
+
+- Hive external-table mistakes now return user-error codes instead of `EXECUTION_FAILED`
+
+    Several user mistakes used to come back as internal engine failures: an unknown or bad `projection.*` property, a partition that already exists or does not exist, a partition key that is not declared, ADD/DROP PARTITION on a projection table, an unsupported SerDe or partition-key type, and CREATE of a table that already exists. These now return `InvalidArguments`, `NotSupported` or `DuplicateTable`. A corrupt stored manifest still returns `EXECUTION_FAILED`. Message text is unchanged.
+
+- Lineage: column lineage now traces through UNNEST, and join, GROUP BY and filter keys stay INDIRECT when the column they shaped is summed or computed on
+
+    A column computed from an aggregate (`round(sum(x), 2)`) or from a joined or filtered input used to record every join, GROUP BY and filter key below it as a DIRECT input; those keys now keep their INDIRECT `JOIN` / `GROUP_BY` / `FILTER` edge. UNNEST had no trace rule, so a model that explodes a list (`unnest(...)` in a CTE) emitted no column edges at all; an unnested column is now a DIRECT `TRANSFORMATION` of its list and the columns beside it pass through. A node with no trace rule keeps its width, so a join or union with such a node on one side no longer shifts the other side's columns onto the wrong outputs.
+
+- EXPLAIN and Hive INSERT planning errors carry a client error code
+
+    `EXPLAIN`, `EXPLAIN ANALYZE` and `EXPLAIN FULL` on a missing table or with an unknown function, and a Hive `INSERT` / CTAS that fails to plan, came back as `EXECUTION_FAILED` (an internal error to a BI client). They now get the same code as the statement they wrap: `TABLE_NOT_FOUND`, `FUNCTION_NOT_FOUND`, `TYPE_MISMATCH` and so on. Physical-planning and Hive write failures keep DataFusion's own code, including the memory-limit codes. Messages are unchanged.
+
+- A failed scan statistics lookup no longer ranks as an empty scan (#644)
+
+    When a plan held several Iceberg scans, the one chosen for distribution was the largest by estimated size. A statistics error, or a scan with neither row nor byte counts, was mapped to size 0, so an unknown scan tied with a known-empty one and the error vanished. Unknown sizes are now kept apart: a known size, even 0, beats an unknown one, and the error is logged at debug level. Otherwise the same scan is chosen as before.
+
+- A user's mistake in a query or write is now reported as a client error, not as an engine failure
+
+    Before, these mistakes were reported as `ExecutionFailed`, `CatalogError` or an empty success, which Flight SQL clients see as gRPC `Internal`. Each now returns a specific client error:
+    - an unknown snapshot, ref or timestamp in time travel;
+    - DROP, ALTER or INSERT on a missing table, and DROP SCHEMA of a missing schema;
+    - an unknown catalog in a three-part name;
+    - an INSERT with the wrong number of columns or a value that cannot be cast;
+    - ALTER DROP COLUMN of a missing column;
+    - an unknown column in a DELETE predicate;
+    - division by zero.
+
+    `DESCRIBE` and `SHOW COLUMNS` of a missing table now fail with TableNotFound instead of returning an empty result.
+
+    `UPDATE` and `MERGE ... UPDATE SET` of a column that does not exist are refused. Before, an UPDATE reported one row changed and wrote nothing.
+
+    Client messages no longer show:
+    - the catalog's debug form of a name (`TableIdent { namespace: ... }`); they show `schema.table`;
+    - the engine's internal `__pol_*` / `__sqe_*` columns in the "Valid fields are" list.
+
+    DataFusion errors wrapped in `Context`, `Diagnostic` or `Shared` keep the code of the error they wrap. An error raised while results stream (Flight SQL DoGet) keeps its own code. Before, every streaming error became `ExecutionFailed`, so a division by zero reached the client as gRPC `Internal`.
+
+- A COMMIT sent again after a catalog error whose outcome was unknown no longer reports the transaction as rolled back when the first attempt landed
+
+    When the catalog answered the publish with a 5xx after applying it, the data was on `main` and the transaction branch was gone. The next COMMIT found the branch missing, reported `TransactionConflict` ("rolled back") and tried to drop the branches, so a client could re-run writes that had already been committed. COMMIT now remembers the head each attempt sent; when the branch is gone and `main` descends from that head, it reports the transaction committed.
+
+### Security
+
+- Reviewed the accepted `paste` advisory (RUSTSEC-2024-0436) and set its next review to 2027-03-06
+
+    `paste` is unmaintained and has no known vulnerability. The only dependency path left is `datafusion-functions-json`, whose 0.56.0 release still uses it; the upstream change that removes it is open. The `deny.toml` note now names that path instead of the crates that no longer pull `paste`.
+
+- Identity-provider error bodies no longer reach warn-level logs (#202)
+
+    When an IdP, token-exchange or Polaris token endpoint rejected a request, the response body (which can echo the username, client id or internal hints) was logged at `warn`. The `warn` line now carries the HTTP status only; the body is logged on a separate `debug` line. Clients already received a generic message.
+
+- Spill directory is owner-only, per-process and locked; orphaned spill data is swept (#757)
+
+    The coordinator and the worker now create `spill_dir` with mode 0700 and point DataFusion at a private `sqe-<pid>-<nonce>` subdirectory (also 0700) of it. DataFusion's own `datafusion-*` directory is created with the umask, so other local users could list spill file names and sizes under the shared `/tmp` default. A `spill_dir` owned by another user now fails startup instead of being used. Each subdirectory is guarded by an exclusive lock held for the life of the process; at startup, subdirectories whose lock is free (left by a crashed or killed process) are removed, while those of live sibling processes sharing the `spill_dir` are left alone. Legacy `datafusion-*` directories directly in `spill_dir` (written by older versions) are removed after 24 hours.
+
+- A Ranger policy bundle without a `policies` list is refused instead of read as empty
+
+    A 200 response from Ranger whose JSON lacked the `policies` key (top level
+    or under `tagPolicies`) parsed as a bundle with no masks and no row
+    filters, so every column read unmasked. The field is now required; such a
+    response fails the policy download like any other malformed answer.
+
+- A 5xx from the identity provider stops the auth chain
+
+    With `fallthrough_on_reject`, the OIDC password and client-credentials
+    providers treated any non-2xx token response as "not my credentials" and
+    let the next provider try. An IdP outage now returns an internal error and
+    stops the chain, as connection failures already did. A 4xx still defers.
+
+- Upstream error bodies stay out of client-facing errors
+
+    Ranger policy writes, grant mutations, tag projection and the access
+    control client returned the raw upstream response body in the error
+    text. The body now goes to the debug log; the client sees the HTTP status
+    and, when the body is JSON, its message field (capped at 200 characters,
+    control characters dropped).
+
 ## [0.60.0] — 2026-11-29
 
 ### Added
