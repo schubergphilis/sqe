@@ -13,7 +13,7 @@ use datafusion::logical_expr::{LogicalPlan, SubqueryAlias, TableScanBuilder};
 use datafusion::prelude::SessionContext;
 use iceberg::NamespaceIdent;
 use moka::sync::Cache as SyncCache;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use sqe_core::config::StorageConfig;
 
@@ -624,7 +624,37 @@ impl SqeSchemaProvider {
                 }
             },
             Err(e) if should_try_view_after_table_error(&e) => {
-                debug!(table = name, error = %e, "Not found as table, trying view");
+                // Info, not debug: when no view answers either, this line
+                // holds the catalog's own reason behind the planner's
+                // "table not found" (a 404 from loadTable, or from the
+                // authorization HEAD on a cache hit). The namespace
+                // listing's state goes with it: a lookup does not depend on
+                // the listing, but a failing listing points at the same
+                // cause (token, grant, catalog).
+                let listing = self.cached_listing();
+                let listing_state = match &listing {
+                    None => "none",
+                    Some(l) if l.stale_error.is_some() => "failed",
+                    Some(_) => "ok",
+                };
+                let listing_error = listing
+                    .as_ref()
+                    .and_then(|l| l.stale_error.clone())
+                    .unwrap_or_default();
+                let listed = listing
+                    .as_ref()
+                    .is_some_and(|l| name_exists_in(&l.names, name));
+                info!(
+                    catalog = self.catalog_name.as_deref().unwrap_or(&self.warehouse),
+                    warehouse = %self.warehouse,
+                    namespace = %self.namespace,
+                    table = name,
+                    error = %e,
+                    listing = listing_state,
+                    listing_error = %listing_error,
+                    listed,
+                    "catalog answered table not found; trying view"
+                );
             }
             Err(e) if table_error_is_not_iceberg(&e) => {
                 debug!(table = name, error = %e, "Listed name is not an Iceberg table");

@@ -5,7 +5,7 @@ use dashmap::DashMap;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use futures::StreamExt;
 use iceberg::NamespaceIdent;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use sqe_core::config::StorageConfig;
 
@@ -247,8 +247,11 @@ impl SqeCatalogProvider {
             }
             Err(e) if should_degrade_to_empty_namespaces(&e, degrade_unresolvable) => {
                 if e.error_code() == sqe_core::SqeErrorCode::AccessDenied {
-                    debug!(
+                    // Info: every table in this catalog now plans as "not
+                    // found", and this line is the only trace of why.
+                    info!(
                         warehouse = %warehouse,
+                        error = %e,
                         "principal not authorized to list namespaces; registering catalog with none visible"
                     );
                 } else {
@@ -412,6 +415,19 @@ impl SqeCatalogProvider {
             // listing the tables of a namespace that does not exist would
             // only fail.
             if !self.is_cached_namespace(namespace) {
+                // A three-part name in a namespace this session cannot see
+                // plans as "table 'c.ns.t' not found" without a table
+                // lookup: say why here, the only place that knows.
+                info!(
+                    catalog = self.catalog_name.as_deref().unwrap_or(&self.warehouse),
+                    warehouse = %self.warehouse,
+                    namespace,
+                    visible = self.cached_namespace_names().len(),
+                    listing_succeeded = self.listing_succeeded,
+                    visibility_filter = self.namespace_visibility_filter,
+                    "namespace not visible to this session (not listed, or hidden by a refused \
+                     namespace probe); its tables resolve as not found"
+                );
                 return Ok(());
             }
         }
