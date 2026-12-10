@@ -1159,6 +1159,63 @@ fn access_decision(
     false
 }
 
+/// True when a tag-service access item type carries `access_type`. A tag
+/// policy names access types of every component, prefixed with its servicedef
+/// (`hive:update`, `hdfs:write`), so the bare name after the last `:` is
+/// compared, and `all` (prefixed or not) always counts. Matching any prefix
+/// only widens a deny.
+fn tag_access_type_matches(item_type: &str, access_type: &str) -> bool {
+    let bare = item_type.rsplit(':').next().unwrap_or(item_type);
+    bare.eq_ignore_ascii_case(access_type) || bare.eq_ignore_ascii_case("all")
+}
+
+/// Does `items` hold an enabled item naming `user` and `access_type`?
+fn tag_items_apply(items: &[AccessPolicyItem], user: &SessionUser, access_type: &str) -> bool {
+    items.iter().any(|i| {
+        i.accesses
+            .iter()
+            .any(|a| a.is_allowed && tag_access_type_matches(&a.access_type, access_type))
+            && item_matches(&i.users, &i.roles, &i.groups, user)
+    })
+}
+
+/// Deny-only evaluation of the tag-service access policies (`policyType` 0 in
+/// `tagPolicies`): true when an enabled policy on one of `tags` has a deny
+/// item for `user` and `access_type` that no deny exception carves out. Allow
+/// items are never read, so a tag policy cannot grant. Conditions on deny
+/// items are ignored (that only narrows); a deny exception carrying
+/// conditions SQE cannot evaluate does not count, so the deny stands. A policy
+/// outside its validity schedule is skipped; an unevaluable schedule still
+/// lets a deny decide.
+fn tag_denies_access_in(
+    bundle: &ServicePolicies,
+    user: &SessionUser,
+    tags: &HashSet<String>,
+    access_type: &str,
+) -> bool {
+    let Some(tag_bundle) = &bundle.tag_policies else {
+        return false;
+    };
+    let now = Utc::now();
+    tag_bundle
+        .policies
+        .iter()
+        .filter(|p| p.is_enabled && p.policy_type == POLICY_TYPE_ACCESS)
+        .filter(|p| {
+            p.resources
+                .get("tag")
+                .is_some_and(|res| tags.iter().any(|t| resource_matches(res, t)))
+        })
+        .filter(|p| policy_schedule_active(p, now) != Some(false))
+        .any(|p| {
+            tag_items_apply(&p.deny_policy_items, user, access_type)
+                && !p.deny_exceptions.iter().any(|i| {
+                    i.conditions.is_empty()
+                        && tag_items_apply(std::slice::from_ref(i), user, access_type)
+                })
+        })
+}
+
 /// Warn once per policy id (per process) that an allow item was not honoured
 /// because it carries Ranger conditions.
 fn warn_unevaluated_conditions(p: &RangerPolicy) {
@@ -2471,6 +2528,21 @@ impl PolicyStore for RangerStore {
             privilege.access_type(),
             !self.catalog_scoped,
         ))
+    }
+
+    /// Deny-only tag access check, see `tag_denies_access_in`. A bundle that
+    /// will not load is an error: the caller fails closed.
+    async fn tag_denies_access(
+        &self,
+        user: &SessionUser,
+        tags: &std::collections::HashSet<String>,
+        access_type: &str,
+    ) -> sqe_core::Result<bool> {
+        if tags.is_empty() {
+            return Ok(false);
+        }
+        let bundle = self.cached_bundle().await?;
+        Ok(tag_denies_access_in(&bundle, user, tags, access_type))
     }
 
     /// Schema `USE` for a tag writer (#941): see `access_grants_schema_use`.

@@ -1160,6 +1160,7 @@ pub(crate) fn discovery_template(config: &SqeConfig) -> Option<sqe_core::config:
         .map(|mut c| {
             c.tvf_prefixes.clear();
             c.credentials = None;
+            c.engine_write = false;
             c
         })
 }
@@ -1263,6 +1264,13 @@ pub async fn discover_catalog_provider(
     // and "off", keep the person's delegated keys (credentials stay cleared).
     cfg.credentials =
         crate::discovery_engine::engine_credentials_for(warehouse, config, &cfg, session).await;
+    // `engine_write` rides with the credentials: the template's flag carries
+    // to a proved warehouse only, and a warehouse that kept the person's
+    // delegated keys keeps writing with them.
+    cfg.engine_write = cfg.credentials.is_some()
+        && config
+            .discovery_template_catalog()
+            .is_some_and(|(_, source)| source.engine_write);
 
     match build_catalog_provider(
         &cfg,
@@ -1365,7 +1373,11 @@ impl crate::write_handler::CatalogDiscovery for PolarisCatalogDiscovery {
         session: &Session,
         table_cache: Option<&TableMetadataCache>,
     ) -> Option<Arc<SessionCatalog>> {
-        discover_session_catalog(warehouse, config, session, table_cache).await
+        // Same write view as a configured catalog: with `engine_write` the
+        // engine identity loads in write mode, else the person's keys.
+        discover_session_catalog(warehouse, config, session, table_cache)
+            .await
+            .map(SessionCatalog::shared_write_catalog)
     }
 
     async fn configured_session_catalog(
@@ -1397,6 +1409,14 @@ pub(crate) async fn discover_session_catalog(
     }
     let mut cfg = discovery_template(config)?;
     cfg.warehouse = warehouse.to_string();
+    // `engine_write` on the template: a proved warehouse writes through the
+    // engine identity, behind the same `update` gate as a configured
+    // catalog. Without it, or when the proof refuses, the write keeps the
+    // person's own delegated keys.
+    cfg.credentials =
+        crate::discovery_engine::engine_write_credentials_for(warehouse, config, &cfg, session)
+            .await;
+    cfg.engine_write = cfg.credentials.is_some();
 
     match build_session_catalog(
         &cfg,
@@ -1406,9 +1426,8 @@ pub(crate) async fn discover_session_catalog(
         table_cache,
         config.policy.inherit_schema_tags,
         config.policy.inherit_catalog_tags,
-        // Writes never carry engine credentials, so nothing is audited as
-        // a discovered key fetch.
-        false,
+        // A discovered warehouse: engine key fetches are audited as such.
+        true,
     )
     .await
     {

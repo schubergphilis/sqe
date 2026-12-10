@@ -23,11 +23,23 @@ For an engine-write catalog, SQE SHALL load or create the write target with the 
 - **THEN** the statement fails and the engine identity is never used
 
 ### Requirement: Create is gated before it reaches the catalog
-For CTAS and CREATE TABLE in an engine-write catalog, the write gate SHALL run on the new table's name, with the schema's and catalog's inherited tags, before `createTable` is sent. A refusal SHALL send no `createTable` and fetch no key.
+For CTAS and CREATE TABLE in an engine-write catalog, the policy engine SHALL grant the person `create` on the new table's name (a schema policy with `table = *` grants it, as in Hive), with no `create` tag deny on the schema's and catalog's inherited tags, before `createTable` is sent. CTAS and `register_table` SHALL also need `update` on the name, checked before `createTable` or the register request. A refusal SHALL send no `createTable` and fetch no key.
 
 #### Scenario: CTAS refused
-- **WHEN** a person without `update` on `sales.new_t` runs `CREATE TABLE sales.new_t AS SELECT ...`
+- **WHEN** a person without `create` on `sales.new_t` runs `CREATE TABLE sales.new_t AS SELECT ...`
 - **THEN** no `createTable` request is sent, no table exists afterwards, and the statement fails with `AccessDenied`
+
+#### Scenario: Update is not create
+- **WHEN** a person holds `update` but not `create` on schema `sales`
+- **THEN** `CREATE TABLE sales.new_t ...` fails with `AccessDenied` and sends no `createTable`
+
+#### Scenario: CTAS with create only
+- **WHEN** a person with `create` on schema `sales` and no `update` runs `CREATE TABLE sales.new_t AS SELECT ...`
+- **THEN** no `createTable` request is sent, no table exists afterwards, and the statement fails with `AccessDenied`
+
+#### Scenario: Empty create with create only
+- **WHEN** the same person runs `CREATE TABLE sales.new_t (id INT)`
+- **THEN** the table is created, and a following `INSERT INTO sales.new_t ...` fails with `AccessDenied` and makes no `/credentials` call
 
 ### Requirement: A refused load carries no keys
 When the write gate refuses, the load SHALL return the table with no storage keys and the marker `sqe.write-denied`, never cached. Every data write SHALL refuse such a table with `AccessDenied` before writing. Metadata-only DDL MAY proceed on it; Polaris decides that commit as the person.

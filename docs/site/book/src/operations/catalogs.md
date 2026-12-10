@@ -488,10 +488,71 @@ fetches instead:
 Requirements: `require_vended_credentials = true`, `client_credentials` auth,
 `policy.engine = "ranger"` with `catalog_scoped = true`, and an explicit
 `select` grant (an engine catalog denies by default, so add the `select`
-policies before you turn it on). INSERT, UPDATE, DELETE, MERGE and DDL keep
-using the person's delegated credentials, and the engine's keys are never used
-for a write. Views that reference a sibling warehouse are not supported on
-these catalogs.
+policies before you turn it on). Unless you also set `engine_write` (next
+section), INSERT, UPDATE, DELETE, MERGE and DDL keep using the person's
+delegated credentials, and the engine's keys are never used for a write. Views
+that reference a sibling warehouse are not supported on these catalogs.
+
+### Engine writes
+
+Set `engine_write = true` beside `credentials` to write with the engine's keys
+too, so a person needs no storage access in Polaris to write either. The flag
+is opt-in and off by default. The environment form is
+`SQE_CATALOGS__<NAME>__ENGINE_WRITE`.
+
+```toml
+[catalogs.lake]
+engine_write = true
+
+[catalogs.lake.credentials]
+type = "client_credentials"
+# ... as for engine reads
+```
+
+A write on such a catalog runs in this order:
+
+1. SQE loads the table as the person, without the delegation header.
+2. The policy engine must grant the person `update` on the table. A tag access
+   policy that denies `update` on any tag the table's columns, schema or
+   catalog carry also refuses the write. Tag policies only deny here; they
+   never grant. An unknown tag state refuses the write too.
+3. Only then does SQE fetch storage keys with the engine's token, and the
+   write proceeds with them. Commits and table creation go to the catalog as
+   the person.
+4. A refusal returns a table with no keys that every data-write path rejects
+   with an access-denied error. It is never cached, and a refusal is audited
+   as an `Auth` event with the person as actor.
+
+Creating a table needs `create`, checked on the new name before any
+`createTable` request leaves. Grant it the way Hive does, on the schema:
+database `<catalog>.<namespace>`, table `*`, column `*`, access type `create`
+(an `all` item carries it). `update` does not grant `create`, and `create`
+does not grant `update`. A CTAS needs both `create` and `update` on the new
+name (and `select` on its sources), checked before `createTable`: the catalog
+authorizes the first snapshot commit as `update`, so with `create` alone the
+data commit would fail and leave an empty table the person may not drop.
+A plain `CREATE TABLE` needs only `create`; the INSERT after it needs
+`update`. Registering a table adopts existing files, so it needs both too.
+
+`update` covers INSERT, UPDATE, DELETE and MERGE. There is no append-only
+grant: a person who may insert may also update and delete. UPDATE, DELETE and
+MERGE additionally need `select`, because the target is read through the
+person's policy.
+
+Requirements: everything engine reads need, plus `policy.engine = "ranger"`
+with `catalog_scoped = true`. Startup rejects `engine_write` without them. The
+engine principal needs the Polaris privilege for table data writes
+(`TABLE_WRITE_DATA`) wherever you allow writes, because the engine's keys are
+the ones that put the files. A catalog role that may only read makes every
+allowed write fail at the first file put. The maintenance principal needs
+`update` on engine-write catalogs, since maintenance procedures are writes and
+go through the same gate, and `create` on the schema where SQE creates its
+maintenance log table. `CALL system.table_health` takes the same route
+even though it only reads, so on an engine-write catalog it also needs
+`update`. With `engine_write` on the discovery template, a discovered
+warehouse writes through the engine only after it passes the proof of
+`discovery_engine_read = "template"` (below); a warehouse that fails the
+proof, or any warehouse under `"off"`, writes with the person's own keys.
 
 The identity belongs to the configured catalog, under its config name and its
 `warehouse` name; `select` is denied by default under both. A warehouse that
@@ -574,10 +635,14 @@ Before you turn the opt-in on:
   scope as written.
 
 Writes, maintenance and DDL on a discovered warehouse keep the person's
-delegated keys in both modes.
+delegated keys in both modes, unless the template catalog sets `engine_write`
+and the warehouse passed the proof. Then they go through the `update` gate
+and write with the engine's keys, as on a configured catalog, and the engine
+principal also needs `TABLE_WRITE_DATA` on that warehouse.
 
 The engine principal is a service account: give it read-only privileges on the
-catalog (`TABLE_READ_DATA`, no write privileges) and keep its client secret
+catalog (`TABLE_READ_DATA`, no write privileges) unless you set `engine_write`,
+and keep its client secret
 out of the config file. Two sources work:
 
 - `client_secret_file` names a file your secret manager mounts. SQE reads it

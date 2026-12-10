@@ -2127,6 +2127,18 @@ pub struct CatalogConfig {
     /// `[policy.ranger] catalog_scoped = true`. Off by default.
     #[serde(default)]
     pub credentials: Option<CatalogAuthConfig>,
+    /// Let the engine identity (`credentials`) also write (`engine_write`,
+    /// env `SQE_CATALOGS__<NAME>__ENGINE_WRITE`). Off by default. When on, a
+    /// write loads the table as the person without the delegation header,
+    /// passes the policy engine's `update` gate (plus deny-only tag access
+    /// policies), and only then fetches storage keys with the engine
+    /// identity. Commits and creates go as the person. The engine principal
+    /// then needs table-data-write in the catalog where writes are allowed,
+    /// and the maintenance principal needs `update` on the catalog. Startup
+    /// refuses it without `credentials`, `policy.engine = "ranger"`,
+    /// `[policy.ranger] catalog_scoped = true` and the engine-read checks.
+    #[serde(default)]
+    pub engine_write: bool,
     /// How unquoted identifiers that name this catalog's objects fold.
     /// `"lower"` (default) is SQE's own rule (#337). `"upper"` is Snowflake's:
     /// a table Snowflake created as `t (id INT)` is `T` with a column `ID`,
@@ -6273,6 +6285,7 @@ partial_progress_batch = 5
                 require_vended_credentials: false,
                 access_delegation: AccessDelegation::None,
                 credentials: None,
+                engine_write: false,
                 identifier_case: IdentifierCase::Lower,
             },
             catalogs: HashMap::new(),
@@ -7858,6 +7871,7 @@ s3_secret_key = "configured-secret"
                 require_vended_credentials: false,
                 access_delegation: AccessDelegation::None,
                 credentials: None,
+                engine_write: false,
                 identifier_case: IdentifierCase::Lower,
             },
         );
@@ -7902,6 +7916,7 @@ s3_secret_key = "configured-secret"
                     require_vended_credentials: false,
                     access_delegation: AccessDelegation::None,
                     credentials: None,
+                    engine_write: false,
                     identifier_case: IdentifierCase::Lower,
                 },
             );
@@ -7953,6 +7968,7 @@ s3_secret_key = "configured-secret"
                 require_vended_credentials: false,
                 access_delegation: AccessDelegation::None,
                 credentials: None,
+                engine_write: false,
                 identifier_case: IdentifierCase::Lower,
             },
         );

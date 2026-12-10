@@ -2490,6 +2490,14 @@ impl WriteHandler {
 
         let create_ident = table_ident.clone();
         let create_name = name.clone();
+        // `engine_write`: a CTAS creates and then commits data as the person,
+        // and the catalog authorizes that commit as `update`. Ask `create`
+        // and `update` before `createTable`, so a create-only person is
+        // refused with nothing registered rather than left with an empty
+        // table they may not drop.
+        session_catalog
+            .check_create_with_data_allowed(&create_ident)
+            .await?;
         let location = match trino.location() {
             Some(location) => Some(location),
             None => unique_table_location(catalog.as_ref(), &namespace, &create_name).await,
@@ -3343,7 +3351,7 @@ impl WriteHandler {
 
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
 
         let where_clause = &delete.selection;
         // Snapshot-independent setup (schema + policy predicates) runs once;
@@ -3563,7 +3571,7 @@ impl WriteHandler {
 
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
 
         let old_data_files = self.collect_data_files(&table).await?;
 
@@ -3946,7 +3954,7 @@ impl WriteHandler {
         };
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
 
         // Equality deletes require declared identifier-field-ids (primary key).
         let identifier_field_ids: Vec<i32> = table
@@ -4280,7 +4288,7 @@ impl WriteHandler {
 
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
         check_update_set_columns(&table, assignments)?;
 
         // Snapshot-independent setup runs once. Schema, policy predicates, and
@@ -4611,7 +4619,7 @@ impl WriteHandler {
         };
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
         check_update_set_columns(&table, assignments)?;
 
         // MoR UPDATE requires declared identifier-field-ids (primary key)
@@ -4946,7 +4954,7 @@ impl WriteHandler {
         // snapshot, because rewritten files are snapshot-specific (506).
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
 
         // Column names for the merge SQL come from the table's current schema.
         // The per-attempt target relation derives its own Arrow schema from the
@@ -5827,7 +5835,7 @@ impl WriteHandler {
 
         let table = catalog.load_table(&table_ident).await?;
         // A caller who may not write is refused here, before any file (#880).
-        catalog.check_write_access(&table_ident, &table).await?;
+        catalog.check_dml_write_access(&table_ident, &table).await?;
         let identifier_field_ids: Vec<i32> = table
             .metadata()
             .current_schema()
@@ -13865,6 +13873,43 @@ s3_path_style = true
             .file_io(table.file_io().clone())
             .build()
             .expect("test table")
+    }
+
+    /// `engine_write`: a reload the write gate refused (keyless, marked
+    /// `sqe.write-denied`) never gets a commit built on it.
+    #[tokio::test]
+    async fn commit_with_retry_refuses_a_write_denied_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plain = local_table(&dir, UNPARTITIONED_META);
+        let mut props = plain.file_io().config().props().clone();
+        props.insert(
+            sqe_catalog::engine_identity::WRITE_DENIED_PROP.to_string(),
+            "true".to_string(),
+        );
+        let denied = IcebergTable::builder()
+            .runtime(iceberg::Runtime::current())
+            .metadata(plain.metadata_ref())
+            .identifier(plain.identifier().clone())
+            .file_io(
+                iceberg::io::FileIOBuilder::new(sqe_catalog::storage_factory())
+                    .with_props(props)
+                    .build(),
+            )
+            .build()
+            .expect("denied table");
+        assert!(sqe_catalog::engine_identity::is_write_denied(&denied));
+        let catalog = FlakyCatalog::new(denied, 0);
+        let err = append_once(&catalog)
+            .await
+            .expect_err("a write-denied reload must not be committed");
+        assert!(err.to_string().contains("Access denied"), "{err}");
+        // A commit site's usual wrap still reaches the client as ACCESS_DENIED.
+        let wrapped = SqeError::with_code(
+            SqeErrorCode::ExecutionFailed,
+            format!("Failed to commit INSERT: {err}"),
+        );
+        assert_eq!(wrapped.error_code(), SqeErrorCode::AccessDenied);
+        assert_eq!(catalog.commit_count(), 0);
     }
 
     async fn append_once(catalog: &FlakyCatalog) -> iceberg::Result<IcebergTable> {

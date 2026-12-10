@@ -81,6 +81,23 @@ pub(crate) async fn engine_credentials_for(
     verdict.ok().map(|()| credentials)
 }
 
+/// The template's engine credentials for a discovered write target: only
+/// when the template catalog sets `engine_write`, and then only after the
+/// same proof as a read. `None` keeps the write on the person's own
+/// delegated keys, which is the behaviour without `engine_write`.
+pub(crate) async fn engine_write_credentials_for(
+    warehouse: &str,
+    config: &SqeConfig,
+    template: &CatalogConfig,
+    session: &Session,
+) -> Option<CatalogAuthConfig> {
+    let (_, source) = config.discovery_template_catalog()?;
+    if !source.engine_write {
+        return None;
+    }
+    engine_credentials_for(warehouse, config, template, session).await
+}
+
 async fn prove(
     warehouse: &str,
     config: &SqeConfig,
@@ -428,6 +445,53 @@ s3_path_style = true
             engine_token(&server, 1).await;
             let config = config(&server, DiscoveryEngineRead::Template);
             assert!(credentials_for(&config, "ws_a").await.is_none());
+        }
+
+        /// A discovered write target gets the engine credentials only when
+        /// the template catalog sets `engine_write`; without it the proof
+        /// never runs and the write keeps the person's delegated keys.
+        #[tokio::test]
+        async fn a_discovered_write_needs_engine_write_on_the_template() {
+            let server = MockServer::start().await;
+            no_calls(&server).await;
+            let config = config(&server, DiscoveryEngineRead::Template);
+            let tmpl = template(&config, "ws_a");
+            assert!(
+                engine_write_credentials_for("ws_a", &config, &tmpl, &person())
+                    .await
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_proved_warehouse_writes_with_the_engine_credentials() {
+            let server = MockServer::start().await;
+            config_for(&server, "ws_a", PERSON, prefix(Some("p-a")), 1).await;
+            config_for(&server, "ws_a", ENGINE, prefix(Some("p-a")), 1).await;
+            engine_token(&server, 1).await;
+            let mut config = config(&server, DiscoveryEngineRead::Template);
+            config.catalog.engine_write = true;
+            let tmpl = template(&config, "ws_a");
+            let got = engine_write_credentials_for("ws_a", &config, &tmpl, &person()).await;
+            assert!(
+                matches!(got, Some(CatalogAuthConfig::ClientCredentials { .. })),
+                "{got:?}"
+            );
+        }
+
+        /// `engine_write` alone runs no proof under `"off"`.
+        #[tokio::test]
+        async fn engine_write_under_off_keeps_delegated_keys() {
+            let server = MockServer::start().await;
+            no_calls(&server).await;
+            let mut config = config(&server, DiscoveryEngineRead::Off);
+            config.catalog.engine_write = true;
+            let tmpl = template(&config, "ws_a");
+            assert!(
+                engine_write_credentials_for("ws_a", &config, &tmpl, &person())
+                    .await
+                    .is_none()
+            );
         }
 
         /// Two discovered warehouses share one engine token.

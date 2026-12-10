@@ -16,14 +16,15 @@
 //! The policy store and the audit log are process-wide, installed once at
 //! startup like the catalog scope gate ([`crate::catalog_scope_gate`]).
 
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use iceberg::table::Table;
 use iceberg::TableIdent;
 use sqe_catalog::engine_identity::{
-    EngineAudit, EngineFetchEvent, EngineIdentity, EngineTokenSource, ReadGate,
-    ENGINE_CREDENTIALS_ERROR_TYPE,
+    CreateKind, EngineAudit, EngineFetchEvent, EngineIdentity, EngineTokenSource, ReadGate,
+    WriteGate, ENGINE_CREDENTIALS_ERROR_TYPE,
 };
 use sqe_core::config::{CatalogAuthConfig, MaskPrecedence};
 use sqe_core::session::SessionUser;
@@ -32,6 +33,7 @@ use sqe_metrics::audit::{
     Actor, AuditEvent, AuditKind, AuditLogger, Integrity, ObjectType, Outcome, QueryInfo, Resource,
 };
 use sqe_policy::PolicyStore;
+use sqe_policy::TablePrivilege;
 
 struct Installed {
     store: Arc<dyn PolicyStore>,
@@ -111,7 +113,136 @@ pub(crate) fn engine_identity_for(
         catalog_name: catalog_name.to_string(),
         discovered,
     });
-    Ok(Some(EngineIdentity::new(token, gate, audit)))
+    // The `update` gate is always attached; it is consulted only by a
+    // catalog with `engine_write = true` (the session catalog decides).
+    let write_gate = Arc::new(PolicyWriteGate {
+        store: Arc::clone(&wiring.store),
+        user: session.user.clone(),
+        catalog_name: catalog_name.to_string(),
+    });
+    Ok(Some(
+        EngineIdentity::new(token, gate, audit).with_write_gate(write_gate),
+    ))
+}
+
+/// The write gate (`engine_write`): the person holds `update` on the table
+/// under the same policy key the read gate uses, and no tag access policy
+/// denies `update` on the table's tags. Tags come from the table's columns
+/// and table properties, its schema and its catalog; an unreadable tag state
+/// is an error, never a yes.
+///
+/// Creating an empty table asks `create` on the new name instead (a schema
+/// policy with `table = *` grants it). Creating with data (CTAS, register)
+/// asks `create` and `update` before the create: the catalog authorizes the
+/// first snapshot commit as `update`, so `create` alone would leave an empty
+/// table behind that the person may not drop.
+struct PolicyWriteGate {
+    store: Arc<dyn PolicyStore>,
+    user: SessionUser,
+    catalog_name: String,
+}
+
+impl PolicyWriteGate {
+    /// The policy key of `table`, or `None` when it has none here (the gate
+    /// then says no, as the read gate does).
+    fn policy_key(&self, table: &TableIdent) -> Option<(String, String)> {
+        let hive = sqe_policy::plan_rewriter::HiveCatalogs::new();
+        sqe_policy::plan_rewriter::resolve_policy_key_for_ident_scoped(
+            Some(&self.catalog_name),
+            table.namespace().as_ref(),
+            table.name(),
+            &hive,
+            self.store.catalog_scoped(),
+        )
+    }
+
+    /// The tag names a tag access policy could be keyed on: each tag as the
+    /// column carries it and, under `catalog_scoped`, as the catalog-scoped
+    /// policy names it (`<catalog>.<tag>`). A deny on either narrows.
+    fn policy_tag_names<'a>(&self, tags: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for tag in tags {
+            names.insert(tag.to_string());
+            if self.store.catalog_scoped() {
+                names.insert(sqe_policy::tag_scope::qualify_tag(&self.catalog_name, tag));
+            }
+        }
+        names
+    }
+
+    /// `privilege` on the table's policy key, then no tag access policy
+    /// denying it on `tags`.
+    async fn decide(
+        &self,
+        table: &TableIdent,
+        tags: &HashSet<String>,
+        privilege: TablePrivilege,
+    ) -> sqe_core::Result<bool> {
+        let Some((policy_ns, policy_table)) = self.policy_key(table) else {
+            return Ok(false);
+        };
+        if !self
+            .store
+            .grants_table_privilege(&self.user, &policy_table, &policy_ns, privilege)
+            .await?
+        {
+            return Ok(false);
+        }
+        Ok(!self
+            .store
+            .tag_denies_access(&self.user, tags, privilege.access_type())
+            .await?)
+    }
+}
+
+#[async_trait]
+impl WriteGate for PolicyWriteGate {
+    async fn may_write(
+        &self,
+        table: &TableIdent,
+        loaded: &Table,
+        schema_tags: &[sqe_core::column_tags::ColumnTag],
+        catalog_tags: &[sqe_core::column_tags::ColumnTag],
+    ) -> sqe_core::Result<bool> {
+        let metadata = loaded.metadata();
+        let col_tags = sqe_write::tag_source_impl::effective_column_tags(
+            metadata.properties(),
+            metadata.current_schema(),
+            schema_tags,
+            catalog_tags,
+        )
+        .map_err(|e| {
+            SqeError::Execution(format!(
+                "engine credentials: malformed column or table tags on {table}: {e}"
+            ))
+        })?;
+        let tags = self.policy_tag_names(col_tags.values().flatten().map(String::as_str));
+        self.decide(table, &tags, TablePrivilege::Update).await
+    }
+
+    async fn may_create(
+        &self,
+        table: &TableIdent,
+        schema_tags: &[sqe_core::column_tags::ColumnTag],
+        catalog_tags: &[sqe_core::column_tags::ColumnTag],
+        kind: CreateKind,
+    ) -> sqe_core::Result<bool> {
+        // A new table has no column tags; the schema's and the catalog's
+        // inherited tags (empty unless inheritance is on) still apply.
+        let tags = self.policy_tag_names(
+            schema_tags
+                .iter()
+                .chain(catalog_tags)
+                .map(|t| t.key.as_str()),
+        );
+        if !self.decide(table, &tags, TablePrivilege::Create).await? {
+            return Ok(false);
+        }
+        match kind {
+            CreateKind::New => Ok(true),
+            CreateKind::WithData => self.decide(table, &tags, TablePrivilege::Update).await,
+        }
+    }
 }
 
 /// The select gate: what the plan rewriter would decide for this person.
@@ -251,6 +382,8 @@ struct SessionEngineAudit {
 
 /// `statement_type` of a key fetch for a discovered warehouse.
 const DISCOVERED_KEY_FETCH: &str = "discovered_engine_key_fetch";
+/// `error_type` and `statement_type` of the event for a write the gate refused.
+const ENGINE_WRITE_DENIED: &str = "engine_write_denied";
 /// `statement_type` of a discovery proof outcome.
 const DISCOVERY_PROOF: &str = "discovery_engine_proof";
 
@@ -413,6 +546,44 @@ impl EngineAudit for SessionEngineAudit {
             integrity: Integrity::default(),
         });
     }
+
+    fn record_write_denied(&self, table: &TableIdent, client_id: &str) {
+        let Some(audit) = self.audit.as_ref() else {
+            return;
+        };
+        let text = format!(
+            "engine write refused: the policy engine does not allow {} to write",
+            table
+        );
+        audit.log_event(AuditEvent {
+            time: chrono::Utc::now(),
+            kind: AuditKind::Auth,
+            actor: actor_for(&self.user, client_id.to_string()),
+            outcome: Outcome::Failure {
+                error_type: Some(ENGINE_WRITE_DENIED.to_string()),
+                error_code: Some("WRITE_DENIED".to_string()),
+                message: None,
+            },
+            resources: vec![Resource {
+                catalog: Some(self.catalog_name.clone()),
+                namespace: table.namespace().as_ref().to_vec(),
+                name: table.name().to_string(),
+                object_type: ObjectType::Table,
+            }],
+            policy: None,
+            timing: None,
+            stats: None,
+            query: Some(note(ENGINE_WRITE_DENIED, text)),
+            session_id: None,
+            client_ip: None,
+            trace_id: sqe_metrics::propagation::current_trace_id(),
+            query_id: None,
+            transaction: None,
+            session: None,
+            tag_change: None,
+            integrity: Integrity::default(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -465,6 +636,7 @@ mod tests {
                 table: TableIdent::from_strs(["ns", "t"]).expect("ident"),
                 client_id: "sqe-engine".into(),
                 failure: None,
+                purpose: sqe_catalog::engine_identity::EnginePurpose::Read,
             });
         }
         audit.flush();
@@ -482,6 +654,150 @@ mod tests {
         );
         assert!(!lines[1].contains(DISCOVERED_KEY_FETCH), "{}", lines[1]);
         assert!(lines[1].contains("lake"), "{}", lines[1]);
+    }
+
+    /// A store that grants and denies access types by name, and records
+    /// every question the write gate asks it.
+    #[derive(Default)]
+    struct Privileges {
+        grants: HashSet<&'static str>,
+        denies: HashSet<&'static str>,
+        tag_denies: HashSet<&'static str>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Privileges {
+        fn new(grants: &[&'static str], denies: &[&'static str], tags: &[&'static str]) -> Self {
+            Self {
+                grants: grants.iter().copied().collect(),
+                denies: denies.iter().copied().collect(),
+                tag_denies: tags.iter().copied().collect(),
+                asked: Default::default(),
+            }
+        }
+        fn note(&self, what: String) {
+            self.asked.lock().unwrap().push(what);
+        }
+    }
+
+    #[async_trait]
+    impl PolicyStore for Privileges {
+        fn catalog_scoped(&self) -> bool {
+            true
+        }
+        async fn resolve(
+            &self,
+            _: &SessionUser,
+            _: &str,
+            _: &str,
+        ) -> sqe_core::Result<sqe_policy::ResolvedPolicy> {
+            Ok(Default::default())
+        }
+        async fn grants_table_privilege(
+            &self,
+            _: &SessionUser,
+            table: &str,
+            namespace: &str,
+            privilege: TablePrivilege,
+        ) -> sqe_core::Result<bool> {
+            let access = privilege.access_type();
+            self.note(format!("grant {access} {namespace}.{table}"));
+            Ok(self.grants.contains(access) && !self.denies.contains(access))
+        }
+        async fn tag_denies_access(
+            &self,
+            _: &SessionUser,
+            _: &HashSet<String>,
+            access_type: &str,
+        ) -> sqe_core::Result<bool> {
+            self.note(format!("tag {access_type}"));
+            Ok(self.tag_denies.contains(access_type))
+        }
+    }
+
+    fn write_gate(store: &Arc<Privileges>) -> PolicyWriteGate {
+        PolicyWriteGate {
+            store: Arc::clone(store) as Arc<dyn PolicyStore>,
+            user: alice().user,
+            catalog_name: "lake".into(),
+        }
+    }
+
+    fn fresh() -> TableIdent {
+        TableIdent::from_strs(["sales", "fresh"]).expect("ident")
+    }
+
+    fn asked(store: &Privileges) -> Vec<String> {
+        store.asked.lock().unwrap().clone()
+    }
+
+    /// CREATE asks `create` on the new name under the catalog-scoped key,
+    /// and the tag deny for `create`; `update` alone does not create.
+    #[tokio::test]
+    async fn create_asks_create_not_update() {
+        let store = Arc::new(Privileges::new(&["create"], &[], &[]));
+        let gate = write_gate(&store);
+        assert!(gate
+            .may_create(&fresh(), &[], &[], CreateKind::New)
+            .await
+            .unwrap());
+        assert_eq!(
+            asked(&store),
+            ["grant create lake.sales.fresh", "tag create"]
+        );
+
+        let store = Arc::new(Privileges::new(&["update"], &[], &[]));
+        assert!(!write_gate(&store)
+            .may_create(&fresh(), &[], &[], CreateKind::New)
+            .await
+            .unwrap());
+    }
+
+    /// A tag deny on `create` refuses the create.
+    #[tokio::test]
+    async fn a_create_tag_deny_refuses_the_create() {
+        let store = Arc::new(Privileges::new(&["create"], &[], &["create"]));
+        assert!(!write_gate(&store)
+            .may_create(&fresh(), &[], &[], CreateKind::New)
+            .await
+            .unwrap());
+    }
+
+    /// Creating with data (CTAS, register) commits a snapshot the catalog
+    /// authorizes as `update`: `create` alone is refused before the create,
+    /// and a deny or a tag deny on `update` refuses it too.
+    #[tokio::test]
+    async fn create_with_data_needs_create_and_update() {
+        let store = Arc::new(Privileges::new(&["create"], &[], &[]));
+        assert!(!write_gate(&store)
+            .may_create(&fresh(), &[], &[], CreateKind::WithData)
+            .await
+            .unwrap());
+        let store = Arc::new(Privileges::new(&["create", "update"], &[], &[]));
+        assert!(write_gate(&store)
+            .may_create(&fresh(), &[], &[], CreateKind::WithData)
+            .await
+            .unwrap());
+        assert_eq!(
+            asked(&store),
+            [
+                "grant create lake.sales.fresh",
+                "tag create",
+                "grant update lake.sales.fresh",
+                "tag update"
+            ]
+        );
+
+        let store = Arc::new(Privileges::new(&["create", "update"], &["update"], &[]));
+        assert!(!write_gate(&store)
+            .may_create(&fresh(), &[], &[], CreateKind::WithData)
+            .await
+            .unwrap());
+        let store = Arc::new(Privileges::new(&["create", "update"], &[], &["update"]));
+        assert!(!write_gate(&store)
+            .may_create(&fresh(), &[], &[], CreateKind::WithData)
+            .await
+            .unwrap());
     }
 
     /// A refusal carries the step that refused, in the text and the code.

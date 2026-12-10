@@ -375,3 +375,149 @@ async fn ddl_privileges_come_from_the_access_policies() {
         "the deny names drop only"
     );
 }
+
+/// `update` (the engine write gate, catalog-engine-write): an item naming
+/// `update` grants it, `all` carries it, `select` alone does not, a deny wins.
+#[tokio::test]
+async fn update_comes_from_the_access_policies() {
+    let bundle = r#"{"policies":[
+         {"id":1,"name":"writers","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["orders"]}},
+          "policyItems":[{"users":["wendy"],"accesses":[{"type":"update","isAllowed":true}]}]},
+         {"id":2,"name":"owners-all","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["*"]}},
+          "policyItems":[{"roles":["stewards"],"accesses":[{"type":"all","isAllowed":true}]}]},
+         {"id":3,"name":"readers","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["*"]}},
+          "policyItems":[{"groups":["public"],"accesses":[{"type":"select","isAllowed":true}]}]},
+         {"id":4,"name":"no-update-locked","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["locked"]}},
+          "denyPolicyItems":[{"roles":["stewards"],"accesses":[{"type":"update","isAllowed":true}]}]}]}"#;
+    let (_server, store) = store_over(bundle.to_string(), false).await;
+    let can = |u: SessionUser, t: &'static str| {
+        let store = &store;
+        async move {
+            store
+                .grants_table_privilege(&u, t, "lake.sales", sqe_policy::TablePrivilege::Update)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(can(user("wendy", &[]), "orders").await, "update allow");
+    assert!(
+        can(user("sam", &["stewards"]), "orders").await,
+        "all carries update"
+    );
+    assert!(
+        !can(user("carol", &[]), "orders").await,
+        "select does not carry update"
+    );
+    assert!(
+        !can(user("sam", &["stewards"]), "locked").await,
+        "deny wins over all"
+    );
+}
+
+/// `create` on a schema (`table = *`, the engine pre-create gate) grants a
+/// new name but carries no `update` on an existing table; `all` carries
+/// `create`; a deny on a name pattern wins.
+#[tokio::test]
+async fn create_on_a_schema_is_not_update() {
+    use sqe_policy::TablePrivilege::{Create, Update};
+    let bundle = r#"{"policies":[
+         {"id":1,"name":"creators","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["*"]},
+                       "column":{"values":["*"]}},
+          "policyItems":[{"users":["cora"],"accesses":[{"type":"create","isAllowed":true}]}]},
+         {"id":2,"name":"owners-all","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["*"]}},
+          "policyItems":[{"roles":["stewards"],"accesses":[{"type":"all","isAllowed":true}]}]},
+         {"id":3,"name":"no-tmp","policyType":0,"isEnabled":true,
+          "resources":{"database":{"values":["lake.sales"]},"table":{"values":["tmp_*"]}},
+          "denyPolicyItems":[{"users":["cora"],"accesses":[{"type":"create","isAllowed":true},
+                                                          {"type":"update","isAllowed":true}]}]}]}"#;
+    let (_server, store) = store_over(bundle.to_string(), false).await;
+    let can = |u: SessionUser, t: &'static str, p| {
+        let store = &store;
+        async move {
+            store
+                .grants_table_privilege(&u, t, "lake.sales", p)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(can(user("cora", &[]), "fresh", Create).await, "create on *");
+    assert!(
+        !can(user("cora", &[]), "orders", Update).await,
+        "create is not update"
+    );
+    assert!(
+        can(user("sam", &["stewards"]), "fresh", Create).await,
+        "all carries create"
+    );
+    assert!(
+        !can(user("cora", &[]), "tmp_x", Create).await,
+        "a deny on the name wins"
+    );
+    assert!(
+        !can(user("carol", &[]), "fresh", Create).await,
+        "nothing granted"
+    );
+    assert!(
+        !can(user("cora", &[]), "fresh", Update).await,
+        "create alone cannot CTAS: the first snapshot is update"
+    );
+}
+
+/// Deny-only tag evaluation: a deny on a tag refuses (prefixed access types
+/// included), a deny exception carves the user out, and a tag allow never
+/// grants anything.
+#[tokio::test]
+async fn tag_policies_only_ever_deny_access() {
+    let tag_policy = |id: u32, tag: &str, items: &str| {
+        format!(
+            r#"{{"id":{id},"name":"t{id}","policyType":0,"isEnabled":true,
+              "resources":{{"tag":{{"values":["{tag}"]}}}},{items}}}"#
+        )
+    };
+    let bundle = format!(
+        r#"{{"policies":[],"tagPolicies":{{"policies":[{},{},{},{}]}}}}"#,
+        tag_policy(
+            1,
+            "frozen",
+            r#""denyPolicyItems":[{"groups":["public"],"accesses":[{"type":"hive:update","isAllowed":true}]}],
+               "denyExceptions":[{"users":["svc"],"accesses":[{"type":"hive:update","isAllowed":true}]}]"#
+        ),
+        tag_policy(
+            2,
+            "readonly",
+            r#""denyPolicyItems":[{"groups":["public"],"accesses":[{"type":"all","isAllowed":true}]}]"#
+        ),
+        tag_policy(
+            3,
+            "friendly",
+            r#""policyItems":[{"groups":["public"],"accesses":[{"type":"hive:update","isAllowed":true}]}]"#
+        ),
+        tag_policy(
+            4,
+            "selectdeny",
+            r#""denyPolicyItems":[{"groups":["public"],"accesses":[{"type":"hive:select","isAllowed":true}]}]"#
+        ),
+    );
+    let (_server, store) = store_over(bundle, false).await;
+    let denies = |u: SessionUser, tag: &str| {
+        let store = &store;
+        let tags: std::collections::HashSet<String> = [tag.to_string()].into();
+        async move { store.tag_denies_access(&u, &tags, "update").await.unwrap() }
+    };
+    let pubuser = || user_with_groups("carol", &[], &["public"]);
+    assert!(denies(pubuser(), "frozen").await, "prefixed deny");
+    assert!(
+        !denies(user_with_groups("svc", &[], &["public"]), "frozen").await,
+        "deny exception"
+    );
+    assert!(denies(pubuser(), "readonly").await, "all deny");
+    assert!(!denies(pubuser(), "friendly").await, "allow never denies");
+    assert!(!denies(pubuser(), "selectdeny").await, "other access type");
+    assert!(!denies(pubuser(), "untagged").await, "no policy on the tag");
+}

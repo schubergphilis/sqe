@@ -2590,6 +2590,12 @@ impl MaintenanceHandler {
         for ident in &table_idents {
             match catalog.load_table(ident).await {
                 Ok(t) => {
+                    // A table the write gate refuses is still registered, but
+                    // the sweep deletes with this session's keys: fail closed.
+                    sqe_catalog::engine_identity::refuse_write_denied(
+                        &t,
+                        "purge orphan locations next to",
+                    )?;
                     registered_locations.insert(canonicalize_uri(t.metadata().location()));
                     if probe_table.is_none() {
                         probe_table = Some(t);

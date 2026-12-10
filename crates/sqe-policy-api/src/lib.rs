@@ -217,6 +217,16 @@ pub enum TablePrivilege {
     /// `apply_tag`) under `tag_removal = "remove_tag"` (#927). Implied by
     /// nothing, `apply_tag` included.
     RemoveTag,
+    /// Write table data (Ranger `update`, the `hive` servicedef type that
+    /// covers INSERT, UPDATE and DELETE alike). An allow item's `all`
+    /// carries it. Asked by the engine write gate before a write key is
+    /// fetched (`engine_write`).
+    Update,
+    /// Create a table in a schema (Ranger `create`, a stock `hive`
+    /// servicedef type). An allow item's `all` carries it. Asked by the
+    /// engine pre-create gate (`engine_write`) on the new table's name, so a
+    /// policy on the schema with `table = *` grants it.
+    Create,
 }
 
 impl TablePrivilege {
@@ -227,6 +237,8 @@ impl TablePrivilege {
             Self::Drop => "drop",
             Self::ApplyTag => "apply_tag",
             Self::RemoveTag => "remove_tag",
+            Self::Update => "update",
+            Self::Create => "create",
         }
     }
 }
@@ -345,6 +357,28 @@ pub trait PolicyStore: Send + Sync {
         _table_name: &str,
         _namespace: &str,
         _privilege: TablePrivilege,
+    ) -> sqe_core::Result<bool> {
+        Ok(false)
+    }
+
+    /// Does an enabled tag-service access policy DENY `user` the access type
+    /// `access_type` (for example `update`) on any of `tags`?
+    ///
+    /// Deny-only: deny items minus deny exceptions decide, an item's `all`
+    /// counts, policy conditions are ignored (which only narrows), and a tag
+    /// allow never grants. Tag-service access types are prefixed with the
+    /// resource servicedef in the bundle (`hive:update`); an implementation
+    /// matches the bare name and any prefix. `tags` are tag names as the
+    /// table's columns, schema and catalog carry them.
+    ///
+    /// The default answers `false`: a backend without tag access policies
+    /// denies nothing here, and the resource-policy grant still has to pass.
+    /// An error means the policy state is unknown; callers fail closed.
+    async fn tag_denies_access(
+        &self,
+        _user: &SessionUser,
+        _tags: &HashSet<String>,
+        _access_type: &str,
     ) -> sqe_core::Result<bool> {
         Ok(false)
     }

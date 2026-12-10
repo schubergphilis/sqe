@@ -102,12 +102,51 @@ impl SqeConfig {
         names
     }
 
+    /// Refuse `engine_write = true` where the write gate cannot hold: no
+    /// engine identity to write with, no Ranger policy engine to ask `update`
+    /// of, or Ranger keys that do not name the catalog. The engine-read checks
+    /// (`client_credentials`, vended credentials) run for the same catalog in
+    /// `validate_engine_credentials`.
+    fn validate_engine_write(&self, errors: &mut Vec<String>) {
+        let mut sections: Vec<(String, &CatalogConfig)> = self
+            .catalogs
+            .iter()
+            .map(|(name, c)| (format!("[catalogs.{name}]"), c))
+            .collect();
+        sections.sort_by(|a, b| a.0.cmp(&b.0));
+        sections.insert(0, ("[catalog]".to_string(), &self.catalog));
+        for (section, catalog) in sections {
+            if !catalog.engine_write {
+                continue;
+            }
+            if catalog.credentials.is_none() {
+                errors.push(format!(
+                    "{section}.engine_write needs {section}.credentials: the engine identity is \
+                     the one that writes"
+                ));
+            }
+            if self.policy.engine != PolicyEngine::Ranger {
+                errors.push(format!(
+                    "{section}.engine_write needs policy.engine = \"ranger\": only Ranger can \
+                     answer the `update` gate that stands in for the person's storage grant"
+                ));
+            } else if !self.policy.ranger.catalog_scoped {
+                errors.push(format!(
+                    "{section}.engine_write needs [policy.ranger] catalog_scoped = true: bare \
+                     policy keys cannot tell catalogs apart, so the `update` gate could be met \
+                     by a grant on another catalog"
+                ));
+            }
+        }
+    }
+
     /// Refuse an unsafe engine credential identity: a mode other than
     /// `client_credentials`, a catalog that does not require vended
     /// credentials, a policy backend without default-deny `select`, or Ranger
     /// keys that do not name the catalog.
     pub(super) fn validate_engine_credentials(&self, errors: &mut Vec<String>) {
         self.validate_client_secret_sources(errors);
+        self.validate_engine_write(errors);
         let identities = self.engine_credential_catalogs();
         if identities.is_empty() {
             return;
@@ -309,6 +348,91 @@ mod tests {
             !names.iter().any(|n| n == "open" || n == "open_wh"),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn engine_write_validation_table() {
+        // (label, credentials, vended, engine, catalog_scoped, expected error substring)
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(
+            &str,
+            Option<CatalogAuthConfig>,
+            bool,
+            PolicyEngine,
+            bool,
+            Option<&str>,
+        )> = vec![
+            (
+                "complete_engine_write_is_accepted",
+                Some(identity()),
+                true,
+                PolicyEngine::Ranger,
+                true,
+                None,
+            ),
+            (
+                "engine_write_needs_credentials",
+                None,
+                true,
+                PolicyEngine::Ranger,
+                true,
+                Some("engine_write needs [catalogs.lake].credentials"),
+            ),
+            (
+                "engine_write_needs_ranger (passthrough)",
+                Some(identity()),
+                true,
+                PolicyEngine::Passthrough,
+                true,
+                Some("engine_write needs policy.engine"),
+            ),
+            (
+                "engine_write_needs_ranger (in_memory)",
+                Some(identity()),
+                true,
+                PolicyEngine::InMemory,
+                true,
+                Some("engine_write needs policy.engine"),
+            ),
+            (
+                "engine_write_needs_catalog_scoped_keys",
+                Some(identity()),
+                true,
+                PolicyEngine::Ranger,
+                false,
+                Some("engine_write needs [policy.ranger] catalog_scoped"),
+            ),
+            (
+                "engine_write_needs_vended_credentials",
+                Some(identity()),
+                false,
+                PolicyEngine::Ranger,
+                true,
+                Some("require_vended_credentials"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (label, creds, vended, engine, scoped, expect) in cases {
+            let mut cfg = config(creds, vended, engine);
+            cfg.policy.ranger.catalog_scoped = scoped;
+            cfg.catalogs.get_mut("lake").expect("lake").engine_write = true;
+            let errs = errors(&cfg);
+            match expect {
+                None if !errs.is_empty() => failures.push(format!("{label}: {errs:?}")),
+                Some(s) if !errs.iter().any(|e| e.contains(s)) => {
+                    failures.push(format!("{label}: want {s:?}, got {errs:?}"))
+                }
+                _ => {}
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn engine_write_is_off_by_default_and_parses_from_toml() {
+        let cfg = config(Some(identity()), true, PolicyEngine::Ranger);
+        assert!(!cfg.catalogs["lake"].engine_write);
+        assert!(errors(&cfg).is_empty());
     }
 
     #[test]
