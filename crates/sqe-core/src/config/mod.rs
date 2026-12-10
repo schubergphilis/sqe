@@ -7,6 +7,7 @@ use crate::SecretString;
 
 mod auth;
 mod catalog_scope;
+mod catalog_token_exchange;
 mod discovery_engine;
 mod engine_credentials;
 mod env_overlay;
@@ -20,6 +21,7 @@ mod tvf_policy;
 
 pub use auth::{AuthConfig, AuthProviderConfig, ExternalAuthConfig};
 pub use catalog_scope::{CatalogScopeConfig, CatalogScopeMode, DEFAULT_CATALOG_SCOPE_HEADER};
+pub use catalog_token_exchange::CatalogTokenExchangeConfig;
 pub use discovery_engine::{warehouse_pattern_matches, DiscoveryEngineRead};
 pub use hive::{HiveConfig, HiveRootConfig, HiveRootKind};
 pub use hive_data::{
@@ -6242,6 +6244,7 @@ partial_progress_batch = 5
                 external: None,
                 admin_roles: default_admin_roles(),
                 refresh_roles: Vec::new(),
+                catalog_token_exchange: None,
             },
             catalog: CatalogConfig {
                 catalog_url: "https://polaris.example.com".to_string(),
@@ -9071,6 +9074,35 @@ client_secret = "toml-polaris"
 
         std::env::remove_var("SQE_AUTH__PROVIDERS__0__CLIENT_SECRET");
         std::env::remove_var("SQE_AUTH__PROVIDERS__1__CLIENT_SECRET");
+    }
+
+    #[test]
+    fn catalog_token_exchange_secret_env_override_beats_toml() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var(
+            "SQE_AUTH__CATALOG_TOKEN_EXCHANGE__CLIENT_SECRET",
+            "from-env-exchange",
+        );
+        let cfg = SqeConfig::load_from_str(
+            &(MINIMAL_TOML.to_string()
+                + r#"
+[auth.catalog_token_exchange]
+token_url = "http://idp.example.com/token"
+client_id = "sqe-engine"
+client_secret = "toml-secret"
+audience = "polaris"
+"#),
+        );
+        std::env::remove_var("SQE_AUTH__CATALOG_TOKEN_EXCHANGE__CLIENT_SECRET");
+        let exchange = cfg
+            .unwrap()
+            .auth
+            .catalog_token_exchange
+            .expect("block parsed");
+        assert_eq!(
+            exchange.client_secret_value().unwrap().as_deref(),
+            Some("from-env-exchange")
+        );
     }
 
     #[test]

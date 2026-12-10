@@ -15,6 +15,7 @@ use crate::api_key::{ApiKeyProvider, ApiKeyProviderConfig};
 use crate::authenticator::Authenticator;
 use crate::aws_iam::{AwsIamProvider, AwsIamProviderConfig};
 use crate::bearer_token::{BearerTokenProvider, BearerTokenProviderConfig, DEFAULT_LEEWAY_SECS};
+use crate::catalog_exchange::CatalogExchanger;
 use crate::chain::AuthChain;
 use crate::oidc_client_credentials::{OidcClientCredentialsConfig, OidcClientCredentialsProvider};
 use crate::oidc_provider::{OidcPasswordProvider, OidcPasswordProviderConfig};
@@ -32,6 +33,9 @@ use crate::token_exchange::{TokenExchangeConfig, TokenExchangeProvider};
 pub async fn build_auth_chain(config: &AuthConfig) -> sqe_core::Result<AuthChain> {
     config
         .validate_transport_providers()
+        .map_err(sqe_core::SqeError::Config)?;
+    config
+        .validate_catalog_token_exchange()
         .map_err(sqe_core::SqeError::Config)?;
     if !config.providers.is_empty() {
         info!(
@@ -102,6 +106,7 @@ pub async fn build_auth_chain(config: &AuthConfig) -> sqe_core::Result<AuthChain
                         external: None,
                         admin_roles: Vec::new(),
                         refresh_roles: Vec::new(),
+                        catalog_token_exchange: None,
                     };
                     let auth = Authenticator::new(&legacy_config).await?;
                     Arc::new(auth)
@@ -277,12 +282,50 @@ pub async fn build_auth_chain(config: &AuthConfig) -> sqe_core::Result<AuthChain
             providers.push(provider);
         }
 
-        Ok(AuthChain::new(providers))
+        let chain = AuthChain::new(providers);
+        match &config.catalog_token_exchange {
+            Some(exchange) => {
+                info!(
+                    token_url = %exchange.token_url,
+                    audience = %exchange.audience,
+                    "Catalog token exchange enabled"
+                );
+                let exchanger =
+                    CatalogExchanger::new(exchange.clone(), config.should_skip_tls_verify())
+                        .map_err(|e| {
+                            sqe_core::SqeError::Config(format!(
+                                "Failed to create catalog token exchanger: {e}"
+                            ))
+                        })?;
+                let flags = config.providers.iter().map(forwards_person_token).collect();
+                Ok(chain.with_catalog_exchange(Arc::new(exchanger), flags))
+            }
+            None => Ok(chain),
+        }
     } else {
         // Backward compatibility: wrap the legacy Authenticator in a single-provider chain.
         info!("No explicit providers configured — falling back to legacy auth backend");
         let authenticator = Authenticator::new(config).await?;
         Ok(AuthChain::new(vec![Arc::new(authenticator)]))
+    }
+}
+
+/// Whether a provider hands the person's own token on as the catalog
+/// token. Those identities get the catalog token exchange; the others carry
+/// a service-principal token, an already exchanged one, or none. No wildcard
+/// arm: a new provider must decide.
+fn forwards_person_token(provider: &AuthProviderConfig) -> bool {
+    match provider {
+        AuthProviderConfig::BearerToken { .. }
+        | AuthProviderConfig::BearerPassthrough { .. }
+        | AuthProviderConfig::OidcPassword { .. } => true,
+        AuthProviderConfig::ClientCredentials { .. }
+        | AuthProviderConfig::ClientCredentialsPassthrough { .. }
+        | AuthProviderConfig::TokenExchange { .. }
+        | AuthProviderConfig::AwsIam { .. }
+        | AuthProviderConfig::ApiKey { .. }
+        | AuthProviderConfig::Mtls { .. }
+        | AuthProviderConfig::Anonymous { .. } => false,
     }
 }
 
@@ -319,6 +362,7 @@ mod tests {
                 external: None,
                 admin_roles: Vec::new(),
                 refresh_roles: Vec::new(),
+                catalog_token_exchange: None,
             };
             let err = match build_auth_chain(&config).await {
                 Ok(_) => panic!("unsupported mTLS must fail before building a fallback chain"),
@@ -351,12 +395,56 @@ mod tests {
             external: None,
             admin_roles: Vec::new(),
             refresh_roles: Vec::new(),
+            catalog_token_exchange: None,
         };
         let err = match build_auth_chain(&config).await {
             Ok(_) => panic!("aws_iam with validate_with_sts = false must fail at startup"),
             Err(err) => err.to_string(),
         };
         assert!(err.contains("validate_with_sts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn catalog_token_exchange_wiring() {
+        let exchange: sqe_core::config::CatalogTokenExchangeConfig = toml::from_str(
+            "token_url = \"http://127.0.0.1:1/token\"\nclient_id = \"sqe-engine\"\naudience = \"polaris\"",
+        )
+        .unwrap();
+        let mut config: AuthConfig = toml::from_str("").unwrap();
+        config.catalog_token_exchange = Some(exchange);
+
+        // The block needs a providers chain; the legacy backend is refused.
+        let err = match build_auth_chain(&config).await {
+            Ok(_) => panic!("exchange block without providers must fail at startup"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("auth.catalog_token_exchange"), "{err}");
+
+        // An anonymous identity carries no person token and is not exchanged
+        // (the token URL above is unreachable, so an exchange would fail).
+        config.providers = vec![AuthProviderConfig::Anonymous {
+            user: "dev".to_string(),
+            roles: vec![],
+        }];
+        let chain = build_auth_chain(&config).await.unwrap();
+        let id = chain
+            .authenticate(&crate::provider::FlightCredentials::default())
+            .await
+            .unwrap();
+        assert_eq!(id.user_id, "dev");
+    }
+
+    #[test]
+    fn person_token_providers_are_flagged() {
+        let bearer: AuthProviderConfig = toml::from_str(
+            "type = \"bearer_token\"\njwks_url = \"https://idp/jwks\"\nissuer = \"https://idp\"\naudience = \"sqe\"",
+        )
+        .unwrap();
+        assert!(forwards_person_token(&bearer));
+        assert!(!forwards_person_token(&AuthProviderConfig::Anonymous {
+            user: "dev".to_string(),
+            roles: vec![],
+        }));
     }
 
     use super::*;
@@ -384,6 +472,7 @@ mod tests {
             external: None,
             admin_roles: Vec::new(),
             refresh_roles: Vec::new(),
+            catalog_token_exchange: None,
         };
         let oidc_password = || AuthProviderConfig::OidcPassword {
             token_url: "http://localhost:8080/token".to_string(),
@@ -555,6 +644,7 @@ mod tests {
             external: None,
             admin_roles: Vec::new(),
             refresh_roles: Vec::new(),
+            catalog_token_exchange: None,
         };
 
         let chain = build_auth_chain(&config).await.expect("should build chain");

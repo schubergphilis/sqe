@@ -1,0 +1,5 @@
+**STATUS 2026-12-10: catalog token exchange for person tokens (`feat/catalog-token-exchange`, openspec catalog-token-exchange).**
+
+`[auth.catalog_token_exchange]` exchanges the token of identities from `bearer_token`, `bearer_passthrough` and `oidc_password` for a catalog-audience token in the `AuthChain`, after the provider accepted it, on both `authenticate` and `authenticate_oauth`. The exchange runs there and not in `per_catalog::resolve_bearer`, because the write, DDL and grant paths read `session.access_token()` directly. Fail closed; identity from the original token; per-token moka cache capped by both expiries; exchanged `sub` must match the original `sub` (skipped for opaque tokens). Unit tests use wiremock; no live IdP run in this MR. The `act` nesting and Polaris's audit of it are IdP and Polaris behaviour; the consumer's live identity-chain test is the acceptance gate.
+
+**NEXT:** run the consumer's live identity-chain acceptance test against a build of this branch; mid-session refresh of the exchanged token is out of scope (session ends at its expiry).

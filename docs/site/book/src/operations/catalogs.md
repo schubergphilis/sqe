@@ -527,6 +527,11 @@ in this order:
 4. The engine's call succeeds too, and both answers carry the same
    `overrides.prefix`. A missing prefix on either side proves nothing.
 
+A configured warehouse name never gets the engine identity, so it always reads
+with the person's token. Keep the `[catalog] warehouse` for the person's own
+reads; a warehouse meant for engine reads must be a discovered one on the
+allowlist.
+
 Any failed step leaves the warehouse on the person's delegated keys, the same
 as `"off"`. A warehouse the person cannot resolve stops the proof at step 3,
 so the engine is never asked.

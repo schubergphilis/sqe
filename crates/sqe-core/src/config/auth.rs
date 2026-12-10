@@ -2,6 +2,8 @@ use serde::Deserialize;
 
 use crate::SecretString;
 
+use super::CatalogTokenExchangeConfig;
+
 use super::{default_refresh_buffer, default_true};
 
 /// Configuration for a single auth provider in the `[[auth.providers]]` array.
@@ -377,6 +379,11 @@ pub struct AuthConfig {
     /// changed. An `admin_roles` role may refresh as well. Default: empty.
     #[serde(default)]
     pub refresh_roles: Vec<String>,
+    /// Exchange a person's validated token for a catalog-audience token
+    /// before it reaches the catalog (RFC 8693). Maps to
+    /// `[auth.catalog_token_exchange]`. `None`: the token is forwarded as-is.
+    #[serde(default)]
+    pub catalog_token_exchange: Option<CatalogTokenExchangeConfig>,
 }
 
 pub(super) fn default_admin_roles() -> Vec<String> {
@@ -455,6 +462,7 @@ impl std::fmt::Debug for AuthConfig {
             )
             .field("admin_roles", &self.admin_roles)
             .field("refresh_roles", &self.refresh_roles)
+            .field("catalog_token_exchange", &self.catalog_token_exchange)
             .finish()
     }
 }

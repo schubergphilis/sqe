@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::{debug, warn};
 
+use crate::catalog_exchange::CatalogExchanger;
 use crate::provider::{AuthError, AuthProvider, FlightCredentials, Identity};
 
 /// A chain of `AuthProvider` implementations tried in order.
@@ -20,12 +21,43 @@ use crate::provider::{AuthError, AuthProvider, FlightCredentials, Identity};
 /// - If all return `Ok(None)`, the chain returns `Ok(None)`.
 pub struct AuthChain {
     providers: Vec<Arc<dyn AuthProvider>>,
+    /// Catalog token exchange (`[auth.catalog_token_exchange]`) and, per
+    /// provider, whether that provider forwards the person's own token as
+    /// the catalog token. Only identities from a flagged provider are
+    /// exchanged.
+    exchange: Option<(Arc<CatalogExchanger>, Vec<bool>)>,
 }
 
 impl AuthChain {
     /// Create a new chain from an ordered list of providers.
     pub fn new(providers: Vec<Arc<dyn AuthProvider>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            exchange: None,
+        }
+    }
+
+    /// Exchange the catalog token of identities from the providers flagged
+    /// in `forwards_person_token` (one entry per provider, in chain order).
+    pub fn with_catalog_exchange(
+        mut self,
+        exchanger: Arc<CatalogExchanger>,
+        forwards_person_token: Vec<bool>,
+    ) -> Self {
+        debug_assert_eq!(forwards_person_token.len(), self.providers.len());
+        self.exchange = Some((exchanger, forwards_person_token));
+        self
+    }
+
+    /// Apply the catalog token exchange to an identity provider `index`
+    /// accepted. Identities from unflagged providers pass unchanged.
+    async fn post_auth(&self, index: usize, identity: Identity) -> Result<Identity, AuthError> {
+        match &self.exchange {
+            Some((exchanger, flags)) if flags.get(index).copied().unwrap_or(false) => {
+                exchanger.exchange_identity(identity).await
+            }
+            _ => Ok(identity),
+        }
     }
 
     /// Returns the number of providers in the chain.
@@ -45,10 +77,11 @@ impl AuthProvider for AuthChain {
         &self,
         credentials: &FlightCredentials,
     ) -> Result<Identity, AuthError> {
-        for provider in &self.providers {
+        for (i, provider) in self.providers.iter().enumerate() {
             match provider.authenticate_oauth(credentials).await {
                 Err(AuthError::NotMyCredentials) => continue,
-                result => return result,
+                Ok(identity) => return self.post_auth(i, identity).await,
+                Err(e) => return Err(e),
             }
         }
         Err(AuthError::AuthFailed(
@@ -71,7 +104,7 @@ impl AuthProvider for AuthChain {
                         user_id = %identity.user_id,
                         "Authentication succeeded"
                     );
-                    return Ok(identity);
+                    return self.post_auth(i, identity).await;
                 }
                 Err(AuthError::NotMyCredentials) => {
                     debug!(provider_index = i, "Provider skipped (NotMyCredentials)");
@@ -101,7 +134,14 @@ impl AuthProvider for AuthChain {
         &self,
         identity: &Identity,
     ) -> Result<Option<sqe_core::SecretString>, AuthError> {
-        for provider in &self.providers {
+        for (i, provider) in self.providers.iter().enumerate() {
+            // A flagged provider would refresh the person's own token, which
+            // must not reach the catalog unexchanged. Mid-session refresh of
+            // an exchanged token is not supported; the session ends with it.
+            if matches!(&self.exchange, Some((_, flags)) if flags.get(i).copied().unwrap_or(false))
+            {
+                continue;
+            }
             match provider.refresh_catalog_token(identity).await {
                 Ok(Some(token)) => return Ok(Some(token)),
                 Ok(None) => continue,
@@ -510,5 +550,115 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    async fn exchanger_answering(
+        token: &str,
+        expected_calls: u64,
+    ) -> (wiremock::MockServer, Arc<CatalogExchanger>) {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": token,
+                "expires_in": 300,
+            })))
+            .expect(expected_calls)
+            .mount(&server)
+            .await;
+        let cfg: sqe_core::config::CatalogTokenExchangeConfig = toml::from_str(&format!(
+            "token_url = \"{}/token\"\nclient_id = \"sqe-engine\"\naudience = \"polaris\"",
+            server.uri()
+        ))
+        .unwrap();
+        (server, Arc::new(CatalogExchanger::new(cfg, false).unwrap()))
+    }
+
+    /// Accepts OAuth claims only, with the same fixed identity.
+    struct OAuthOnlyProvider;
+
+    #[async_trait]
+    impl AuthProvider for OAuthOnlyProvider {
+        async fn authenticate(
+            &self,
+            _credentials: &FlightCredentials,
+        ) -> Result<Identity, AuthError> {
+            Err(AuthError::NotMyCredentials)
+        }
+
+        async fn authenticate_oauth(
+            &self,
+            credentials: &FlightCredentials,
+        ) -> Result<Identity, AuthError> {
+            FixedProvider {
+                user_id: "alice".into(),
+            }
+            .authenticate(credentials)
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn flagged_provider_identity_is_exchanged_once() {
+        let (_server, exchanger) = exchanger_answering("polaris-token", 1).await;
+        let chain = AuthChain::new(vec![
+            Arc::new(SkipProvider),
+            Arc::new(FixedProvider {
+                user_id: "alice".into(),
+            }),
+        ])
+        .with_catalog_exchange(exchanger, vec![false, true]);
+        let creds = FlightCredentials::default();
+        for _ in 0..2 {
+            let id = chain.authenticate(&creds).await.unwrap();
+            assert_eq!(id.user_id, "alice");
+            assert_eq!(id.catalog_token.unwrap().expose(), "polaris-token");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_identity_is_exchanged() {
+        let (_server, exchanger) = exchanger_answering("polaris-token", 1).await;
+        let chain = AuthChain::new(vec![Arc::new(OAuthOnlyProvider)])
+            .with_catalog_exchange(exchanger, vec![true]);
+        let id = chain
+            .authenticate_oauth(&FlightCredentials::default())
+            .await
+            .unwrap();
+        assert_eq!(id.catalog_token.unwrap().expose(), "polaris-token");
+    }
+
+    #[tokio::test]
+    async fn flagged_provider_never_refreshes_the_raw_token() {
+        let (_server, exchanger) = exchanger_answering("polaris-token", 0).await;
+        let chain = AuthChain::new(vec![Arc::new(RefreshProvider {
+            token: "raw-person-token".into(),
+        })])
+        .with_catalog_exchange(exchanger, vec![true]);
+        let identity = FixedProvider {
+            user_id: "alice".into(),
+        }
+        .authenticate(&FlightCredentials::default())
+        .await
+        .unwrap();
+        assert!(chain
+            .refresh_catalog_token(&identity)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn unflagged_provider_identity_is_untouched() {
+        let (_server, exchanger) = exchanger_answering("polaris-token", 0).await;
+        let chain = AuthChain::new(vec![Arc::new(FixedProvider {
+            user_id: "svc".into(),
+        })])
+        .with_catalog_exchange(exchanger, vec![false]);
+        let id = chain
+            .authenticate(&FlightCredentials::default())
+            .await
+            .unwrap();
+        assert_eq!(id.catalog_token.unwrap().expose(), "test-token");
     }
 }
