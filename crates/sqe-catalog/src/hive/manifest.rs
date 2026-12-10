@@ -400,15 +400,15 @@ impl HiveManifest {
         }
 
         if manifest.storage_descriptor.location.is_empty() {
-            return Err(HiveError::Validation(
+            return Err(HiveError::Invalid(
                 "storage_descriptor.location must not be empty".to_string(),
             ));
         }
         if manifest.name.is_empty() {
-            return Err(HiveError::Validation("name must not be empty".to_string()));
+            return Err(HiveError::Invalid("name must not be empty".to_string()));
         }
         if manifest.database_name.is_empty() {
-            return Err(HiveError::Validation(
+            return Err(HiveError::Invalid(
                 "database_name must not be empty".to_string(),
             ));
         }
@@ -425,7 +425,7 @@ impl HiveManifest {
                 .iter()
                 .any(|c| c.name == key.name)
             {
-                return Err(HiveError::Validation(format!(
+                return Err(HiveError::Invalid(format!(
                     "column `{}` appears in both storage_descriptor.columns and partition_keys",
                     key.name
                 )));
@@ -560,7 +560,7 @@ fn validate_partition_index(
         )));
     }
     if index.entries.len() > max_entries {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "partition index has {} entries, exceeding the cap of {}. Raise \
              [hive] manifest_max_partition_index_entries if the table genuinely has this many.",
             index.entries.len(),
@@ -623,19 +623,18 @@ pub(crate) fn parse_typed_partition_value(
 
     match base {
         "string" | "varchar" | "char" => Ok(()),
-        "tinyint" | "smallint" | "int" | "integer" | "bigint" => raw.parse::<i64>().map(|_| ()).map_err(
-            |_| HiveError::Validation(format!(
-                "`{raw}` does not parse as {sql_type}"
-            )),
-        ),
+        "tinyint" | "smallint" | "int" | "integer" | "bigint" => raw
+            .parse::<i64>()
+            .map(|_| ())
+            .map_err(|_| HiveError::Invalid(format!("`{raw}` does not parse as {sql_type}"))),
         "date" => chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
             .map(|_| ())
             .map_err(|_| {
-                HiveError::Validation(format!(
+                HiveError::Invalid(format!(
                     "`{raw}` does not parse as {sql_type} (expected YYYY-MM-DD)"
                 ))
             }),
-        other => Err(HiveError::Validation(format!(
+        other => Err(HiveError::Unsupported(format!(
             "`{other}` is not a supported partition-key type in this release"
         ))),
     }

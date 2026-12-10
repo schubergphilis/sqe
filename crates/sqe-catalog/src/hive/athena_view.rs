@@ -73,7 +73,7 @@ pub fn decode_presto_view(view_original_text: &str) -> Result<PrestoView, HiveEr
         .find_map(|p| text.strip_prefix(p))
         .and_then(|rest| rest.trim_end().strip_suffix("*/"))
     else {
-        return Err(HiveError::Validation(
+        return Err(HiveError::Unsupported(
             "view definition is not a Presto/Trino view payload (expected \
              `/* Presto View: <base64> */`); Hive-native views are not supported"
                 .to_string(),
@@ -136,8 +136,12 @@ mod tests {
     #[test]
     fn plain_sql_is_reported_as_unsupported_not_as_a_table() {
         let err = decode_presto_view("SELECT * FROM t").unwrap_err();
-        assert!(matches!(err, HiveError::Validation(_)));
-        assert!(err.to_string().contains("Hive-native views are not supported"), "{err}");
+        assert!(matches!(err, HiveError::Unsupported(_)));
+        assert!(
+            err.to_string()
+                .contains("Hive-native views are not supported"),
+            "{err}"
+        );
     }
 
     #[test]

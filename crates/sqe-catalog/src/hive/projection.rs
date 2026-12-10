@@ -93,7 +93,7 @@ pub fn parse_projection(
     // scan prefixes that do not exist and return zero rows, so refuse
     // rather than answer wrongly. No table in the surveyed catalog sets it.
     if parameters.contains_key("storage.location.template") {
-        return Err(HiveError::Validation(
+        return Err(HiveError::Unsupported(
             "storage.location.template is not supported yet: partition projection here assumes \
              the default `<location>/<key>=<value>/` layout, and honoring a template silently \
              would read the wrong prefixes"
@@ -105,12 +105,12 @@ pub fn parse_projection(
         Some(v) if v.eq_ignore_ascii_case("true") => true,
         Some(v) if v.eq_ignore_ascii_case("false") => false,
         Some(v) => {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "projection.enabled={v} is not true or false"
             )))
         }
         None => {
-            return Err(HiveError::Validation(
+            return Err(HiveError::Invalid(
                 "projection.* properties require projection.enabled=true (or false)".to_string(),
             ))
         }
@@ -127,9 +127,9 @@ pub fn parse_projection(
             continue;
         }
         let rest = key.strip_prefix("projection.").unwrap_or(key);
-        let (col, attr) = rest.split_once('.').ok_or_else(|| {
-            HiveError::Validation(format!("unknown projection property `{key}`"))
-        })?;
+        let (col, attr) = rest
+            .split_once('.')
+            .ok_or_else(|| HiveError::Invalid(format!("unknown projection property `{key}`")))?;
         if !matches!(
             attr,
             "type" | "values" | "range" | "interval" | "format" | "digits"
@@ -142,7 +142,7 @@ pub fn parse_projection(
             if rest.matches('.').count() == 2 && rest.ends_with(".interval.unit") {
                 let col = rest.trim_end_matches(".interval.unit");
                 if !declared.contains_key(col) {
-                    return Err(HiveError::Validation(format!(
+                    return Err(HiveError::Invalid(format!(
                         "projection.{col}.interval.unit names `{col}`, which is not a declared \
                          partition key"
                     )));
@@ -153,12 +153,12 @@ pub fn parse_projection(
                     .insert("interval.unit".to_string(), value.to_string());
                 continue;
             }
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "unknown projection property `{key}`"
             )));
         }
         if !declared.contains_key(col) {
-            return Err(HiveError::Validation(format!(
+            return Err(HiveError::Invalid(format!(
                 "`{key}` names `{col}`, which is not a declared partition key"
             )));
         }
@@ -171,7 +171,7 @@ pub fn parse_projection(
     if enabled {
         for key in declared.keys() {
             if !by_col.contains_key(*key) || !by_col[*key].contains_key("type") {
-                return Err(HiveError::Validation(format!(
+                return Err(HiveError::Invalid(format!(
                     "projection.enabled=true requires projection.{key}.type on every \
                      partition key"
                 )));
@@ -181,13 +181,13 @@ pub fn parse_projection(
 
     let mut columns = Vec::new();
     for (name, attrs) in by_col {
-        let kind_raw = attrs.get("type").ok_or_else(|| {
-            HiveError::Validation(format!("projection.{name}.type is required"))
-        })?;
+        let kind_raw = attrs
+            .get("type")
+            .ok_or_else(|| HiveError::Invalid(format!("projection.{name}.type is required")))?;
         let kind = match kind_raw.to_ascii_lowercase().as_str() {
             "enum" => {
                 let values = attrs.get("values").ok_or_else(|| {
-                    HiveError::Validation(format!(
+                    HiveError::Invalid(format!(
                         "projection.{name}.values is required for type=enum"
                     ))
                 })?;
@@ -197,7 +197,7 @@ pub fn parse_projection(
                     .filter(|s| !s.is_empty())
                     .collect();
                 if values.is_empty() {
-                    return Err(HiveError::Validation(format!(
+                    return Err(HiveError::Invalid(format!(
                         "projection.{name}.values must list at least one value"
                     )));
                 }
@@ -205,7 +205,7 @@ pub fn parse_projection(
             }
             "integer" => {
                 let range = attrs.get("range").ok_or_else(|| {
-                    HiveError::Validation(format!(
+                    HiveError::Invalid(format!(
                         "projection.{name}.range is required for type=integer"
                     ))
                 })?;
@@ -219,7 +219,7 @@ pub fn parse_projection(
                     .get("digits")
                     .map(|s| {
                         s.parse::<usize>().map_err(|_| {
-                            HiveError::Validation(format!(
+                            HiveError::Invalid(format!(
                                 "projection.{name}.digits={s} is not a non-negative integer"
                             ))
                         })
@@ -234,9 +234,7 @@ pub fn parse_projection(
             }
             "date" => {
                 let range = attrs.get("range").ok_or_else(|| {
-                    HiveError::Validation(format!(
-                        "projection.{name}.range is required for type=date"
-                    ))
+                    HiveError::Invalid(format!("projection.{name}.range is required for type=date"))
                 })?;
                 let format = attrs
                     .get("format")
@@ -258,7 +256,7 @@ pub fn parse_projection(
                 let unit = match attrs.get("interval.unit") {
                     None => default_unit,
                     Some(raw) => parse_date_unit(raw).ok_or_else(|| {
-                        HiveError::Validation(format!(
+                        HiveError::Invalid(format!(
                             "projection.{name}.interval.unit={raw} is not one of YEARS, MONTHS, \
                              WEEKS, DAYS, HOURS, MINUTES, SECONDS, MILLIS"
                         ))
@@ -274,7 +272,7 @@ pub fn parse_projection(
             }
             "injected" => ProjectionKind::Injected,
             other => {
-                return Err(HiveError::Validation(format!(
+                return Err(HiveError::Invalid(format!(
                     "projection.{name}.type={other} is not enum, integer, date, or injected"
                 )))
             }
@@ -345,7 +343,7 @@ pub fn evaluate_projection(
                 row.insert(k.clone(), v.clone());
                 next.push(row);
                 if next.len() > max_entries {
-                    return Err(HiveError::Validation(format!(
+                    return Err(HiveError::Invalid(format!(
                         "partition projection produced more than {max_entries} partitions. Raise \
                          [hive] manifest_max_partition_index_entries if the table genuinely has \
                          this many."
@@ -453,7 +451,7 @@ fn integer_values(
     digits: Option<usize>,
 ) -> Result<Vec<String>, HiveError> {
     if interval <= 0 {
-        return Err(HiveError::Validation(
+        return Err(HiveError::Invalid(
             "integer projection interval must be positive".to_string(),
         ));
     }
@@ -481,7 +479,7 @@ fn date_values(
     unit: DateUnit,
 ) -> Result<Vec<String>, HiveError> {
     if interval <= 0 {
-        return Err(HiveError::Validation(
+        return Err(HiveError::Invalid(
             "date projection interval must be positive".to_string(),
         ));
     }
@@ -550,14 +548,14 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 fn parse_int_range(range: &str, col: &str) -> Result<(i64, i64), HiveError> {
     let (a, b) = range.split_once(',').ok_or_else(|| {
-        HiveError::Validation(format!(
+        HiveError::Invalid(format!(
             "projection.{col}.range={range} must be `start,end`"
         ))
     })?;
     let start = parse_i64(a.trim(), &format!("projection.{col}.range"))?;
     let end = parse_i64(b.trim(), &format!("projection.{col}.range"))?;
     if end < start {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "projection.{col}.range start is greater than end"
         )));
     }
@@ -713,7 +711,7 @@ fn resolve_range_endpoint(
             ("+", t) => (1i64, t),
             ("-", t) => (-1i64, t),
             _ => {
-                return Err(HiveError::Validation(format!(
+                return Err(HiveError::Invalid(format!(
                     "projection.{col}.range {which} `{raw}` must be NOW, NOW+<n><unit>, or \
                      NOW-<n><unit>"
                 )))
@@ -725,12 +723,12 @@ fn resolve_range_endpoint(
             .unwrap_or(tail.len());
         let (digits, unit_raw) = tail.split_at(split);
         let n: i64 = digits.trim().parse().map_err(|_| {
-            HiveError::Validation(format!(
+            HiveError::Invalid(format!(
                 "projection.{col}.range {which} `{raw}` has no number after the sign"
             ))
         })?;
         let unit = parse_date_unit(unit_raw).ok_or_else(|| {
-            HiveError::Validation(format!(
+            HiveError::Invalid(format!(
                 "projection.{col}.range {which} `{raw}` has unit `{}`, expected YEARS, MONTHS, \
                  WEEKS, DAYS, HOURS, MINUTES or SECONDS",
                 unit_raw.trim()
@@ -739,7 +737,7 @@ fn resolve_range_endpoint(
         return step(now, sign * n, unit);
     }
     parse_literal_instant(s, java_fmt).ok_or_else(|| {
-        HiveError::Validation(format!(
+        HiveError::Invalid(format!(
             "projection.{col}.range {which} `{raw}` does not match format `{java_fmt}`"
         ))
     })
@@ -773,14 +771,14 @@ fn parse_date_range(
     col: &str,
 ) -> Result<(NaiveDateTime, NaiveDateTime), HiveError> {
     let (a, b) = range.split_once(',').ok_or_else(|| {
-        HiveError::Validation(format!(
+        HiveError::Invalid(format!(
             "projection.{col}.range={range} must be `start,end`"
         ))
     })?;
     let start = resolve_range_endpoint(a, format, col, "start")?;
     let end = resolve_range_endpoint(b, format, col, "end")?;
     if end < start {
-        return Err(HiveError::Validation(format!(
+        return Err(HiveError::Invalid(format!(
             "projection.{col}.range start is greater than end"
         )));
     }
@@ -790,14 +788,14 @@ fn parse_date_range(
 fn parse_positive_i64(s: &str, name: &str) -> Result<i64, HiveError> {
     let v = parse_i64(s, name)?;
     if v <= 0 {
-        return Err(HiveError::Validation(format!("{name}={s} must be positive")));
+        return Err(HiveError::Invalid(format!("{name}={s} must be positive")));
     }
     Ok(v)
 }
 
 fn parse_i64(s: &str, name: &str) -> Result<i64, HiveError> {
     s.parse::<i64>()
-        .map_err(|_| HiveError::Validation(format!("{name}={s} is not an integer")))
+        .map_err(|_| HiveError::Invalid(format!("{name}={s} is not an integer")))
 }
 
 #[cfg(test)]

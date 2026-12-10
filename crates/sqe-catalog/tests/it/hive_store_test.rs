@@ -373,7 +373,7 @@ async fn if_not_exists_falls_back_when_the_store_has_no_conditional_put() {
         .await
         .expect_err("the fallback must not clobber an existing manifest either");
     assert!(
-        matches!(err, sqe_catalog::hive::HiveError::Validation(_)),
+        matches!(err, sqe_catalog::hive::HiveError::TableExists(_)),
         "got {err:?}"
     );
     assert_eq!(

@@ -19,9 +19,8 @@ use sqe_policy::{PassthroughEnforcer, PolicyStore, ResolvedPolicy};
 use tempfile::TempDir;
 
 fn minimal_config(catalog_url: &str) -> SqeConfig {
-    let toml_text = format!(
-        "[coordinator]\n\n[auth]\n\n[catalog]\ncatalog_url = \"{catalog_url}\"\n"
-    );
+    let toml_text =
+        format!("[coordinator]\n\n[auth]\n\n[catalog]\ncatalog_url = \"{catalog_url}\"\n");
     let mut config: SqeConfig = toml::from_str(&toml_text).expect("minimal config parses");
     config.storage.tvf.allow_local_paths = true;
     config.storage.tvf.object_store_admin_roles = vec!["service_admin".to_string()];
@@ -47,7 +46,8 @@ async fn mock_polaris() -> wiremock::MockServer {
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/v1/config"))
         .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_string(r#"{"overrides":{},"defaults":{}}"#),
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string(r#"{"overrides":{},"defaults":{}}"#),
         )
         .mount(&server)
         .await;
@@ -163,8 +163,7 @@ async fn harness_with_orders() -> Harness {
     ] {
         let partition = data_dir.join(format!("dt={dt}"));
         std::fs::create_dir_all(&partition).expect("mkdir partition");
-        std::fs::write(partition.join("a.csv"), format!("id,amount\n{rows}"))
-            .expect("write csv");
+        std::fs::write(partition.join("a.csv"), format!("id,amount\n{rows}")).expect("write csv");
     }
     let ddl = format!(
         "CREATE EXTERNAL TABLE lake.sales.orders (id BIGINT, amount DOUBLE) \
@@ -192,52 +191,53 @@ async fn harness_with_orders() -> Harness {
 #[test]
 fn msck_repair_then_show_partitions_reports_every_discovered_partition() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
-        .await
-        .expect("repair");
-    let specs = h.show_partitions().await;
-    assert_eq!(specs, vec!["dt=2026-01-01", "dt=2026-01-02"], "{specs:?}");
+        let h = harness_with_orders().await;
+        h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
+            .await
+            .expect("repair");
+        let specs = h.show_partitions().await;
+        assert_eq!(specs, vec!["dt=2026-01-01", "dt=2026-01-02"], "{specs:?}");
     });
 }
 #[test]
 fn add_partition_on_an_existing_directory_is_queryable_via_show_partitions() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    let loc = format!(
-        "file://{}/wh/data/dt=2026-01-02/",
-        h._dirs[0].path().display()
-    );
-    h.execute_for_test(&format!(
-        "ALTER TABLE lake.sales.orders ADD PARTITION (dt='2026-01-02') LOCATION '{loc}'"
-    ))
-    .await
-    .expect("add existing partition");
-    let specs = h.show_partitions().await;
-    assert!(specs.contains(&"dt=2026-01-02".to_string()), "{specs:?}");
+        let h = harness_with_orders().await;
+        let loc = format!(
+            "file://{}/wh/data/dt=2026-01-02/",
+            h._dirs[0].path().display()
+        );
+        h.execute_for_test(&format!(
+            "ALTER TABLE lake.sales.orders ADD PARTITION (dt='2026-01-02') LOCATION '{loc}'"
+        ))
+        .await
+        .expect("add existing partition");
+        let specs = h.show_partitions().await;
+        assert!(specs.contains(&"dt=2026-01-02".to_string()), "{specs:?}");
     });
 }
 #[test]
 fn duplicate_add_errors_and_if_not_exists_noops() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    let loc = format!(
-        "file://{}/wh/data/dt=2026-01-01/",
-        h._dirs[0].path().display()
-    );
-    let sql = format!(
-        "ALTER TABLE lake.sales.orders ADD PARTITION (dt='2026-01-01') LOCATION '{loc}'"
-    );
-    h.execute_for_test(&sql).await.expect("first add");
-    let err = h
-        .execute_for_test(&sql)
-        .await
-        .expect_err("duplicate without IF NOT EXISTS must error");
-    assert!(err.to_string().contains("already exists"), "{err}");
+        let h = harness_with_orders().await;
+        let loc = format!(
+            "file://{}/wh/data/dt=2026-01-01/",
+            h._dirs[0].path().display()
+        );
+        let sql = format!(
+            "ALTER TABLE lake.sales.orders ADD PARTITION (dt='2026-01-01') LOCATION '{loc}'"
+        );
+        h.execute_for_test(&sql).await.expect("first add");
+        let err = h
+            .execute_for_test(&sql)
+            .await
+            .expect_err("duplicate without IF NOT EXISTS must error");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(err.error_code(), sqe_core::SqeErrorCode::InvalidArguments);
 
-    let ine = sql.replace("ADD PARTITION", "ADD IF NOT EXISTS PARTITION");
-    h.execute_for_test(&ine).await.expect("IF NOT EXISTS no-op");
-    assert_eq!(h.show_partitions().await.len(), 1);
+        let ine = sql.replace("ADD PARTITION", "ADD IF NOT EXISTS PARTITION");
+        h.execute_for_test(&ine).await.expect("IF NOT EXISTS no-op");
+        assert_eq!(h.show_partitions().await.len(), 1);
     });
 }
 
@@ -260,150 +260,149 @@ where
 #[test]
 fn drop_partition_removes_the_entry_and_leaves_the_data() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
-        .await
-        .expect("repair");
-    h.execute_for_test("ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02')")
-        .await
-        .expect("drop");
-    assert_eq!(h.show_partitions().await, vec!["dt=2026-01-01"]);
+        let h = harness_with_orders().await;
+        h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
+            .await
+            .expect("repair");
+        h.execute_for_test("ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02')")
+            .await
+            .expect("drop");
+        assert_eq!(h.show_partitions().await, vec!["dt=2026-01-01"]);
 
-    // Data untouched on disk.
-    assert!(
-        h._dirs[0]
-            .path()
-            .join("wh/data/dt=2026-01-02/a.csv")
-            .exists(),
-        "DROP PARTITION must never delete data files"
-    );
-    // ...but the dropped partition no longer reads.
-    assert_eq!(
-        h.count_sql("SELECT count(*) FROM lake.sales.orders").await,
-        2
-    );
-    assert_eq!(
-        h.count_sql("SELECT count(*) FROM lake.sales.orders WHERE dt = '2026-01-02'")
-            .await,
-        0
-    );
+        // Data untouched on disk.
+        assert!(
+            h._dirs[0]
+                .path()
+                .join("wh/data/dt=2026-01-02/a.csv")
+                .exists(),
+            "DROP PARTITION must never delete data files"
+        );
+        // ...but the dropped partition no longer reads.
+        assert_eq!(
+            h.count_sql("SELECT count(*) FROM lake.sales.orders").await,
+            2
+        );
+        assert_eq!(
+            h.count_sql("SELECT count(*) FROM lake.sales.orders WHERE dt = '2026-01-02'")
+                .await,
+            0
+        );
 
-    // Absent without IF EXISTS errors; with it, no-op.
-    let err = h
-        .execute_for_test("ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02')")
+        // Absent without IF EXISTS errors; with it, no-op.
+        let err = h
+            .execute_for_test("ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02')")
+            .await
+            .expect_err("must error without IF EXISTS");
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert_eq!(err.error_code(), sqe_core::SqeErrorCode::InvalidArguments);
+        h.execute_for_test(
+            "ALTER TABLE lake.sales.orders DROP IF EXISTS PARTITION (dt='2026-01-02')",
+        )
         .await
-        .expect_err("must error without IF EXISTS");
-    assert!(err.to_string().contains("does not exist"), "{err}");
-    h.execute_for_test(
-        "ALTER TABLE lake.sales.orders DROP IF EXISTS PARTITION (dt='2026-01-02')",
-    )
-    .await
-    .expect("IF EXISTS no-op");
+        .expect("IF EXISTS no-op");
     });
 }
 
 #[test]
 fn drop_partition_purge_is_rejected_naming_cycle_4() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    let err = h
-        .execute_for_test(
-            "ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02') PURGE",
-        )
-        .await
-        .expect_err("PURGE must be refused");
-    let msg = err.to_string();
-    assert!(msg.contains("PURGE"), "{msg}");
-    assert!(msg.contains("cycle 4"), "{msg}");
+        let h = harness_with_orders().await;
+        let err = h
+            .execute_for_test(
+                "ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02') PURGE",
+            )
+            .await
+            .expect_err("PURGE must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("PURGE"), "{msg}");
+        assert!(msg.contains("cycle 4"), "{msg}");
     });
 }
 #[test]
 fn non_hive_names_keep_todays_routing() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    for sql in [
-        "ALTER TABLE iceberg.hr.t ADD PARTITION (dt='x')",
-        "MSCK REPAIR TABLE iceberg.hr.t",
-        "SHOW PARTITIONS iceberg.hr.t",
-    ] {
-        let err = h
-            .execute_for_test(sql)
-            .await
-            .expect_err("non-Hive names must not reach the Hive path");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("hive_external"),
-            "{sql}: should name the feature: {msg}"
-        );
-    }
+        let h = harness_with_orders().await;
+        for sql in [
+            "ALTER TABLE iceberg.hr.t ADD PARTITION (dt='x')",
+            "MSCK REPAIR TABLE iceberg.hr.t",
+            "SHOW PARTITIONS iceberg.hr.t",
+        ] {
+            let err = h
+                .execute_for_test(sql)
+                .await
+                .expect_err("non-Hive names must not reach the Hive path");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("hive_external"),
+                "{sql}: should name the feature: {msg}"
+            );
+        }
     });
 }
 #[test]
 fn index_maintenance_emits_audit_events() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
-        .await
-        .expect("repair");
-    h.execute_for_test("ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02')")
-        .await
-        .expect("drop");
-    let events = h.audit_events_for_test();
-    // Resource identity is split across fields (catalog/namespace/name), so
-    // match on the statement label plus the table name field, not a dotted
-    // FQN no single line literally contains.
-    for (statement, name) in [
-        ("MSCK REPAIR TABLE", "\"name\":\"orders\""),
-        ("ALTER TABLE DROP PARTITION", "\"name\":\"orders\""),
-    ] {
-        assert!(
-            events
-                .iter()
-                .any(|e| e.contains(&format!("\"statement_type\":\"{statement}\""))
-                    && e.contains(name)),
-            "missing audit event for {statement}: {events:?}"
-        );
-    }
+        let h = harness_with_orders().await;
+        h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
+            .await
+            .expect("repair");
+        h.execute_for_test("ALTER TABLE lake.sales.orders DROP PARTITION (dt='2026-01-02')")
+            .await
+            .expect("drop");
+        let events = h.audit_events_for_test();
+        // Resource identity is split across fields (catalog/namespace/name), so
+        // match on the statement label plus the table name field, not a dotted
+        // FQN no single line literally contains.
+        for (statement, name) in [
+            ("MSCK REPAIR TABLE", "\"name\":\"orders\""),
+            ("ALTER TABLE DROP PARTITION", "\"name\":\"orders\""),
+        ] {
+            assert!(
+                events.iter().any(
+                    |e| e.contains(&format!("\"statement_type\":\"{statement}\""))
+                        && e.contains(name)
+                ),
+                "missing audit event for {statement}: {events:?}"
+            );
+        }
     });
 }
 #[test]
 fn analyze_table_persists_row_counts_and_audits() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
-        .await
-        .expect("repair");
-    h.execute_for_test("ANALYZE TABLE lake.sales.orders")
-        .await
-        .expect("analyze");
-    let events = h.audit_events_for_test();
-    assert!(
-        events
-            .iter()
-            .any(|e| e.contains("\"statement_type\":\"ANALYZE TABLE\"")
-                && e.contains("\"name\":\"orders\"")),
-        "missing ANALYZE audit: {events:?}"
-    );
+        let h = harness_with_orders().await;
+        h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
+            .await
+            .expect("repair");
+        h.execute_for_test("ANALYZE TABLE lake.sales.orders")
+            .await
+            .expect("analyze");
+        let events = h.audit_events_for_test();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("\"statement_type\":\"ANALYZE TABLE\"")
+                    && e.contains("\"name\":\"orders\"")),
+            "missing ANALYZE audit: {events:?}"
+        );
     });
 }
 #[test]
 fn create_with_unknown_projection_key_is_refused() {
     block_on_prod_stack(async {
-    let h = harness_with_orders().await;
-    let err = h
-        .execute_for_test(
-            "CREATE EXTERNAL TABLE lake.sales.proj (id BIGINT) \
+        let h = harness_with_orders().await;
+        let err = h
+            .execute_for_test(
+                "CREATE EXTERNAL TABLE lake.sales.proj (id BIGINT) \
              PARTITIONED BY (dt string) \
              STORED AS PARQUET LOCATION 'file:///tmp/x' \
              TBLPROPERTIES ('projection.enabled'='true', 'projection.dt.type'='enum', \
              'projection.dt.values'='a', 'projection.dt.bogus'='x')",
-        )
-        .await
-        .expect_err("unknown projection key");
-    assert!(
-        err.to_string().contains("projection.dt.bogus"),
-        "{err}"
-    );
+            )
+            .await
+            .expect_err("unknown projection key");
+        assert!(err.to_string().contains("projection.dt.bogus"), "{err}");
+        assert_eq!(err.error_code(), sqe_core::SqeErrorCode::InvalidArguments);
     });
 }
 
@@ -453,11 +452,7 @@ async fn harness_with_denied_orders() -> Harness {
         .expect("attach");
     let data_dir = root_dir.path().join("wh/data");
     std::fs::create_dir_all(data_dir.join("dt=2026-01-01")).unwrap();
-    std::fs::write(
-        data_dir.join("dt=2026-01-01/a.csv"),
-        "id,amount\n1,10.5\n",
-    )
-    .unwrap();
+    std::fs::write(data_dir.join("dt=2026-01-01/a.csv"), "id,amount\n1,10.5\n").unwrap();
     handler
         .execute(
             &session,
@@ -543,10 +538,7 @@ fn denied_user_cannot_add_drop_repair_or_analyze() {
             .execute_for_test("SHOW PARTITIONS lake.sales.orders")
             .await
             .expect_err("SHOW PARTITIONS");
-        assert!(
-            show.to_string().contains("table not found"),
-            "{show}"
-        );
+        assert!(show.to_string().contains("table not found"), "{show}");
     });
 }
 
@@ -586,11 +578,9 @@ fn add_partition_for_a_new_directory_is_queryable() {
         let extra = h._dirs[0].path().join("wh/data/dt=2026-01-03");
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::write(extra.join("a.csv"), "id,amount\n9,9.0\n").unwrap();
-        h.execute_for_test(
-            "ALTER TABLE lake.sales.orders ADD PARTITION (dt='2026-01-03')",
-        )
-        .await
-        .expect("add");
+        h.execute_for_test("ALTER TABLE lake.sales.orders ADD PARTITION (dt='2026-01-03')")
+            .await
+            .expect("add");
         assert_eq!(
             h.count_sql("SELECT count(*) FROM lake.sales.orders WHERE dt = '2026-01-03'")
                 .await,
@@ -619,11 +609,13 @@ fn add_on_projected_table_is_refused_through_sql() {
             .await
             .expect_err("ADD on projected table");
         assert!(add.to_string().contains("projection"), "{add}");
+        assert_eq!(add.error_code(), sqe_core::SqeErrorCode::NotSupported);
         let drop = h
             .execute_for_test("ALTER TABLE lake.sales.proj DROP PARTITION (dt='a')")
             .await
             .expect_err("DROP on projected table");
         assert!(drop.to_string().contains("projection"), "{drop}");
+        assert_eq!(drop.error_code(), sqe_core::SqeErrorCode::NotSupported);
         h.execute_for_test("MSCK REPAIR TABLE lake.sales.proj")
             .await
             .expect("MSCK on a projected table is a no-op");
@@ -637,8 +629,11 @@ fn msck_skips_junk_directories_through_sql() {
         let junk = h._dirs[0].path().join("wh/data/not-a-partition");
         std::fs::create_dir_all(&junk).unwrap();
         std::fs::write(junk.join("a.csv"), "id,amount\n9,9.0\n").unwrap();
-        std::fs::write(h._dirs[0].path().join("wh/data/orphan.csv"), "id,amount\n8,8.0\n")
-            .unwrap();
+        std::fs::write(
+            h._dirs[0].path().join("wh/data/orphan.csv"),
+            "id,amount\n8,8.0\n",
+        )
+        .unwrap();
         h.execute_for_test("MSCK REPAIR TABLE lake.sales.orders")
             .await
             .expect("junk is skipped");
@@ -745,8 +740,7 @@ fn if_not_exists_does_not_replace_the_original_location() {
 fn default_partition_added_by_sql_reads_as_null() {
     block_on_prod_stack(async {
         let h = harness_with_orders().await;
-        let sentinel = h
-            ._dirs[0]
+        let sentinel = h._dirs[0]
             .path()
             .join("wh/data/dt=__HIVE_DEFAULT_PARTITION__");
         std::fs::create_dir_all(&sentinel).unwrap();
@@ -773,10 +767,7 @@ fn show_partitions_on_a_missing_table_is_not_found() {
             .await
             .expect_err("missing table");
         let msg = err.to_string().to_lowercase();
-        assert!(
-            msg.contains("not found") || msg.contains("nope"),
-            "{err}"
-        );
+        assert!(msg.contains("not found") || msg.contains("nope"), "{err}");
     });
 }
 
