@@ -68,7 +68,7 @@ fn insert_target(stmt: &Statement) -> sqe_core::Result<(&ObjectName, &[ObjectNam
                     Ok((name, &ins.columns, ins.overwrite))
                 }
                 other => Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::NotSupported,
                     format!("INSERT INTO table functions not supported: {other}"),
                 )),
             }
@@ -156,11 +156,14 @@ fn reorder_insert_select(
     let target_names: Vec<&str> = target_fields.iter().map(|f| f.name.as_str()).collect();
 
     if columns.len() > target_names.len() {
-        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-            "INSERT column list has {} entries but target table has {} columns",
-            columns.len(),
-            target_names.len(),
-        )));
+        return Err(SqeError::with_code(
+            SqeErrorCode::InvalidArguments,
+            format!(
+                "INSERT column list has {} entries but target table has {} columns",
+                columns.len(),
+                target_names.len(),
+            ),
+        ));
     }
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -170,14 +173,16 @@ fn reorder_insert_select(
         .collect();
     for name in &provided_lower {
         if !seen.insert(name.clone()) {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "INSERT column list contains duplicate column '{name}'"
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::DuplicateColumn,
+                format!("INSERT column list contains duplicate column '{name}'"),
+            ));
         }
         if !target_names.iter().any(|t| t.eq_ignore_ascii_case(name)) {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "INSERT column '{name}' does not exist in target table"
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::ColumnNotFound,
+                format!("INSERT column '{name}' does not exist in target table"),
+            ));
         }
     }
 
@@ -1845,11 +1850,21 @@ impl WriteHandler {
         matched_count_sql: &str,
     ) -> sqe_core::Result<()> {
         const LABEL: &str = "MERGE cardinality check";
-        let pair_count = scalar_count(self.plan_merge_sql(ctx, session, pair_count_sql, LABEL).await?, LABEL).await?;
-        let matched_count =
-            scalar_count(self.plan_merge_sql(ctx, session, matched_count_sql, LABEL).await?, LABEL).await?;
+        let pair_count = scalar_count(
+            self.plan_merge_sql(ctx, session, pair_count_sql, LABEL)
+                .await?,
+            LABEL,
+        )
+        .await?;
+        let matched_count = scalar_count(
+            self.plan_merge_sql(ctx, session, matched_count_sql, LABEL)
+                .await?,
+            LABEL,
+        )
+        .await?;
         if pair_count > matched_count {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+            return Err(SqeError::with_code(
+                SqeErrorCode::InvalidArguments,
                 "One MERGE target table row matched more than one source row \
                  (cardinality violation). Deduplicate the source rows or narrow the \
                  ON condition; set query.merge_cardinality_check = false to disable \
@@ -3104,7 +3119,7 @@ impl WriteHandler {
 
         if ct.columns.is_empty() {
             return Err(SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::InvalidArguments,
                 "CREATE TABLE requires at least one column definition",
             ));
         }
@@ -3940,7 +3955,7 @@ impl WriteHandler {
             .identifier_field_ids()
             .collect();
         if identifier_field_ids.is_empty() {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
+            return Err(SqeError::with_code(SqeErrorCode::NotSupported, format!(
                 "table {table_ident} has no identifier-field-ids; equality-delete path requires a primary key"
             )));
         }
@@ -4609,9 +4624,10 @@ impl WriteHandler {
             .identifier_field_ids()
             .collect();
         if identifier_field_ids.is_empty() {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "MoR UPDATE on {table_ident} requires identifier-field-ids (primary key)"
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::NotSupported,
+                format!("MoR UPDATE on {table_ident} requires identifier-field-ids (primary key)"),
+            ));
         }
 
         let old_data_files = self.collect_data_files(&table).await?;
@@ -5818,9 +5834,10 @@ impl WriteHandler {
             .identifier_field_ids()
             .collect();
         if identifier_field_ids.is_empty() {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "MoR MERGE on {table_ident} requires identifier-field-ids (primary key)"
-            )));
+            return Err(SqeError::with_code(
+                SqeErrorCode::NotSupported,
+                format!("MoR MERGE on {table_ident} requires identifier-field-ids (primary key)"),
+            ));
         }
 
         // Collect target batches for the JOIN. Unlike CoW we do not need
@@ -7527,11 +7544,14 @@ async fn lift_in_subqueries_enforced(
         // subquery's projection may be arbitrary (e.g. `t.t_ca_id`); we do
         // not depend on them beyond this preflight.
         let preflight_sql = format!("SELECT * FROM ({subquery_text}) AS __sq");
-        let pre_df = sqe_catalog::file_tvf_prepare::plan_sql(ctx, &preflight_sql).await.map_err(|e| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "IN-subquery preflight failed for `{preflight_sql}`: {e}"
-            ))
-        })?;
+        let pre_df = sqe_catalog::file_tvf_prepare::plan_sql(ctx, &preflight_sql)
+            .await
+            .map_err(|e| {
+                SqeError::with_code(
+                    SqeErrorCode::of_planning(&e),
+                    format!("IN-subquery preflight failed for `{preflight_sql}`: {e}"),
+                )
+            })?;
         let subq_cols: Vec<String> = pre_df
             .schema()
             .fields()
@@ -7541,11 +7561,14 @@ async fn lift_in_subqueries_enforced(
         drop(pre_df);
 
         if subq_cols.len() != num_cols {
-            return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "IN-subquery arity mismatch: LHS has {num_cols} column(s), \
+            return Err(SqeError::with_code(
+                SqeErrorCode::InvalidArguments,
+                format!(
+                    "IN-subquery arity mismatch: LHS has {num_cols} column(s), \
                      subquery returns {} column(s)",
-                subq_cols.len()
-            )));
+                    subq_cols.len()
+                ),
+            ));
         }
 
         // Build the scratch-materialiser SQL. Using `__sq."<name>"` avoids
@@ -8388,7 +8411,7 @@ pub fn geospatial_iceberg_type(
         .map(iceberg::spec::Type::Primitive)
         .map_err(|e| {
             SqeError::with_code(
-                SqeErrorCode::ExecutionFailed,
+                SqeErrorCode::NotSupported,
                 format!("Invalid column type {sql_type}: {e}"),
             )
         });
@@ -9065,7 +9088,7 @@ pub(crate) fn requested_format_version(
             "3" => FormatVersion::V3,
             other => {
                 return Err(SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::InvalidArguments,
                     format!("Unsupported {}: '{other}' (expected 1, 2 or 3)", key.value),
                 ))
             }
@@ -9085,7 +9108,7 @@ pub(crate) fn new_table_format_version(
 ) -> sqe_core::Result<FormatVersion> {
     match (requested_format_version(options)?, needs_v3) {
         (Some(v), Some(kinds)) if v < FormatVersion::V3 => Err(SqeError::with_code(
-            SqeErrorCode::ExecutionFailed,
+            SqeErrorCode::NotSupported,
             format!(
                 "format-version {v} was requested, but the table has a column \
                  ({kinds}) that needs format v3"
@@ -9169,10 +9192,10 @@ pub fn arrow_schema_to_iceberg_with_defaults(
 
         if let Some(expr) = default_expr {
             let sql_literal = extract_default_literal(expr).map_err(|e| {
-                SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                    "Invalid DEFAULT for column '{}': {e}",
-                    col_def.name.value
-                ))
+                SqeError::with_code(
+                    SqeErrorCode::InvalidArguments,
+                    format!("Invalid DEFAULT for column '{}': {e}", col_def.name.value),
+                )
             })?;
 
             match default_to_iceberg_literal(&sql_literal, &iceberg_type) {
@@ -9185,16 +9208,19 @@ pub fn arrow_schema_to_iceberg_with_defaults(
                     // DefaultLiteral::Null is a no-op: NULL is already the absent default.
                 }
                 Ok(None) => {
-                    return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                        "DEFAULT literal for column '{}' is not compatible with type {:?}",
-                        col_def.name.value, iceberg_type
-                    )));
+                    return Err(SqeError::with_code(
+                        SqeErrorCode::TypeMismatch,
+                        format!(
+                            "DEFAULT literal for column '{}' is not compatible with type {:?}",
+                            col_def.name.value, iceberg_type
+                        ),
+                    ));
                 }
                 Err(msg) => {
-                    return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                        "DEFAULT literal for column '{}': {msg}",
-                        col_def.name.value
-                    )));
+                    return Err(SqeError::with_code(
+                        SqeErrorCode::InvalidArguments,
+                        format!("DEFAULT literal for column '{}': {msg}", col_def.name.value),
+                    ));
                 }
             }
         }
@@ -9522,7 +9548,7 @@ pub(crate) fn build_partition_spec(
             .map(|f| f.id)
             .ok_or_else(|| {
                 SqeError::with_code(
-                    SqeErrorCode::ExecutionFailed,
+                    SqeErrorCode::ColumnNotFound,
                     format!("PARTITIONED BY references unknown column '{source_name}'"),
                 )
             })?;
@@ -9537,7 +9563,12 @@ pub(crate) fn build_partition_spec(
     let spec = UnboundPartitionSpec::builder()
         .with_spec_id(0)
         .add_partition_fields(fields)
-        .map_err(|e| SqeError::with_code(SqeErrorCode::ExecutionFailed, format!("Invalid PARTITIONED BY clause: {e}")))?
+        .map_err(|e| {
+            SqeError::with_code(
+                SqeErrorCode::InvalidArguments,
+                format!("Invalid PARTITIONED BY clause: {e}"),
+            )
+        })?
         .build();
 
     Ok(Some(spec))
@@ -9562,7 +9593,7 @@ pub(crate) fn unbound_partition_field(
 
 pub(crate) fn invalid_partition(e: iceberg::Error) -> SqeError {
     SqeError::with_code(
-        SqeErrorCode::ExecutionFailed,
+        SqeErrorCode::InvalidArguments,
         format!("Invalid partitioning: {e}"),
     )
 }
@@ -9584,14 +9615,16 @@ pub fn parse_partition_transform_sql(
     let mut parser = Parser::new(&dialect)
         .try_with_sql(transform_sql)
         .map_err(|e| {
-            SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                "Failed to lex partition transform '{transform_sql}': {e}"
-            ))
+            SqeError::with_code(
+                SqeErrorCode::ParseError,
+                format!("Failed to lex partition transform '{transform_sql}': {e}"),
+            )
         })?;
     let expr = parser.parse_expr().map_err(|e| {
-        SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-            "Failed to parse partition transform '{transform_sql}': {e}"
-        ))
+        SqeError::with_code(
+            SqeErrorCode::ParseError,
+            format!("Failed to parse partition transform '{transform_sql}': {e}"),
+        )
     })?;
     parse_partition_transform(&expr)
 }
@@ -9613,7 +9646,10 @@ fn parse_partition_transform(
         // Compound identifier (e.g. `t.col`) — take the last segment.
         Expr::CompoundIdentifier(parts) => {
             let name = parts.last().map(|p| p.value.clone()).ok_or_else(|| {
-                SqeError::with_code(SqeErrorCode::ExecutionFailed, "PARTITIONED BY: empty compound identifier".to_string())
+                SqeError::with_code(
+                    SqeErrorCode::InvalidArguments,
+                    "PARTITIONED BY: empty compound identifier".to_string(),
+                )
             })?;
             Ok((name.clone(), name, Transform::Identity))
         }
@@ -9626,14 +9662,18 @@ fn parse_partition_transform(
                 .and_then(|p| p.as_ident())
                 .map(|id| id.value.to_ascii_lowercase())
                 .ok_or_else(|| {
-                    SqeError::with_code(SqeErrorCode::ExecutionFailed, "PARTITIONED BY: function call without a name".to_string())
+                    SqeError::with_code(
+                        SqeErrorCode::InvalidArguments,
+                        "PARTITIONED BY: function call without a name".to_string(),
+                    )
                 })?;
             let args = match &func.args {
                 FunctionArguments::List(list) => &list.args,
                 _ => {
-                    return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                        "PARTITIONED BY: unsupported argument form for {fn_name}()"
-                    )));
+                    return Err(SqeError::with_code(
+                        SqeErrorCode::InvalidArguments,
+                        format!("PARTITIONED BY: unsupported argument form for {fn_name}()"),
+                    ));
                 }
             };
 
@@ -9654,38 +9694,46 @@ fn parse_partition_transform(
                     Expr::Identifier(id) => Ok(fold_unquoted_ident(id)),
                     Expr::CompoundIdentifier(parts) => {
                         parts.last().map(fold_unquoted_ident).ok_or_else(|| {
-                            SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                                "PARTITIONED BY {fn_name}(): empty compound identifier"
-                            ))
+                            SqeError::with_code(
+                                SqeErrorCode::InvalidArguments,
+                                format!("PARTITIONED BY {fn_name}(): empty compound identifier"),
+                            )
                         })
                     }
-                    other => Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                        "PARTITIONED BY {fn_name}(): expected column name, got {other}"
-                    ))),
+                    other => Err(SqeError::with_code(
+                        SqeErrorCode::InvalidArguments,
+                        format!("PARTITIONED BY {fn_name}(): expected column name, got {other}"),
+                    )),
                 }
             };
             let int_arg = |arg: &Expr| -> sqe_core::Result<u32> {
                 match arg {
                     Expr::Value(v) => match &v.value {
                         Value::Number(n, _) => n.parse::<u32>().map_err(|e| {
-                            SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                                "PARTITIONED BY {fn_name}(): integer parameter '{n}': {e}"
-                            ))
+                            SqeError::with_code(
+                                SqeErrorCode::InvalidArguments,
+                                format!("PARTITIONED BY {fn_name}(): integer parameter '{n}': {e}"),
+                            )
                         }),
-                        other => Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                            "PARTITIONED BY {fn_name}(): expected integer, got {other}"
-                        ))),
+                        other => Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
+                            format!("PARTITIONED BY {fn_name}(): expected integer, got {other}"),
+                        )),
                     },
-                    other => Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                        "PARTITIONED BY {fn_name}(): expected integer literal, got {other}"
-                    ))),
+                    other => Err(SqeError::with_code(
+                        SqeErrorCode::InvalidArguments,
+                        format!(
+                            "PARTITIONED BY {fn_name}(): expected integer literal, got {other}"
+                        ),
+                    )),
                 }
             };
 
             match fn_name.as_str() {
                 "year" | "years" => {
                     if bare_args.len() != 1 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY year(): expected exactly one column",
                         ));
                     }
@@ -9694,7 +9742,8 @@ fn parse_partition_transform(
                 }
                 "month" | "months" => {
                     if bare_args.len() != 1 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY month(): expected exactly one column",
                         ));
                     }
@@ -9703,7 +9752,8 @@ fn parse_partition_transform(
                 }
                 "day" | "days" => {
                     if bare_args.len() != 1 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY day(): expected exactly one column",
                         ));
                     }
@@ -9712,7 +9762,8 @@ fn parse_partition_transform(
                 }
                 "hour" | "hours" => {
                     if bare_args.len() != 1 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY hour(): expected exactly one column",
                         ));
                     }
@@ -9721,7 +9772,8 @@ fn parse_partition_transform(
                 }
                 "bucket" => {
                     if bare_args.len() != 2 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY bucket(N, col): expected exactly two arguments",
                         ));
                     }
@@ -9735,7 +9787,8 @@ fn parse_partition_transform(
                 }
                 "truncate" => {
                     if bare_args.len() != 2 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY truncate(L, col): expected exactly two arguments",
                         ));
                     }
@@ -9749,23 +9802,28 @@ fn parse_partition_transform(
                 }
                 "void" => {
                     if bare_args.len() != 1 {
-                        return Err(SqeError::with_code(SqeErrorCode::ExecutionFailed,
+                        return Err(SqeError::with_code(
+                            SqeErrorCode::InvalidArguments,
                             "PARTITIONED BY void(col): expected exactly one column",
                         ));
                     }
                     let col = column_name(bare_args[0])?;
                     Ok((col.clone(), format!("{col}_null"), Transform::Void))
                 }
-                other => Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-                    "PARTITIONED BY: unsupported transform '{other}'. \
+                other => Err(SqeError::with_code(
+                    SqeErrorCode::NotSupported,
+                    format!(
+                        "PARTITIONED BY: unsupported transform '{other}'. \
                      Supported: identity (bare column), year, month, day, hour, \
                      bucket(N, col), truncate(L, col), void."
-                ))),
+                    ),
+                )),
             }
         }
-        other => Err(SqeError::with_code(SqeErrorCode::ExecutionFailed, format!(
-            "PARTITIONED BY: unsupported expression form: {other}"
-        ))),
+        other => Err(SqeError::with_code(
+            SqeErrorCode::NotSupported,
+            format!("PARTITIONED BY: unsupported expression form: {other}"),
+        )),
     }
 }
 
@@ -10265,6 +10323,29 @@ mod tests {
     // -------------------------------------------------------------------------
     // build_partition_spec JSON shape (for catalog interop debugging)
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn partitioning_on_an_unknown_column_is_a_column_not_found() {
+        use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+        let schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![std::sync::Arc::new(NestedField::optional(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()
+            .unwrap();
+        let dialect = sqlparser::dialect::GenericDialect {};
+        let expr = sqlparser::parser::Parser::new(&dialect)
+            .try_with_sql("nope")
+            .unwrap()
+            .parse_expr()
+            .unwrap();
+        let err = build_partition_spec(Some(&expr), &schema).unwrap_err();
+        assert_eq!(err.error_code(), SqeErrorCode::ColumnNotFound, "{err}");
+        assert!(err.to_string().contains("unknown column 'nope'"), "{err}");
+    }
 
     #[test]
     fn build_partition_spec_emits_polaris_compatible_json() {
@@ -11365,7 +11446,9 @@ mod tests {
         );
 
         let v2 = "CREATE TABLE t (g GEOMETRY) WITH ('format-version' = '2')";
-        let err = plan(v2, FormatVersion::V3).unwrap_err().to_string();
+        let err = plan(v2, FormatVersion::V3).unwrap_err();
+        assert_eq!(err.error_code(), SqeErrorCode::NotSupported, "{err}");
+        let err = err.to_string();
         assert!(err.contains("needs format v3"), "{err}");
     }
 
@@ -11491,17 +11574,19 @@ mod tests {
                 "v3_column_contradicting_a_requested_v2_is_refused",
                 "CREATE TABLE t (v VARIANT) WITH ('format-version' = '2')",
                 "needs format v3",
+                SqeErrorCode::NotSupported,
             ),
             (
                 "unknown_format_version_is_refused",
                 "CREATE TABLE t (id BIGINT) WITH ('format-version' = '4')",
                 "expected 1, 2 or 3",
+                SqeErrorCode::InvalidArguments,
             ),
         ];
         let mut failures = Vec::new();
-        for (label, sql, want) in cases {
+        for (label, sql, want, code) in cases {
             match plan(sql, FormatVersion::V2) {
-                Err(err) if err.to_string().contains(want) => {}
+                Err(err) if err.to_string().contains(want) && err.error_code() == code => {}
                 other => failures.push(format!("{label}: want an error with {want:?}: {other:?}")),
             }
         }
