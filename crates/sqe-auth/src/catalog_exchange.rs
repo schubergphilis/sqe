@@ -70,6 +70,12 @@ impl moka::Expiry<String, CachedToken> for EntryExpiry {
         value: &CachedToken,
         _created_at: std::time::Instant,
     ) -> Option<Duration> {
+        // An entry that is not worth caching still goes through the cache
+        // (that is what makes concurrent first requests share one
+        // exchange) but expires at once.
+        if !cacheable(value) {
+            return Some(Duration::ZERO);
+        }
         let expires_at = value.expires_at?;
         let secs = (expires_at - Utc::now()).num_seconds() - CACHE_MARGIN_SECS;
         Some(Duration::from_secs(secs.max(0) as u64))
@@ -123,23 +129,27 @@ impl CatalogExchanger {
         })?;
         let key = self.cache_key(&subject_token, secret.as_deref());
 
-        let cached = match self.cache.get(&key).await {
-            Some(hit) => {
-                debug!(user_id = %identity.user_id, "Catalog token exchange: cache hit");
-                hit
-            }
-            None => {
-                let fresh = self
-                    .exchange(&subject_token, secret.as_deref(), identity.expires_at)
-                    .await?;
-                if cacheable(&fresh) {
-                    self.cache.insert(key, fresh.clone()).await;
-                }
-                fresh
-            }
-        };
+        // `try_get_with` runs one exchange per key; concurrent first
+        // requests with the same token wait for it. Errors are not cached.
+        let cached = self
+            .cache
+            .try_get_with(
+                key,
+                self.exchange(&subject_token, secret.as_deref(), identity.expires_at),
+            )
+            .await
+            .map_err(|e| match &*e {
+                AuthError::AuthFailed(msg) => AuthError::AuthFailed(msg.clone()),
+                AuthError::NotMyCredentials => AuthError::NotMyCredentials,
+                AuthError::RateLimited => AuthError::RateLimited,
+                AuthError::Internal(err) => AuthError::Internal(anyhow::anyhow!("{err:#}")),
+            })?;
 
         identity.catalog_token = Some(cached.token);
+        // The person's refresh token would mint a token for the original
+        // audience, which must not reach the catalog. Mid-session refresh
+        // is out of scope: the session ends with the exchanged token.
+        identity.refresh_token = None;
         identity.expires_at = match (identity.expires_at, cached.expires_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -465,6 +475,72 @@ mod tests {
             ex.exchange_identity(id).await,
             Err(AuthError::AuthFailed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn unparsable_answer_fails_closed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
+            .mount(&server)
+            .await;
+        let ex = CatalogExchanger::new(config(&server), false).unwrap();
+        let err = ex
+            .exchange_identity(identity(&jwt(serde_json::json!({"sub": "alice-sub"}))))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::Internal(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn refresh_token_is_dropped() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ok_body(&jwt(serde_json::json!({"sub": "alice-sub"})), 300))
+            .mount(&server)
+            .await;
+        let ex = CatalogExchanger::new(config(&server), false).unwrap();
+        let mut id = identity(&jwt(serde_json::json!({"sub": "alice-sub"})));
+        id.refresh_token = Some(SecretString::new("person-refresh".to_string()));
+        let out = ex.exchange_identity(id).await.unwrap();
+        assert!(out.refresh_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_requests_share_one_exchange() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ok_body(&jwt(serde_json::json!({"sub": "alice-sub"})), 300)
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ex = CatalogExchanger::new(config(&server), false).unwrap();
+        let original = jwt(serde_json::json!({"sub": "alice-sub"}));
+        let (a, b) = tokio::join!(
+            ex.exchange_identity(identity(&original)),
+            ex.exchange_identity(identity(&original))
+        );
+        a.unwrap();
+        b.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opaque_subject_token_skips_the_sub_check() {
+        // The presented token carries no readable `sub` (an opaque token
+        // from the password grant); the exchanged token is accepted on the
+        // IdP's word.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ok_body(&jwt(serde_json::json!({"sub": "alice-sub"})), 300))
+            .mount(&server)
+            .await;
+        let ex = CatalogExchanger::new(config(&server), false).unwrap();
+        ex.exchange_identity(identity("opaque-person-token"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

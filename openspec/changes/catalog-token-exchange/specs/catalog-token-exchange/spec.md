@@ -27,15 +27,19 @@ A refused exchange, a transport error, an unparsable response, or a flagged iden
 - **THEN** authentication fails with an internal auth error
 
 ### Requirement: Identity comes from the validated token
-User, roles, groups, subject, email and token binding SHALL be those the accepting provider read from the validated token. If the exchanged token is a JWT whose `sub` differs from the validated subject, authentication SHALL fail.
+User, roles, groups, subject, email and token binding SHALL be those the accepting provider read from the validated token. If both the presented token and the exchanged token are JWTs carrying a `sub`, and the two differ, authentication SHALL fail. The check is skipped when either token has no readable `sub`. The person's refresh token SHALL be dropped from the session, since it would mint a token for the original audience.
 
 #### Scenario: Groups kept
 - **WHEN** the validated token carries groups `[eu-analysts]` and the exchanged token carries none
 - **THEN** the session's groups are `[eu-analysts]`
 
 #### Scenario: Subject swap refused
-- **WHEN** the exchanged token's `sub` is `bob` and the validated subject is `alice`
+- **WHEN** the exchanged token's `sub` is `bob` and the presented token's `sub` is `alice`
 - **THEN** authentication fails
+
+#### Scenario: Opaque presented token
+- **WHEN** the presented token is opaque and the exchange succeeds
+- **THEN** authentication succeeds without a `sub` comparison
 
 ### Requirement: One exchange per subject token
 SQE SHALL cache exchanged tokens keyed by a hash of the subject token, audience, client and secret fingerprint. A cached entry SHALL expire no later than the shorter of the subject token's and the exchanged token's expiry, less 30 seconds. The session's expiry SHALL NOT be later than the exchanged token's.

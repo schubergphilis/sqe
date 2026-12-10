@@ -136,6 +136,13 @@ client_secret = ""              # Set via SQE_AUTH__CLIENT_SECRET env var
 token_refresh_buffer_secs = 60  # Refresh tokens this many seconds before expiry
 ssl_verification = true         # Set false for dev (self-signed certs)
 
+# [auth.catalog_token_exchange] # Exchange a person's token for the catalog audience
+# token_url = ""                # IdP token endpoint
+# client_id = ""                # Engine client allowed to exchange
+# client_secret_file = ""       # Or SQE_AUTH__CATALOG_TOKEN_EXCHANGE__CLIENT_SECRET
+# audience = "polaris"          # Audience of the token the catalog receives
+# scope = ""                    # Optional
+
 [catalog]
 catalog_url = "http://polaris:8181/api/catalog"   # REST catalog endpoint
 warehouse = "iceberg"           # warehouse identifier the catalog expects
@@ -751,7 +758,9 @@ audience = "polaris"
 
 The exchange applies to identities from `bearer_token`, `bearer_passthrough` and `oidc_password`, the providers that hand the person's own token to the catalog. Service principals, API keys, AWS IAM and the `token_exchange` provider keep their own catalog token. The block needs `[[auth.providers]]`; with the legacy `[auth]` fields the server refuses to start.
 
-User, groups and roles come from the validated original token. The exchanged token is only carried to the catalog, and the IdP keeps the `act` chain in it. A refused exchange, an unreachable IdP or an exchanged token for another `sub` refuses the login. The original token never reaches the catalog once the block is set. SQE caches each exchanged token per original token until either token expires, minus 30 seconds, so two queries with one token make one exchange. The session ends when the exchanged token expires.
+User, groups and roles come from the validated original token. The exchanged token is only carried to the catalog, and the IdP keeps the `act` chain in it. A refused exchange, an unreachable IdP or an exchanged token for another `sub` refuses the login. Once the block is set, a token from those three providers never reaches the catalog as presented. SQE caches each exchanged token per original token until either token expires, minus 30 seconds, so two queries with one token make one exchange. The session ends when the exchanged token expires.
+
+The exchanged token becomes the session's token for everything that reads with the person's token: every catalog with session-bearer auth, the Polaris and Chameleon grant backends and the bearer forwarded by `quack_query`. Give the audience access to all of them, or keep services that need the original audience out of a configuration with the exchange.
 
 The `anonymous` provider pins a fixed identity for dev and test. SQE logs a startup warning whenever it is configured.
 
@@ -1171,6 +1180,7 @@ Never put secrets in the TOML config file. Use environment variables or Kubernet
 ```bash
 # Environment
 export SQE_AUTH__CLIENT_SECRET="my-secret"
+export SQE_AUTH__CATALOG_TOKEN_EXCHANGE__CLIENT_SECRET="engine-secret"
 export SQE_STORAGE__S3_ACCESS_KEY="minioadmin"
 export SQE_STORAGE__S3_SECRET_KEY="minioadmin"
 
