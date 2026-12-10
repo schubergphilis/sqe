@@ -152,6 +152,7 @@ A provider chain replaced the single hard-wired Keycloak ROPC path. Ten provider
 - Mixed-auth single listener: opt-in `fallthrough_on_reject` lets ROPC, service-principal, and bearer providers coexist on one endpoint
 - The Trino HTTP Basic-auth path routes through the same chain as Flight SQL
 - Token caching, session-scoped refresh, catalog token forwarding
+- Catalog token exchange (`[auth.catalog_token_exchange]`): a person's `aud=sqe` token is exchanged at the IdP (RFC 8693) for the catalog audience before it reaches the catalog; identity and groups stay from the validated original token, fail closed, cached per token
 - Demo: `quickstart/polaris-ranger-service-principal/`
 
 ## Phase 4b/4c - Distributed Execution (Done)

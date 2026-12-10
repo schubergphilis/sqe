@@ -435,6 +435,7 @@ mod tests {
             external: None,
             admin_roles: Vec::new(),
             refresh_roles: Vec::new(),
+            catalog_token_exchange: None,
         }
     }
 
@@ -455,6 +456,7 @@ mod tests {
             external: None,
             admin_roles: Vec::new(),
             refresh_roles: Vec::new(),
+            catalog_token_exchange: None,
         }
     }
 
