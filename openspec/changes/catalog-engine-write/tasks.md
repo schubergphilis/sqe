@@ -1,33 +1,36 @@
-## 1. Polaris behaviour (owner chose to build first; settled by 4.5 and the consumer's live test)
+## 1. Polaris behaviour
 
-- [ ] 1.1 Against Polaris with the Ranger authoriser, a person holding catalog write-properties and no table-data privilege: plain `loadTable`, plain `createTable`, and an `updateTable` that adds a snapshot and sets `main`. Record which succeed. If the commit needs table-data-write, report it and revisit D6.
-- [ ] 1.2 Same setup: the engine principal's `/credentials` on a table it holds table-data-write on returns keys that can PUT and DELETE under the table's data path.
+- [x] 1.1 Person with MODIFY commits a snapshot without table-data-write; SELECT-only is 403 (consumer probe, Polaris 1.9.0 + Ranger 2.8.0)
+- [x] 1.2 Engine keys PUT only when the engine principal holds table-data-write (same probe); documented in 5.1
 
 ## 2. Config and policy
 
 - [ ] 2.1 `[catalogs.<name>] engine_write` (default false), carried by the discovery template to proved warehouses only (D1, D8)
 - [ ] 2.2 Startup validation: needs `credentials`, engine-read validation, `policy.engine = "ranger"`, `catalog_scoped = true` (D4)
-- [ ] 2.3 `TablePrivilege::Update` (`update`), carried by `all`; Ranger store test for allow, deny, `all`, tag inheritance (D4)
-- [ ] 2.4 `WriteGate` trait in `sqe-catalog`, `PolicyWriteGate` in the coordinator next to `PolicyReadGate`, same policy key and tag handling (D4)
+- [ ] 2.3 `TablePrivilege::Update` (`update`), carried by `all`; Ranger store tests for allow, deny, `all` (D4)
+- [ ] 2.4 `PolicyStore::tag_denies_access` (default false), Ranger deny-only tag access evaluation; tests for tag deny, deny exception, tag allow not granting (D4)
+- [ ] 2.5 `WriteGate` trait in `sqe-catalog`, `PolicyWriteGate` in the coordinator next to `PolicyReadGate` (D4)
 
 ## 3. Catalog
 
-- [ ] 3.1 `write_view` on `inner` in engine-write mode; `engine_write_table` with gate then fetch (D2)
-- [ ] 3.2 Key-source `engine-write`; `refuse_engine_keyed` refuses read keys only (D3)
-- [ ] 3.3 Gate on the new name before `createTable`; `create_table` without delegation; no second gate after create (D5)
-- [ ] 3.4 Write probe: catalog half as the person, storage half with the engine-write FileIO (D6)
-- [ ] 3.5 `EngineFetchEvent.purpose`; gate refusal audit event with statement kind (D7)
-- [ ] 3.6 Commit retries and key reloads go through the gated write view; test a revoked grant between retries (D6)
+- [ ] 3.1 `write_view` on `inner` in engine-write mode, keeps engine identity; `engine_write_table` gate then fetch; refused gives keyless `sqe.write-denied` table, never cached (D2)
+- [ ] 3.2 Key-source `engine-write`; `check_write_access` refuses `write-denied` and read keys, accepts `engine-write` (D3)
+- [ ] 3.3 Pre-create gate before `createTable` (CTAS new, CTAS OR REPLACE creating, CREATE TABLE) (D5)
+- [ ] 3.4 DML entries (DELETE, UPDATE, MERGE, TRUNCATE) also run the read gate in engine-write mode (D4)
+- [ ] 3.5 `engine_cached_still_writable` on cache hit and 304 (D6)
+- [ ] 3.6 `load_table_metadata` honours engine-write mode (D2)
+- [ ] 3.7 `EngineFetchEvent.purpose`; gate refusal audit event (D7)
 
 ## 4. Tests
 
-- [ ] 4.1 wiremock: granted path (one person `loadTable` without delegation header, one engine `/credentials`, commit with person bearer)
-- [ ] 4.2 wiremock: denied gate makes no `/credentials` call and writes nothing
+- [ ] 4.1 wiremock: granted path (person `loadTable` without delegation header, one engine `/credentials`, `updateTable` with person bearer)
+- [ ] 4.2 wiremock: denied gate makes no `/credentials` call; `check_write_access` refuses
 - [ ] 4.3 wiremock: flag off keeps the delegated load
-- [ ] 4.3a wiremock: refused CTAS sends no `createTable`
-- [ ] 4.4 read-keyed table refused by the writer in engine-write mode
-- [ ] 4.5 IT on the Ranger stack: INSERT, CoW and MoR UPDATE/DELETE, MERGE, CTAS as a person with `update`; the same as a person with only `select` writes nothing
+- [ ] 4.4 wiremock: refused CTAS sends no `createTable`
+- [ ] 4.5 read-keyed table refused by the writer in engine-write mode
+- [ ] 4.6 cached write table re-gated after revoke
+- [ ] 4.7 IT on the Ranger stack: INSERT, CoW and MoR UPDATE/DELETE, MERGE, CTAS as a person with `update`; a person with only `select` writes nothing (run by the consumer live if the local stack cannot model G6.3)
 
 ## 5. Docs
 
-- [ ] 5.1 Vended-credentials and catalogs pages: the opt-in, the gate, the engine principal's write reach, no append-only grant (`update` covers INSERT, UPDATE, DELETE)
+- [ ] 5.1 Vended-credentials and catalogs pages: the opt-in, the gate, tag denies, the engine principal needs table-data-write where writes are allowed, no append-only grant (`update` covers INSERT, UPDATE, DELETE)

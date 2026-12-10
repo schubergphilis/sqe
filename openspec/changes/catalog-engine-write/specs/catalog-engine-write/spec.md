@@ -29,8 +29,29 @@ For CTAS and CREATE TABLE in an engine-write catalog, the write gate SHALL run o
 - **WHEN** a person without `update` on `sales.new_t` runs `CREATE TABLE sales.new_t AS SELECT ...`
 - **THEN** no `createTable` request is sent, no table exists afterwards, and the statement fails with `AccessDenied`
 
+### Requirement: A refused load carries no keys
+When the write gate refuses, the load SHALL return the table with no storage keys and the marker `sqe.write-denied`, never cached. Every data write SHALL refuse such a table with `AccessDenied` before writing. Metadata-only DDL MAY proceed on it; Polaris decides that commit as the person.
+
+#### Scenario: ALTER without update
+- **WHEN** a person without `update` runs `ALTER TABLE ... SET TBLPROPERTIES`
+- **THEN** no `/credentials` call is made and the commit goes to Polaris as the person
+
+### Requirement: Tag denies refuse writes
+The write gate SHALL refuse when an enabled tag-service access policy denies `update` to the person on a tag carried by the table, its schema or its catalog. Tag allows SHALL NOT grant.
+
+#### Scenario: Tag deny
+- **WHEN** Ranger grants the person `update` on the table and a tag policy denies `update` on a tag one column carries
+- **THEN** the INSERT fails with `AccessDenied` and no `/credentials` call is made
+
+### Requirement: Writes that read their target need select
+In an engine-write catalog, DELETE, UPDATE, MERGE and TRUNCATE SHALL also pass the read gate on the target before writing.
+
+#### Scenario: Update without select
+- **WHEN** a person holds `update` but no readable `select` on the target
+- **THEN** a DELETE fails with `AccessDenied` and writes nothing
+
 ### Requirement: Every reload is gated
-Each reload of an engine-write target (commit conflict retry, key refresh) SHALL run the write gate and fetch keys again.
+Each reload of an engine-write target (commit conflict retry, cache hit, ETag revalidation) SHALL run the write gate again.
 
 #### Scenario: Grant revoked during retries
 - **WHEN** a commit conflicts and the person's `update` is revoked before the retry

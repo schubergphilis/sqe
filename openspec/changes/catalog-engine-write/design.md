@@ -3,11 +3,15 @@
 Today, in engine mode (`[catalogs.<name>.credentials]`), a session catalog has two clients:
 
 - `inner`: the person's token, no delegation header. Reads load through it, pass `ReadGate::may_read` (`select`), then `fetch_engine_credentials` fills a FileIO marked `sqe.key-source = engine` (`engine_credentials.rs`).
-- `write_inner`: the person's token with `X-Iceberg-Access-Delegation: vended-credentials`. `write_view()` / `into_write_catalog()` / `load_table_for_write()` route INSERT, UPDATE, DELETE, MERGE, TRUNCATE, CTAS, DDL and the write probe through it. `refuse_engine_keyed` stops any write on an engine-keyed table.
+- `write_inner`: the person's token with `X-Iceberg-Access-Delegation: vended-credentials`. `write_view()` / `into_write_catalog()` / `shared_write_catalog()` / `load_table_for_write()` route INSERT, UPDATE, DELETE, MERGE, TRUNCATE, CTAS, DDL and the write probe through it. The bridge (`SessionCatalogBridge`) sends `create_table`, `register_table` and `update_table` through `write_handle()` (the delegated client) and its `load_table` through `load_table_for_write`; `drop_table`, `rename_table` and `commit_transaction` already use `inner`.
 
 Under a Polaris deployment where the person holds catalog privileges but no table-data privilege (G6.3), `write_inner`'s delegated `loadTable` and `createTable` get 403. Exchanging the token (!2064) does not help: Polaris's Ranger authoriser sees the same principal name.
 
-The read path already contains every piece the write path needs: the person-first load, a policy gate, the engine token source, the `/credentials` fetch, audit, and the key-source marker.
+The read path already contains every piece the write path needs: the person-first load, a policy gate, the engine token source, the `/credentials` fetch, audit, the key-source marker, and a keyless "denied" table (`sqe.read-denied`).
+
+### What the consumer's probe settled (task 1.1)
+
+Polaris 1.9.0 with Ranger 2.8.0: Polaris authorises a commit as its sender. A person holding MODIFY commits a snapshot-adding `updateTable` without table-data-write; a SELECT-only person gets 403. Keys from a principal with table-data-write can PUT; keys from a table-data-read-only principal cannot. So the person commits, and the engine principal must hold table-data-write wherever engine writes are allowed, or the keys are read-only and the write probe fails at plan time.
 
 ## Goals
 
@@ -19,7 +23,8 @@ The read path already contains every piece the write path needs: the person-firs
 ## Non-goals
 
 - Replacing Polaris's commit authorisation. Polaris still decides `updateTable` as the person.
-- Maintenance writes (own principal), Hive writes, file TVF writes.
+- Maintenance run by the scheduler's own principal, Hive writes, file TVF writes.
+- Refreshing keys during one long write. No write path refreshes keys today (delegated or not); a write uses the keys from its load.
 
 ## Decisions
 
@@ -33,54 +38,68 @@ Rejected: always on whenever `credentials` is set. It would silently widen every
 
 ### D2. `write_view` in engine-write mode
 
-With `engine_write`, `write_view()` returns a view on `inner` (no delegation), not `write_inner`, and tags it `WRITE_CACHE_TAG` as today. `write_inner` is not built. Its `load_table` path calls `engine_write_table` instead of `engine_read_table`:
+With `engine_write`, `write_view()` returns a view on `inner` (no delegation) that keeps the engine identity and both gates, is marked engine-write, and uses `WRITE_CACHE_TAG`. `write_inner` is not built, so `write_handle()` is `inner` and the bridge's `create_table`, `register_table` and `update_table` go out as the person without the header. A load on the view calls `engine_write_table`:
 
-1. person's plain `loadTable` (already done by the load);
-2. `WriteGate::may_write(table, loaded, schema_tags, catalog_tags)`, false or error refuses with `AccessDenied` and no key fetch;
-3. `fetch_engine_credentials(.., purpose = Write)`;
-4. rebuild the FileIO with `sqe.key-source = engine-write`.
+1. the person's plain `loadTable` (already done by the load);
+2. `WriteGate::may_write(table, loaded, schema_tags, catalog_tags)`;
+3. allowed: `fetch_engine_credentials(.., purpose = Write)` and a FileIO marked `sqe.key-source = engine-write`;
+4. refused (false): a FileIO with no keys and the marker `sqe.write-denied = true`, never cached; an error or unknown tag state fails the load.
 
-A write that also reads its target (DELETE, UPDATE, MERGE) reads through this table. The scan still goes through the plan rewriter's row-filter and mask guards (`policy_projection_sql`, `target_policy_select`), so the write keys add no read reach beyond what `select` policy already shapes. A person with `update` and no `select` reads the target as denied rows (the existing write-target guard), never through raw keys.
+The refused table is still returned, not an error, because metadata-only DDL (ALTER, SET/UNSET TAGS, branches and tags, partition evolution, identifier fields, format upgrade) loads through the same bridge and needs no keys: Polaris decides those commits as the person. Every data write runs `check_write_access` before it writes (CTAS, INSERT, all DML entries, DoPut ingest, snapshot properties, `rewrite_data_files`); it refuses a `write-denied` table with `AccessDenied`. A data path that skips the probe finds a FileIO with no keys and fails at storage.
+
+`load_table_metadata` checks engine-write mode on the write view (today its engine branch is dead in production because `session_catalog_for` always returns a write view without the engine-read prop).
 
 ### D3. Key-source markers
 
 - `engine`: read keys. `refuse_engine_keyed` still refuses writes on it.
-- `engine-write`: write keys. Accepted by the writer, the DML storage probe and the commit path; refused by the read path cache (`WRITE_CACHE_TAG` already separates the caches; the marker check is a second fence).
+- `engine-write`: write keys. Accepted by the writer, the storage probe and the commit path.
+- `sqe.write-denied`: no keys; refused by `check_write_access`.
 
-`refuse_engine_keyed` becomes `refuse_read_keyed` with the same callers; a new test proves a read-keyed table still cannot be written in engine-write mode.
+`WRITE_CACHE_TAG` keeps write-keyed tables out of the read cache; the marker check is a second fence. A new test proves a read-keyed table still cannot be written in engine-write mode.
 
-### D4. The gate: `TablePrivilege::Update`
+### D4. The gate: `TablePrivilege::Update`, plus tag denies
 
-`TablePrivilege` gains `Update` (Ranger `update`, the `hive` servicedef type that covers INSERT, UPDATE and DELETE). An allow item's `all` carries it, like `alter` and `drop`. `PolicyStore::grants_table_privilege` already defaults to `false`, so a backend without a privilege model refuses. `WriteGate` is wired next to `PolicyReadGate` with the same policy key (`resolve_policy_key_for_ident_scoped`, catalog-scoped) and the same tag inheritance. Unknown tag state fails the write.
+`TablePrivilege` gains `Update` (Ranger `update`, the `hive` servicedef type that covers INSERT, UPDATE and DELETE). An allow item's `all` carries it, like `alter` and `drop`. `PolicyStore::grants_table_privilege` already defaults to `false`, so a backend without a privilege model refuses. `PolicyWriteGate` is wired next to `PolicyReadGate` with the same policy key (`resolve_policy_key_for_ident_scoped`, catalog-scoped).
+
+`grants_table_privilege` reads resource policies only. SQE evaluates no tag-service access policy on any path today (tag masks and row filters only), so a tag deny on `update` would be ignored. The write gate closes that for writes: a new `PolicyStore::tag_denies_access(user, tags, access_type)` (default `false`) evaluates enabled tag-service access policies deny-only (deny items minus deny exceptions, `all` counts, conditions ignored, which only narrows). The table's column tags plus inherited schema and catalog tags go in. Tag allows never grant. Unknown tag state fails the write.
+
+DELETE, UPDATE, MERGE and TRUNCATE read their target. In engine-write mode their `check_write_access` call also runs the read gate (`may_read`), so a person with `update` but no readable `select` is refused before any data is written. The plan rewriter's target guard (`policy_projection_sql`, `target_policy_select`) still shapes what they see.
 
 Startup refuses `engine_write` unless `policy.engine = "ranger"` and `policy.ranger.catalog_scoped = true`, as `discovery_engine_read` already requires: without catalog scoping a bare table name can resolve to another catalog's policy. The read path's validation (`require_vended_credentials`, enforcing policy engine) applies unchanged.
 
-### D5. CREATE TABLE and CTAS: gate before create
+### D5. CREATE TABLE and CTAS: gate before create, plain create
 
-The gate runs on the new table's name before `createTable`, with the schema's and catalog's inherited tags (a new table has no column tags of its own yet). Refused: no create, no key fetch, `AccessDenied`. Allowed: the person's `createTable` without the delegation header (Polaris needs `TABLE_CREATE`, not create-with-write-delegation), then the key fetch of D2 step 3 for the created table, without a second gate call. A plain CREATE TABLE writes no data, but runs the same gate, so a person without `update` cannot create tables in an engine-write catalog either.
+SQE never uses a staged create: CTAS creates the table, loads it, probes, writes, commits, and rolls back the create on failure. So there is no staged-create key problem to solve.
+
+The gate runs on the new table's name before `createTable`, with the schema's and catalog's inherited tags (a new table has no column tags of its own yet). Refused: no create, no key fetch, `AccessDenied`. Allowed: the person's `createTable` without the delegation header (Polaris needs `TABLE_CREATE`), then the bridge load of the new table runs D2 as for any table. A plain CREATE TABLE writes no data, but runs the same pre-create gate, so a person without `update` cannot create tables in an engine-write catalog either.
 
 Rejected: create first and drop on refusal. It leaves a table behind when the drop fails, and it would let a refused person's create reach Polaris.
 
-### D6. Commits as the person
+### D6. Commits as the person; every reload gated
 
-Every `updateTable` / transaction commit goes through `inner` with the person's token. SQE's write probe (`catalog_write_check`) stays the person's. The storage half (`storage_write_check`) uses the engine-write FileIO, so a refused key scope shows up before the statement writes.
+Every `updateTable` / transaction commit goes through `inner` with the person's token. The write probe's catalog half stays the person's; its storage half uses the engine-write FileIO, so read-only keys fail before the statement writes.
 
-Commit conflict retries reload the table inside `Transaction::commit` through the same write view, so each retry runs the gate and the key fetch again. A grant revoked during the retries refuses the next attempt. Key expiry during a long write follows the delegated path's existing reload rule: any reload goes through the write view, so a refreshed key set is always gated.
-
-Open: Polaris's authorisation of a data commit. SQE's own write probe comment already assumes `updateTable` needs `TABLE_WRITE_PROPERTIES`, not `TABLE_WRITE_DATA`. If the Ranger authoriser asks for table-data-write on a snapshot-adding commit, the person's commit gets 403 and this design does not work without granting the person a privilege it was meant to withhold. Task 1.1 measures this first.
+Commit conflict retries (`commit_with_retry`, `Transaction::commit`) reload through the bridge, which loads through the write view, so each reload runs D2. A cached write-view table re-runs the write gate on a cache hit and on an ETag revalidation (`engine_cached_still_writable`, the write sibling of `engine_cached_still_readable`), so a revoked grant is not served from cache: the reload returns the keyless denied table and the retry's probe refuses it.
 
 ### D7. Audit
 
-`EngineFetchEvent` gains `purpose: Read | Write`. The event keeps the person as actor and the engine client id in `app_name`. A gate refusal writes an `authorization` deny event with the table, `update` and the statement kind (INSERT, UPDATE, DELETE, MERGE, CTAS, CREATE TABLE, TRUNCATE). No key value reaches a log.
+`EngineFetchEvent` gains `purpose: Read | Write`. The event keeps the person as actor and the engine client id in `app_name`. A gate refusal writes an `authorization` deny event with the table and `update`. No key value reaches a log.
 
 ### D8. Reach
 
 Engine writes apply only where engine reads apply: configured catalogs with `credentials` and `engine_write`, and proved discovered warehouses. The engine token, catalog URL and token endpoint come only from configuration. A session catalog chosen by the client (USE, bare names) does not change which identity writes.
 
+### D9. Callers
+
+- Data writes, person statements: INSERT, CTAS (new and OR REPLACE), DELETE (CoW, MoR, equality), UPDATE, MERGE, TRUNCATE, DoPut ingest. D2 plus the probe.
+- Metadata DDL: no keys needed; denied tables are fine, Polaris decides the commit.
+- Procedures a person CALLs through the write view (`rewrite_data_files`, `rewrite_manifests`, `expire_snapshots`, `remove_orphan_files`): gated like any load. Only `rewrite_data_files` probes; the others fail at storage on a denied table.
+- The maintenance scheduler uses `for_session()` under its own principal, not a write view. Unchanged.
+- The DML target scan runs on the coordinator; write keys never travel to workers.
+
 ## Risks
 
-- **The engine principal can write data in every warehouse it serves.** A gate bug becomes a write-anywhere bug. Mitigations: default deny (`grants_table_privilege` false), fail-closed on unknown tags, person-first catalog load, keys fetched per table and scoped by Polaris to that table's location, audit on every fetch.
-- **Polaris commit privilege (D6 open).** If P's commit needs table-data-write, the model fails. The owner chose to build first; the Ranger-stack IT (task 4.5) and the consumer's live test settle it.
+- **The engine principal can write data in every warehouse it serves.** A gate bug becomes a write-anywhere bug. Mitigations: default deny (`grants_table_privilege` false), tag denies, fail-closed on unknown tags, person-first catalog load, keys fetched per table and scoped by Polaris to that table's location, audit on every fetch.
 - **One engine principal for reads and writes.** A bug that skips the write gate writes with the same principal that every read uses. The key-source markers keep read keys from writing, but not the reverse risk of a broad engine grant.
 - **People with catalog write-properties can commit metadata directly against Polaris**, for example snapshot removal, without SQE. That property comes with the deployment model (G6.3), not with this change, and belongs in that deployment's documentation.
 - **Delete files and position deletes** written by MoR UPDATE/DELETE use the same FileIO and need no extra handling, but the IT covers both CoW and MoR.
