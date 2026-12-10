@@ -1,7 +1,7 @@
 ## 1. Polaris behaviour
 
 - [x] 1.1 Person with MODIFY commits a snapshot without table-data-write; SELECT-only is 403 (consumer probe, Polaris 1.9.0 + Ranger 2.8.0)
-- [x] 1.2 Engine keys PUT only when the engine principal holds table-data-write (same probe); documented in 5.1
+- [x] 1.2 Engine keys PUT only when the engine principal holds table-data-write (same probe); documented in 5.1. DELETE under engine keys (CoW cleanup, CTAS rollback) still to be shown in the consumer's live run
 
 ## 2. Config and policy
 
@@ -19,6 +19,7 @@
 - [ ] 3.4 DML entries (DELETE, UPDATE, MERGE, TRUNCATE) also run the read gate in engine-write mode (D4)
 - [ ] 3.5 `engine_cached_still_writable` on cache hit and 304 (D6)
 - [ ] 3.6 `load_table_metadata` honours engine-write mode (D2)
+- [ ] 3.7a `refuse_write_denied` in `check_write_access` (before the pass cache), `commit_with_retry` after each reload, and the file-touching maintenance procedures (D2, D6)
 - [ ] 3.7 `EngineFetchEvent.purpose`; gate refusal audit event (D7)
 
 ## 4. Tests

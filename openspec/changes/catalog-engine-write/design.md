@@ -45,7 +45,7 @@ With `engine_write`, `write_view()` returns a view on `inner` (no delegation) th
 3. allowed: `fetch_engine_credentials(.., purpose = Write)` and a FileIO marked `sqe.key-source = engine-write`;
 4. refused (false): a FileIO with no keys and the marker `sqe.write-denied = true`, never cached; an error or unknown tag state fails the load.
 
-The refused table is still returned, not an error, because metadata-only DDL (ALTER, SET/UNSET TAGS, branches and tags, partition evolution, identifier fields, format upgrade) loads through the same bridge and needs no keys: Polaris decides those commits as the person. Every data write runs `check_write_access` before it writes (CTAS, INSERT, all DML entries, DoPut ingest, snapshot properties, `rewrite_data_files`); it refuses a `write-denied` table with `AccessDenied`. A data path that skips the probe finds a FileIO with no keys and fails at storage.
+The refused table is still returned, not an error, because metadata-only DDL (ALTER, SET/UNSET TAGS, branches and tags, partition evolution, identifier fields, format upgrade) loads through the same bridge and needs no keys: Polaris decides those commits as the person. Every data write runs `check_write_access` before it writes (CTAS, INSERT, all DML entries, DoPut ingest, snapshot properties, `rewrite_data_files`); it refuses a `write-denied` table with `AccessDenied`. No path relies on a keyless FileIO failing at storage: the FileIO may still carry static keys from `storage_config` or reach ambient credentials. So `refuse_write_denied(&table)` is called explicitly by `check_write_access` (before its 60 s pass cache, like `refuse_engine_keyed`), by `commit_with_retry` after every reload, and by every maintenance procedure that writes or deletes files (`rewrite_data_files`, `rewrite_manifests`, `expire_snapshots`, `remove_orphan_files`, `purge_orphan_locations`) right after its load.
 
 `load_table_metadata` checks engine-write mode on the write view (today its engine branch is dead in production because `session_catalog_for` always returns a write view without the engine-read prop).
 
@@ -61,7 +61,7 @@ The refused table is still returned, not an error, because metadata-only DDL (AL
 
 `TablePrivilege` gains `Update` (Ranger `update`, the `hive` servicedef type that covers INSERT, UPDATE and DELETE). An allow item's `all` carries it, like `alter` and `drop`. `PolicyStore::grants_table_privilege` already defaults to `false`, so a backend without a privilege model refuses. `PolicyWriteGate` is wired next to `PolicyReadGate` with the same policy key (`resolve_policy_key_for_ident_scoped`, catalog-scoped).
 
-`grants_table_privilege` reads resource policies only. SQE evaluates no tag-service access policy on any path today (tag masks and row filters only), so a tag deny on `update` would be ignored. The write gate closes that for writes: a new `PolicyStore::tag_denies_access(user, tags, access_type)` (default `false`) evaluates enabled tag-service access policies deny-only (deny items minus deny exceptions, `all` counts, conditions ignored, which only narrows). The table's column tags plus inherited schema and catalog tags go in. Tag allows never grant. Unknown tag state fails the write.
+`grants_table_privilege` reads resource policies only. SQE evaluates no tag-service access policy on any path today (tag masks and row filters only), so a tag deny on `update` would be ignored. The write gate closes that for writes: a new `PolicyStore::tag_denies_access(user, tags, access_type)` (default `false`) evaluates enabled tag-service access policies deny-only (deny items minus deny exceptions, `all` counts, conditions ignored, which only narrows). Tag-service access types are prefixed with the resource servicedef in the bundle (`hive:update`, see `tag_bundle_live_sample.json`, which shows `hdfs:write` and the like); the evaluator matches `update`, `<any>:update`, `all` and `<any>:all`. Matching any prefix only widens a deny. The table's column tags plus inherited schema and catalog tags go in. Tag allows never grant. Unknown tag state fails the write.
 
 DELETE, UPDATE, MERGE and TRUNCATE read their target. In engine-write mode their `check_write_access` call also runs the read gate (`may_read`), so a person with `update` but no readable `select` is refused before any data is written. The plan rewriter's target guard (`policy_projection_sql`, `target_policy_select`) still shapes what they see.
 
@@ -79,7 +79,7 @@ Rejected: create first and drop on refusal. It leaves a table behind when the dr
 
 Every `updateTable` / transaction commit goes through `inner` with the person's token. The write probe's catalog half stays the person's; its storage half uses the engine-write FileIO, so read-only keys fail before the statement writes.
 
-Commit conflict retries (`commit_with_retry`, `Transaction::commit`) reload through the bridge, which loads through the write view, so each reload runs D2. A cached write-view table re-runs the write gate on a cache hit and on an ETag revalidation (`engine_cached_still_writable`, the write sibling of `engine_cached_still_readable`), so a revoked grant is not served from cache: the reload returns the keyless denied table and the retry's probe refuses it.
+Commit conflict retries (`commit_with_retry`, `Transaction::commit`) reload through the bridge, which loads through the write view, so each reload runs D2. An INSERT retry needs no new keys (its files are written), so `commit_with_retry` checks the reloaded table with `refuse_write_denied` and refuses before it commits. Metadata DDL commits through `commit_schema_update`, not this loop, and is unaffected. A cached write-view table re-runs the write gate on a cache hit and on an ETag revalidation (`engine_cached_still_writable`, the write sibling of `engine_cached_still_readable`), so a revoked grant is not served from cache: the reload returns the keyless denied table and the retry's probe refuses it.
 
 ### D7. Audit
 
@@ -94,7 +94,8 @@ Engine writes apply only where engine reads apply: configured catalogs with `cre
 - Data writes, person statements: INSERT, CTAS (new and OR REPLACE), DELETE (CoW, MoR, equality), UPDATE, MERGE, TRUNCATE, DoPut ingest. D2 plus the probe.
 - Metadata DDL: no keys needed; denied tables are fine, Polaris decides the commit.
 - Procedures a person CALLs through the write view (`rewrite_data_files`, `rewrite_manifests`, `expire_snapshots`, `remove_orphan_files`): gated like any load. Only `rewrite_data_files` probes; the others fail at storage on a denied table.
-- The maintenance scheduler uses `for_session()` under its own principal, not a write view. Unchanged.
+- The maintenance scheduler uses `for_session()` under its own principal, but the bridge still loads through `load_table_for_write`, so on an engine-write catalog the maintenance principal is gated like a person: it needs Ranger `update` on the tables it maintains (and the engine principal table-data-write there). Documented in 5.1. The maintenance log table commits through `commit_with_retry` and needs the same grant.
+- Distributed compaction ships the coordinator's static S3 keys to workers, not vended keys; it runs only after `rewrite_data_files`' probe, so a denied table never reaches it. Unchanged.
 - The DML target scan runs on the coordinator; write keys never travel to workers.
 
 ## Risks
