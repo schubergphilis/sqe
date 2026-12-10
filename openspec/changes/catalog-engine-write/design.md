@@ -27,6 +27,8 @@ The read path already contains every piece the write path needs: the person-firs
 
 `credentials` is a `CatalogAuthConfig` enum, so the flag sits next to it: `[catalogs.<name>] engine_write = true`. It needs `credentials`. On the discovery template it carries over only to warehouses that passed the membership proof of `discovered-catalog-engine-read`; failed-proof warehouses keep delegated writes.
 
+Writes use the same engine client as reads (owner decision). Rejected: a separate `write_credentials` client, which would keep the read principal read-only at the cost of one more principal; declined for setup cost.
+
 Rejected: always on whenever `credentials` is set. It would silently widen every existing engine-read deployment to engine writes, against what both earlier changes promised.
 
 ### D2. `write_view` in engine-write mode
@@ -51,21 +53,25 @@ A write that also reads its target (DELETE, UPDATE, MERGE) reads through this ta
 
 `TablePrivilege` gains `Update` (Ranger `update`, the `hive` servicedef type that covers INSERT, UPDATE and DELETE). An allow item's `all` carries it, like `alter` and `drop`. `PolicyStore::grants_table_privilege` already defaults to `false`, so a backend without a privilege model refuses. `WriteGate` is wired next to `PolicyReadGate` with the same policy key (`resolve_policy_key_for_ident_scoped`, catalog-scoped) and the same tag inheritance. Unknown tag state fails the write.
 
-Startup refuses `engine_write` unless `policy.engine = "ranger"`. The read path's validation (`require_vended_credentials`, enforcing policy engine) applies unchanged.
+Startup refuses `engine_write` unless `policy.engine = "ranger"` and `policy.ranger.catalog_scoped = true`, as `discovery_engine_read` already requires: without catalog scoping a bare table name can resolve to another catalog's policy. The read path's validation (`require_vended_credentials`, enforcing policy engine) applies unchanged.
 
-### D5. CREATE TABLE and CTAS
+### D5. CREATE TABLE and CTAS: gate before create
 
-`create_table` in engine-write mode sends the person's `createTable` without the delegation header (Polaris needs `TABLE_CREATE` only, not create-with-write-delegation). The returned table goes through D2 steps 2 to 4 before any data file is written. If the gate refuses after creation, CTAS drops the new empty table as the person and reports `AccessDenied`. A plain CREATE TABLE writes no data and needs no keys.
+The gate runs on the new table's name before `createTable`, with the schema's and catalog's inherited tags (a new table has no column tags of its own yet). Refused: no create, no key fetch, `AccessDenied`. Allowed: the person's `createTable` without the delegation header (Polaris needs `TABLE_CREATE`, not create-with-write-delegation), then the key fetch of D2 step 3 for the created table, without a second gate call. A plain CREATE TABLE writes no data, but runs the same gate, so a person without `update` cannot create tables in an engine-write catalog either.
+
+Rejected: create first and drop on refusal. It leaves a table behind when the drop fails, and it would let a refused person's create reach Polaris.
 
 ### D6. Commits as the person
 
 Every `updateTable` / transaction commit goes through `inner` with the person's token. SQE's write probe (`catalog_write_check`) stays the person's. The storage half (`storage_write_check`) uses the engine-write FileIO, so a refused key scope shows up before the statement writes.
 
+Commit conflict retries reload the table inside `Transaction::commit` through the same write view, so each retry runs the gate and the key fetch again. A grant revoked during the retries refuses the next attempt. Key expiry during a long write follows the delegated path's existing reload rule: any reload goes through the write view, so a refreshed key set is always gated.
+
 Open: Polaris's authorisation of a data commit. SQE's own write probe comment already assumes `updateTable` needs `TABLE_WRITE_PROPERTIES`, not `TABLE_WRITE_DATA`. If the Ranger authoriser asks for table-data-write on a snapshot-adding commit, the person's commit gets 403 and this design does not work without granting the person a privilege it was meant to withhold. Task 1.1 measures this first.
 
 ### D7. Audit
 
-`EngineFetchEvent` gains `purpose: Read | Write`. The event keeps the person as actor and the engine client id in `app_name`. A gate refusal writes an `authorization` deny event with the table and `update`. No key value reaches a log.
+`EngineFetchEvent` gains `purpose: Read | Write`. The event keeps the person as actor and the engine client id in `app_name`. A gate refusal writes an `authorization` deny event with the table, `update` and the statement kind (INSERT, UPDATE, DELETE, MERGE, CTAS, CREATE TABLE, TRUNCATE). No key value reaches a log.
 
 ### D8. Reach
 
@@ -74,6 +80,7 @@ Engine writes apply only where engine reads apply: configured catalogs with `cre
 ## Risks
 
 - **The engine principal can write data in every warehouse it serves.** A gate bug becomes a write-anywhere bug. Mitigations: default deny (`grants_table_privilege` false), fail-closed on unknown tags, person-first catalog load, keys fetched per table and scoped by Polaris to that table's location, audit on every fetch.
-- **Polaris commit privilege (D6 open).** If P's commit needs table-data-write, the model fails; measured before building.
+- **Polaris commit privilege (D6 open).** If P's commit needs table-data-write, the model fails. The owner chose to build first; the Ranger-stack IT (task 4.5) and the consumer's live test settle it.
+- **One engine principal for reads and writes.** A bug that skips the write gate writes with the same principal that every read uses. The key-source markers keep read keys from writing, but not the reverse risk of a broad engine grant.
 - **People with catalog write-properties can commit metadata directly against Polaris**, for example snapshot removal, without SQE. That property comes with the deployment model (G6.3), not with this change, and belongs in that deployment's documentation.
 - **Delete files and position deletes** written by MoR UPDATE/DELETE use the same FileIO and need no extra handling, but the IT covers both CoW and MoR.

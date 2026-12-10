@@ -22,6 +22,20 @@ For an engine-write catalog, SQE SHALL load or create the write target with the 
 - **WHEN** the person's own `loadTable` gets 403
 - **THEN** the statement fails and the engine identity is never used
 
+### Requirement: Create is gated before it reaches the catalog
+For CTAS and CREATE TABLE in an engine-write catalog, the write gate SHALL run on the new table's name, with the schema's and catalog's inherited tags, before `createTable` is sent. A refusal SHALL send no `createTable` and fetch no key.
+
+#### Scenario: CTAS refused
+- **WHEN** a person without `update` on `sales.new_t` runs `CREATE TABLE sales.new_t AS SELECT ...`
+- **THEN** no `createTable` request is sent, no table exists afterwards, and the statement fails with `AccessDenied`
+
+### Requirement: Every reload is gated
+Each reload of an engine-write target (commit conflict retry, key refresh) SHALL run the write gate and fetch keys again.
+
+#### Scenario: Grant revoked during retries
+- **WHEN** a commit conflicts and the person's `update` is revoked before the retry
+- **THEN** the retry fails with `AccessDenied` and fetches no key
+
 ### Requirement: Catalog decisions stay the person's
 Every `loadTable`, `createTable` and commit for an engine-write target SHALL be sent with the person's token. The engine token SHALL be used only for `/credentials`.
 
@@ -37,14 +51,18 @@ Tables filled with engine read keys SHALL be refused by every write path. Tables
 - **THEN** the write is refused
 
 ### Requirement: Fail closed on unsupported backends
-Startup SHALL refuse `engine_write = true` unless the catalog passes the engine-read validation and the policy engine is Ranger.
+Startup SHALL refuse `engine_write = true` unless the catalog passes the engine-read validation, the policy engine is Ranger, and `policy.ranger.catalog_scoped` is true.
+
+#### Scenario: Unscoped Ranger
+- **WHEN** `engine_write = true` and `catalog_scoped = false`
+- **THEN** the server refuses to start
 
 #### Scenario: Passthrough policy
 - **WHEN** `engine_write = true` and the policy engine is passthrough
 - **THEN** the server refuses to start
 
 ### Requirement: Audit names the person
-Each engine write key fetch, successful or not, SHALL write an audit event with the person as actor, the engine client id, the table and `purpose = write`. A gate refusal SHALL write an authorization deny event. No storage key SHALL appear in any log or audit event.
+Each engine write key fetch, successful or not, SHALL write an audit event with the person as actor, the engine client id, the table and `purpose = write`. A gate refusal SHALL write an authorization deny event naming the table and the statement kind. No storage key SHALL appear in any log or audit event.
 
 #### Scenario: Fetch audited
 - **WHEN** an engine-write INSERT fetches keys
